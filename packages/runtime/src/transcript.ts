@@ -323,6 +323,7 @@ export async function loadRuntimeTranscript(
       );
       continue;
     }
+    const { origin } = message.metadata;
     // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
     const entry = Object.freeze(
       createConditionalObject({
@@ -337,8 +338,8 @@ export async function loadRuntimeTranscript(
           createdAt: message.createdAt,
         } as const)
         .addOptional(
-          message.role === "user" && message.metadata["origin"] === "collaboration"
-            ? { origin: "collaboration" as const }
+          message.role === "user" && (origin === "collaboration" || origin === "trigger")
+            ? ({ origin } as const)
             : undefined,
         )
         .finish(),

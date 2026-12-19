@@ -88,9 +88,15 @@ export function createSessionPickerItems(summaries: readonly TrailSummary[]): re
     const timestamp = `${summary.updatedAt.slice(0, 10)} ${summary.updatedAt.slice(11, 16)}Z`;
     const model = `${summary.provider}/${summary.model}`;
     // A generated or chosen title names the session better than its latest message.
-    const preview = singleLine(
+    const title = singleLine(
       (summary.titled ? summary.title : undefined) || summary.preview || summary.title || "Untitled session",
     );
+    const preview = [
+      ...(summary.unread ? ["new result"] : []),
+      ...(summary.trigger === undefined ? [] : [`trigger ${singleLine(summary.trigger)}`]),
+      // The session of a trigger is called after it, so what it did says more.
+      summary.trigger === undefined ? title : singleLine(summary.preview) || title,
+    ].join(" · ");
     return {
       value: summary.trailId,
       label: `${shortTrailId(summary.trailId)}  ${timestamp}  ${summary.status}  ${model}  ${summary.turnCount}t/${summary.messageCount}m`,

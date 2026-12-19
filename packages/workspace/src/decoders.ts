@@ -50,6 +50,7 @@ const UserIntentStatusSchema = z.enum([
   "withdrawn",
 ]);
 const UserIntentSteerOriginSchema = z.enum(["explicit", "queued"]);
+const UserIntentSourceSchema = z.enum(["client", "trigger", "agent", "webhook"]);
 const ToolCallStatusSchema = z.enum(["requested", "running", "completed", "failed", "denied", "ambiguous"]);
 const CodeExecutionStatusSchema = z.enum(["running", "completed", "failed", "cancelled", "interrupted"]);
 const ScriptProgramExecutionIdentitySchema = z.strictObject({
@@ -141,6 +142,7 @@ export function decodeUserIntent(row: DatabaseRow | undefined): UserIntentRecord
     createConditionalObject({
       intentId: requiredString(row, "intent_id"),
       sessionId: requiredString(row, "session_id"),
+      source: UserIntentSourceSchema.parse(requiredString(row, "source")),
     } as const)
       .addOptional(!(text === undefined) ? { text } : undefined)
       .add({

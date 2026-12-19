@@ -26,6 +26,7 @@ export interface ApplicationHostOptions {
   readonly services?: PiModelServices;
   /** How long a session nobody follows stays in memory after its last use. */
   readonly idleSessionMs?: number;
+  readonly triggers?: NonNullable<ApplicationRuntimeCompositionOptions["triggers"]>;
 }
 
 /**
@@ -97,6 +98,7 @@ export async function createApplicationHost(
   return await createApplicationRuntimeComposition(
     createConditionalObject({ ...base, closeSharedServices: mcp.close })
       .addOptional(options.idleSessionMs === undefined ? undefined : { idleSessionMs: options.idleSessionMs })
+      .addOptional(options.triggers === undefined ? undefined : { triggers: options.triggers })
       .finish(),
   );
 }

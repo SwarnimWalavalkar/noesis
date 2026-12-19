@@ -1,14 +1,21 @@
 import type { AgentRuntimeEvent, AgentThinkingLevel } from "@noesis/agent-types";
 import type { ComposerAttachment, ComposerDraftAttachment } from "@noesis/domain";
 
+/** What started a turn, when no person did: updates from other agents, or a trigger's schedule. */
+export type TurnOrigin = "collaboration" | "trigger";
+
 export type InteractionCommand =
   | {
       readonly type: "submit";
+      /** Names the message, so that sending it again has no second effect. The runtime names the others. */
+      readonly intentId?: string;
       readonly text: string;
       readonly attachments?: readonly ComposerDraftAttachment[];
     }
   | {
       readonly type: "enqueue";
+      /** Names the message, so that sending it again has no second effect. The runtime names the others. */
+      readonly intentId?: string;
       readonly text: string;
       readonly attachments?: readonly ComposerDraftAttachment[];
     }
@@ -51,8 +58,8 @@ export interface InteractionActiveTurn {
   readonly text: string;
   readonly attachments?: readonly ComposerAttachment[];
   readonly mode: "turn" | "steer";
-  /** Present when the turn was woken by collaboration reminders rather than a user intent. */
-  readonly origin?: "collaboration";
+  /** Present when no person started the turn. */
+  readonly origin?: TurnOrigin;
 }
 
 export interface InteractionSnapshot {
@@ -78,7 +85,7 @@ export type TurnInteractionEvent =
       readonly turnId: string;
       readonly text: string;
       readonly attachments?: readonly ComposerAttachment[];
-      readonly origin?: "collaboration";
+      readonly origin?: TurnOrigin;
     }
   | {
       readonly type: "agent";

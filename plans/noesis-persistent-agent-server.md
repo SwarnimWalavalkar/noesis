@@ -162,7 +162,7 @@ We do not adopt `@earendil-works/pi-server` as the server. It is experimental an
 - a caller-supplied id, so that sending the same item twice has no second effect
 - the source: a client, a trigger, or another agent
 - the session it goes to
-- the delivery mode: `steer` or `queue`
+- how it is delivered, as before: queued, or sent into the running turn
 - the prompt text
 - a status and, once a turn has taken it, the turn id
 
@@ -170,7 +170,7 @@ The server stores the item before it acknowledges. Each session runs one turn at
 
 ### 5. Triggers
 
-A trigger is one Markdown file. Global triggers live in `<home>/triggers/`, and a project can keep its own in a `triggers/` folder. The front matter holds the settings and the body is the prompt.
+A trigger is one Markdown file, `<home>/triggers/<name>.md`. There are no trigger folders in projects, so a repository cannot schedule prompts on a machine by being cloned. The front matter holds the settings and the body is the prompt.
 
 ```markdown
 ---
@@ -178,6 +178,7 @@ source: cron
 schedule: "0 9 * * 1-5"
 timezone: Asia/Kolkata
 session: fresh
+project: /Users/me/work/app
 enabled: true
 ---
 
@@ -187,14 +188,18 @@ and fix it if the fix is small. Tell me about the rest.
 
 The settings are:
 
-- `source`: `cron` with a schedule and time zone, or `webhook` with a route and a signature scheme
-- `filter` (optional): exact matches on structured fields, such as event type or repository name
-- `session`: `fresh` for a new session on each event, or the name of one session that persists
-- `enabled`
+- `source`: `cron`. Phase 6 adds `webhook`, with a route, a signature scheme, and perhaps a filter on structured fields
+- `schedule`: five cron fields
+- `timezone`: an IANA name, by default the server's
+- `session`: `fresh` for a new session on each event, or the name of one session that this trigger keeps
+- `project` (optional): the absolute directory the turn works in, by default the home workspace
+- `enabled`: by default true
+
+There are no settings for the model, the budget, permissions, or overlapping runs.
 
 The file is the whole trigger. The server reads the folder again when a file changes. There are no revisions and no `triggers.*` tools. The agent creates and changes triggers with its ordinary file write tool, and the built-in `noesis` skill teaches it the format. The user edits the same files in any editor. A file that does not parse is listed with its error and does not run.
 
-SQLite holds only what happened: when each trigger last fired, and which webhook deliveries have been seen. The inbox item keeps the prompt text that was used, so the history of a run stays true after the file is edited.
+SQLite holds only what happened: the last due time of each trigger and how it ended, the results nobody has read, and later which webhook deliveries have been seen. The inbox item keeps the prompt text that was used, so the history of a run stays true after the file is edited.
 
 Elo's numbers are the reason the agent writes most triggers: 15% adoption when users built triggers by hand, and 80% when the agent chose its own.
 
@@ -204,7 +209,7 @@ Handling one event takes three steps.
 2. **Admit.** Create an inbox item from the trigger's prompt and the payload. The payload is shown to the model inside a labelled block that says it is data from outside.
 3. **Run.** An ordinary turn takes the item. Its result stays in the session, attached clients are notified, and the agent uses its normal tools if it wants to reply in Slack or on GitHub.
 
-A cron fire is the same with no ingest step. Its item id is the trigger name plus the scheduled time, so one tick cannot run twice. Runs missed while the server was down are skipped. Events caused by the agent's own actions are ignored, so that a trigger cannot wake itself in a loop.
+A cron fire is the same with no ingest step. Its item id is the trigger name plus the scheduled time, so one tick cannot run twice. Runs missed while the server was down, while the computer slept, or during a pause are skipped, and so is one that is due while the last run of the same trigger still goes. Events caused by the agent's own actions are ignored, so that a trigger cannot wake itself in a loop.
 
 A filter on structured fields is validation and stays in code. Whether an event deserves action is a question of meaning, and the model decides it inside the turn. It is free to end the turn having done nothing.
 
@@ -214,7 +219,7 @@ This replaces the separate principal, the permission profiles, and the trust mar
 
 - **Default.** Every turn runs with the full permission manifest that foreground turns have today. This applies whether the user or a trigger started it.
 - **Review.** Before an action runs, a second model reads it and returns `allow` or `flag` with a one-sentence reason. The review sits at the Broker, which all four direct tools and codemode already pass through. One hook covers every action, including those from subagents.
-- **Flag.** A flagged action becomes a stored request, and the turn waits. Every attached client shows a notice. The approval screen is drawn by code from the stored action. It shows the exact tool, arguments, and working directory, and the reviewer's reason. It never shows text written by the agent as the description of the action. The user approves or denies. A denial is returned to the agent as a tool error with the reason.
+- **Flag.** A flagged action becomes a stored request, and the turn waits. Every attached client shows a notice. The approval screen is drawn by code from the stored action. It shows the exact tool, arguments, saved code, and working directory, and the reviewer's reason. It opens only with a key that means nothing in the composer. It never shows text written by the agent as the description of the action. The user approves or denies. A denial is returned to the agent as a tool error with the reason.
 - **What the reviewer sees.** The action, the instruction that started the turn (the user's message or the trigger's prompt), and the recent actions of the turn. It does not see raw outside content such as a webhook body, so text from a stranger cannot argue with it.
 - **What counts as dangerous.** This is a judgment, so a model makes it. Its instructions are a short editable file. The starting text covers destruction that is hard to undo, credentials leaving the machine, spending money, and actions that do not follow from the instruction. The user adds personal rules in plain language, such as "always ask before sending email".
 - **Reads are not reviewed.** An action whose declared effect class is `read` skips the review. The effect class is a declared fact about a tool, not a guess about meaning.
@@ -223,7 +228,7 @@ This replaces the separate principal, the permission profiles, and the trust mar
 Two more controls, both small:
 
 - **Stop.** One command halts every running and queued unattended turn and pauses all triggers until the user resumes them. The pause is one flag in SQLite and does not edit the trigger files. Cancelling a single run does not stop an agent that wakes on its next trigger.
-- **Hourly spend cap.** One number in configuration, covering all unattended work. Reaching it has the same effect as the stop command. It protects against a retry loop running overnight.
+- **Hourly spend cap.** One number in configuration, covering all unattended work, and a second one in tokens for models without a known price. Reaching it has the same effect as the stop command. It protects against a retry loop running overnight.
 
 The existing grants, reservations, and Capability gate stay as they are. This plan does not extend them.
 
@@ -294,7 +299,7 @@ Each phase ships by itself and leaves the product working.
 
 **Phase 3. Action review (built 2026-12-19).** `apps/noesis/src/action-review.ts` holds the rules, the fixed rule, and the reviewer call. The Broker calls it before each effect. The direct `execute` tool does not pass the Broker, so its source is reviewed at the same hook function before it runs. Verdicts are in `action_reviews`. Still to do on real sessions: measure the delay and the rate of wrong flags. The original scope was: add the reviewer hook at the Broker, the rules file, the stored request for a flagged action, and the fixed approval screen in the TUI. Measure the reviewer's delay and its rate of wrong flags on real sessions. This phase is useful in the TUI before any trigger exists, and it must be in place before unattended turns are.
 
-**Phase 4. Triggers and cron.** Generalize `user_intents`. Add trigger files, the cron source, the trigger list in the TUI, the stop command, and the spend cap. Teach the format in the `noesis` skill.
+**Phase 4. Triggers and cron (built 2026-12-19).** `apps/noesis/src/trigger-files.ts` reads the files, and `apps/noesis/src/unattended.ts` fires them, limits them, counts what they spend, and pauses them. `user_intents` has a `source` column and accepts a caller's id. `trigger_runs`, `unread_results`, `unattended_pause`, and `unattended_spend` hold what happened. A fire puts an item into the ordinary inbox of a session, and an ordinary turn takes it. `/triggers`, `/pause`, and `/unpause` are in the TUI, and `noesis triggers`, `pause`, and `resume` on the command line. A run can report to another conversation with `agents.send`. Reflection still happens after each turn, also after a triggered one, and its cost is outside the cap until Phase 5 replaces it.
 
 **Phase 5. Scheduled reflection.** Add the cursor, the digest, the load count, the built-in reflection trigger, and `/reflect`. Before switching, run the pass over past sessions with publishing turned off and compare its decisions with what per-turn reflection actually produced. Then remove the per-turn reflection job and the session review job. After this phase Noesis is a persistent, proactive agent on one machine.
 

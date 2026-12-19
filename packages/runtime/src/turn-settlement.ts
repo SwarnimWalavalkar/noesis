@@ -4,17 +4,18 @@ import type { EvidenceRef, ProjectRef } from "@noesis/domain";
 import type { NoesisWorkspaceStore } from "@noesis/workspace";
 import type { CapabilityCoordinator } from "./capability-coordinator.ts";
 import type { TurnResult } from "./index.ts";
+/** What gave a turn its input when no person did. */
+export type TurnInputOrigin =
+  | { readonly kind: "collaboration"; readonly mailboxMessageIds: readonly string[] }
+  | { readonly kind: "trigger" };
 export interface TurnSettlementRequest {
   readonly sessionId: string;
   readonly turnId: string;
   readonly input: string;
   readonly attachments?: readonly ComposerAttachment[];
   readonly sourceIntentId?: string;
-  /** A woken turn's input is a collaboration reminder, not a user message. */
-  readonly inputOrigin?: {
-    readonly kind: "collaboration";
-    readonly mailboxMessageIds: readonly string[];
-  };
+  /** Set when the input is not a message a person sent. */
+  readonly inputOrigin?: TurnInputOrigin;
   readonly occurredAt: string;
   readonly plan: FrozenTurnPlan;
   readonly execute: () => Promise<TurnResult>;
@@ -58,12 +59,10 @@ export function createTurnSettlement(options: TurnSettlementOptions): TurnSettle
           } as const)
             .addOptional(request.attachments?.length ? { attachments: request.attachments } : undefined)
             .addOptional(request.sourceIntentId ? { sourceIntentId: request.sourceIntentId } : undefined)
+            .addOptional(request.inputOrigin ? { origin: request.inputOrigin.kind } : undefined)
             .addOptional(
-              request.inputOrigin
-                ? {
-                    origin: request.inputOrigin.kind,
-                    mailboxMessageIds: [...request.inputOrigin.mailboxMessageIds],
-                  }
+              request.inputOrigin?.kind === "collaboration"
+                ? { mailboxMessageIds: [...request.inputOrigin.mailboxMessageIds] }
                 : undefined,
             )
             .add({

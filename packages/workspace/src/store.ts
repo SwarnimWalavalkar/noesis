@@ -44,6 +44,7 @@ import {
 } from "@noesis/domain";
 import { z } from "zod";
 import { createWorkspaceAuthorityBoundary } from "./authority-state.ts";
+import { createTriggerStateStore } from "./trigger-state.ts";
 import { createBackup, inspectWorkspaceIntegrity } from "./backup.ts";
 import { createCapabilityLifecycleStore } from "./capability-lifecycle.ts";
 import {
@@ -147,6 +148,7 @@ const SESSION_HAS_ACTIVITY = `(
   ))`;
 const SHOWN_MESSAGE = "json_extract(messages.metadata_json, '$.presentation') IS NOT 'reasoning'";
 const SESSION_PREVIEW_CHARACTERS = 500;
+const ACTION_REVIEW_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 // BOUNDARY: Operational identities canonicalize arbitrary adapter payloads into durable JSON.
 const persistedJsonValue = (value: unknown): JsonValue | undefined => {
   const encoded = JSON.stringify(value);
@@ -1297,6 +1299,9 @@ export async function createWorkspaceStore(
       await operational.codeExecutions.interruptRunning(interruptedAt);
       await operational.workflows.interruptRunning(interruptedAt);
       await operational.actionReviews.cancelWaiting(interruptedAt);
+      await operational.actionReviews.deleteOlderThan(
+        new Date(Date.parse(interruptedAt) - ACTION_REVIEW_RETENTION_MS).toISOString(),
+      );
     }
     registerWorkspaceRuntimeInternals(
       workspace,
@@ -2129,8 +2134,7 @@ function createOperationalRepositories(
       if (existing !== undefined) {
         if (
           existing.contentDigest !== contentDigest ||
-          existing.queuedBehindTurnId !== request.queuedBehindTurnId ||
-          existing.createdAt !== createdAt
+          existing.queuedBehindTurnId !== request.queuedBehindTurnId
         )
           throw new Error(`User intent ${intentId} already exists with a different identity`);
         return existing;
@@ -2154,12 +2158,13 @@ function createOperationalRepositories(
         "next_sequence",
       );
       db.prepare(`INSERT INTO user_intents(
-          intent_id, session_id, text, attachments_json, content_digest, delivery_mode, status, queue_sequence,
+          intent_id, session_id, source, text, attachments_json, content_digest, delivery_mode, status, queue_sequence,
           queued_behind_turn_id, target_turn_id, created_at, updated_at,
           promoted_at, delivered_at, unresolved_at, withdrawn_at, attempt_count
-        ) VALUES (?, ?, ?, ?, ?, 'turn', 'pending', ?, ?, NULL, ?, ?, NULL, NULL, NULL, NULL, 0)`).run(
+        ) VALUES (?, ?, ?, ?, ?, ?, 'turn', 'pending', ?, ?, NULL, ?, ?, NULL, NULL, NULL, NULL, 0)`).run(
         intentId,
         sessionId,
+        request.source ?? "client",
         request.text,
         JSON.stringify(attachments),
         contentDigest,
@@ -4208,11 +4213,21 @@ function createOperationalRepositories(
           .prepare("SELECT * FROM action_reviews WHERE session_id = ? ORDER BY reviewed_at, rowid")
           .all(sessionId)
           .map(decodeActionReview),
+      listDenied: async (sessionId: string, limit: number) =>
+        db
+          .prepare(`SELECT * FROM action_reviews WHERE session_id = ? AND user_decision = 'denied'
+             ORDER BY user_decided_at DESC, rowid DESC LIMIT ?`)
+          .all(sessionId, limit)
+          .map(decodeActionReview),
+      deleteOlderThan: async (reviewedAt: string) => {
+        db.prepare("DELETE FROM action_reviews WHERE reviewed_at < ?").run(reviewedAt);
+      },
       cancelWaiting: async (cancelledAt: string) => {
         db.prepare(`UPDATE action_reviews SET user_decision = 'cancelled', user_decided_at = ?
            WHERE verdict = 'flag' AND user_decision IS NULL`).run(cancelledAt);
       },
     }),
+    triggers: createTriggerStateStore(database),
     codeExecutions: Object.freeze({
       get: async (executionId: string) =>
         decodeOptional(

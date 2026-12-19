@@ -21,6 +21,7 @@ import {
   type ServerStatus,
   type SessionFrame,
   type SubAgentFrame,
+  type UnattendedState,
   type WireReply,
 } from "@noesis/protocol";
 
@@ -368,6 +369,25 @@ export async function connectToServer(address: ServerAddress): Promise<NoesisCon
       emit({ type: "reset" });
     });
 
+  /** Follows a stream whose every frame is the whole state, so there is nothing to resume from. */
+  const followWhole = <Frame extends ClientPortFrame>(
+    name: ClientPortStream,
+    input: readonly unknown[],
+    listener: (frame: Frame) => void,
+  ): (() => void) =>
+    stream<Frame>(listener, async (signal, emit) => {
+      for (let failures = 0; ; failures += 1) {
+        await readFrames<Frame>(name, input, signal, (frame) => {
+          failures = 0;
+          emit(frame);
+        }).catch((cause: unknown) => {
+          // Asking this server again cannot help. The session's own follow tells the person.
+          if (hasErrorCode(cause, "version-mismatch")) throw cause;
+        });
+        await pause(Math.min(250 * 2 ** failures, LONGEST_RETRY_MS), signal);
+      }
+    });
+
   const port: NoesisClientPort = {
     get handshake() {
       return handshake;
@@ -412,25 +432,18 @@ export async function connectToServer(address: ServerAddress): Promise<NoesisCon
       follow("followSession", (sequence) => [sessionId, sequence], listener, after),
     listRequests: request("listRequests"),
     followRequests: (listener, clientId) =>
-      stream(listener, async (signal, emit) => {
-        // Every connection starts with the whole list, so there is nothing to resume from.
-        for (let failures = 0; ; failures += 1) {
-          await readFrames<readonly ClientRequest[]>("followRequests", [clientId], signal, (pending) => {
-            failures = 0;
-            emit(pending);
-          }).catch((cause: unknown) => {
-            // Asking this server again cannot help. The session's own follow tells the person.
-            if (hasErrorCode(cause, "version-mismatch")) throw cause;
-          });
-          await pause(Math.min(250 * 2 ** failures, LONGEST_RETRY_MS), signal);
-        }
-      }),
+      followWhole<readonly ClientRequest[]>("followRequests", [clientId], listener),
     answerRequest: request("answerRequest"),
     readSubAgents: request("readSubAgents"),
     inspectSubAgent: request("inspectSubAgent"),
     getSubAgentTranscript: request("getSubAgentTranscript"),
     followSubAgents: (sessionId, listener, after) =>
       follow("followSubAgents", (sequence) => [sessionId, sequence], listener, after),
+    listTriggers: request("listTriggers"),
+    setTriggerEnabled: request("setTriggerEnabled"),
+    pauseUnattended: request("pauseUnattended"),
+    resumeUnattended: request("resumeUnattended"),
+    followUnattended: (listener) => followWhole<UnattendedState>("followUnattended", [], listener),
     listSkills: request("listSkills"),
     inspectSkill: request("inspectSkill"),
     listPrograms: request("listPrograms"),

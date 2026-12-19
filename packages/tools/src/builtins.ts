@@ -7,6 +7,7 @@ import { dirname, isAbsolute, join, matchesGlob, relative, resolve, sep } from "
 import { createConditionalObject, type JsonValue, sha256 } from "@noesis/domain";
 import { createEffectExecutionFailure } from "@noesis/policy";
 import { z } from "zod";
+import { childEnvironment } from "./child-environment.ts";
 import { defineTool, type ToolDefinition } from "./index.ts";
 import { MAX_TOOL_TEXT_BYTES } from "./limits.ts";
 const textBound = z.string().max(MAX_TOOL_TEXT_BYTES);
@@ -161,9 +162,11 @@ function isWithin(root: string, path: string): boolean {
     (displacement !== ".." && !displacement.startsWith(`..${sep}`) && !isAbsolute(displacement))
   );
 }
-function projectPath(root: string, path: string): string {
-  const requested = resolvedPath(root, path);
-  if (!isWithin(root, requested)) throw new Error(`Path is outside the active project: ${path}`);
+/** `others` are canonical directories outside the project that the tools may use as well. */
+function projectPath(project: string, path: string, others: readonly string[] = []): string {
+  const requested = resolvedPath(project, path);
+  const root = [project, ...others].find((candidate) => isWithin(candidate, requested));
+  if (root === undefined) throw new Error(`Path is outside the active project: ${path}`);
   let existing = requested;
   while (true) {
     try {
@@ -293,7 +296,7 @@ async function runProcess(input: {
     const detached = process.platform !== "win32";
     const child = spawn(input.command, input.args, {
       cwd: input.cwd,
-      env: process.env,
+      env: childEnvironment(),
       detached,
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -813,6 +816,8 @@ async function searchWithoutRipgrep(input: {
 }
 export interface CreateLocalWorkToolsOptions {
   readonly cwd: string;
+  /** Existing directories outside `cwd` that the file tools may list, search, and write as well. */
+  readonly otherDirectories?: readonly string[];
   readonly fileMutationCoordinator?: FileMutationCoordinator;
   readonly searchCommand?: string;
   readonly maxShellOutputArtifactBytes?: number;
@@ -850,6 +855,8 @@ export function createFileMutationCoordinator(): FileMutationCoordinator {
 export function createLocalWorkTools(options: CreateLocalWorkToolsOptions): readonly ToolDefinition[] {
   const cwd = resolve(options.cwd);
   const projectRoot = realpathSync(cwd);
+  const otherDirectories = (options.otherDirectories ?? []).map((directory) => realpathSync(directory));
+  const workPath = (path: string): string => projectPath(projectRoot, path, otherDirectories);
   const searchCommand = options.searchCommand ?? "rg";
   const maxShellOutputArtifactBytes =
     options.maxShellOutputArtifactBytes ?? DEFAULT_MAX_SHELL_OUTPUT_ARTIFACT_BYTES;
@@ -863,6 +870,7 @@ export function createLocalWorkTools(options: CreateLocalWorkToolsOptions): read
     Object.freeze({
       adapterRevision: "local-work-tools-v1",
       cwd,
+      otherDirectories,
       tool,
       extra,
     });
@@ -931,11 +939,11 @@ export function createLocalWorkTools(options: CreateLocalWorkToolsOptions): read
     }),
     effect: ({ path = "." }) => ({
       effect: "read",
-      resource: `directory:${projectPath(projectRoot, path)}`,
+      resource: `directory:${workPath(path)}`,
       estimatedCost: 0,
     }),
     execute: async ({ path = "." }) => {
-      const absolute = projectPath(projectRoot, path);
+      const absolute = workPath(path);
       const entries = await readdir(absolute, { withFileTypes: true });
       // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
       return {
@@ -978,11 +986,11 @@ export function createLocalWorkTools(options: CreateLocalWorkToolsOptions): read
     }),
     effect: ({ path = "." }) => ({
       effect: "read",
-      resource: `search:${projectPath(projectRoot, path)}`,
+      resource: `search:${workPath(path)}`,
       estimatedCost: 0,
     }),
     execute: async ({ query, path = ".", glob, maxMatches = 200 }, context) => {
-      const absolute = projectPath(projectRoot, path);
+      const absolute = workPath(path);
       const reportedPath = resolvedPath(cwd, path);
       const args = [
         "--line-number",
@@ -1047,11 +1055,11 @@ export function createLocalWorkTools(options: CreateLocalWorkToolsOptions): read
     identityMaterial: identity("files.write", { contractRevision: "write-or-replace-v2" }),
     effect: ({ path }) => ({
       effect: "write",
-      resource: `file:${projectPath(projectRoot, path)}`,
+      resource: `file:${workPath(path)}`,
       estimatedCost: 1,
     }),
     execute: async (input, context) => {
-      const absolute = projectPath(projectRoot, input.path);
+      const absolute = workPath(input.path);
       const reportedPath = resolvedPath(cwd, input.path);
       if (input.mode === "replace") {
         const result = await replaceExactText({

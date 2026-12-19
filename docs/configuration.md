@@ -44,6 +44,10 @@ Noesis stores local state under `~/.noesis/` by default. Set model options and t
     "enabled": true,
     "thinkingLevel": "low"
   },
+  "unattended": {
+    "maxDollarsPerHour": 5,
+    "maxTokensPerHour": 5000000
+  },
   "server": {}
 }
 ```
@@ -54,7 +58,7 @@ Noesis stores local state under `~/.noesis/` by default. Set model options and t
 
 `reflection` configures the model that reviews each exchange for lasting lessons. An exchange is one turn and your reaction to it. Noesis reflects on a turn when you send your next message, or after the session has been idle for `idleMinutes`. Set `provider` and `model` to use a smaller model. Without them, reflection uses the foreground route. Reasoning defaults to `low`, because most exchanges teach nothing lasting. Changes apply when Noesis next starts.
 
-`review` configures the model that checks the agent's actions. See [Review the agent's actions](#review-the-agents-actions). `server.listen` is the address on which the server answers [your other devices](#use-it-from-your-other-devices).
+`review` configures the model that checks the agent's actions. See [Review the agent's actions](#review-the-agents-actions). `unattended` limits what [triggers](#run-work-on-a-schedule) may spend. `server.listen` is the address on which the server answers [your other devices](#use-it-from-your-other-devices).
 
 Earlier versions also accepted `learning`, `autonomy`, and `experiments` sections. Noesis never applied them. Files that still contain them load normally, and the next configuration change removes them.
 
@@ -78,7 +82,7 @@ Changes made this way apply without a restart where possible:
 - Foreground model defaults apply the next time Noesis starts a session without a chosen route, normally the next launch. Use `/provider`, `/model`, or `/reasoning` to change the current session.
 - Command-line flags and `NOESIS_*` environment variables still take precedence. Noesis tells you when one of them overrides a change.
 
-A change to `review` applies from the next action and always asks you first.
+A change to `review` applies from the next action and always asks you first. The same goes for a change to `unattended`, except that the reviewer decides whether to ask.
 
 When Noesis needs you to sign in, it opens the sign-in overlay in the terminal. OAuth providers open your browser. API keys go into a masked field. The key goes directly to protected storage; it never appears in the conversation, tool results, or logs. Subagents cannot change configuration or credentials.
 
@@ -86,7 +90,9 @@ The default context budget is 160,000 tokens. Set `context.tokenBudget` to anoth
 
 ### Review the agent's actions
 
-Before the agent changes something, runs a command, or reaches the network, a second model reads that action. It lets ordinary work run and flags what looks dangerous. A flagged action waits until you approve or deny it. Every open `noesis` shows it, and the first answer counts. Press ↓ and Enter to deny, and type a reason if you like. The agent gets that reason.
+Before the agent changes something, runs a command, or reaches the network, a second model reads that action. It lets ordinary work run and flags what looks dangerous. A flagged action waits until you approve or deny it. Every open `noesis` shows a line above the composer that says how many actions wait, and the first answer counts.
+
+Press Ctrl+R to open the oldest one. Nothing you type in the composer can approve it. On its screen, Space reads on, Ctrl+Y approves, Ctrl+N denies and asks for an optional reason that the agent gets, and Escape closes the screen and leaves the action waiting. Approving works only after you have seen every line.
 
 You decide what gets flagged. The rules are in `~/.noesis/review-rules.md`, which Noesis creates with its default text before the first review. Edit it in plain language, up to 16,000 characters. Changes apply from the next action. The default rules ask about destruction that is hard to undo, secrets leaving the machine, spending money, messages and posts to other people, changes to the review itself or the server's token, and actions that do not follow from what you asked for.
 
@@ -96,13 +102,21 @@ You decide what gets flagged. The rules are in `~/.noesis/review-rules.md`, whic
 | `review.provider` / `review.model` | The model that reviews. Choose a small, fast one, because the agent waits for it. Without them, it is the session's own model. |
 | `review.thinkingLevel`             | The reviewer's reasoning. The default is `low`.                                                                                |
 
-Some actions always wait for you, whatever the reviewer thinks: writing `review-rules.md`, `config.json`, or `server-token.json` in the Noesis home with the file tool, any command or code that names `review-rules.md`, and a change to the `review` settings. An action also waits when the reviewer fails, gives no valid answer, or takes longer than 30 seconds.
+These actions always wait for you, whatever the reviewer thinks, because code checks for them:
 
-The reviewer sees your rules, your message, the last 10 actions of the turn, and the action itself. It does not see what tools returned. Arguments of more than 40,000 characters reach it shortened, and it is told so. You always see them in full.
+- writing `review-rules.md`, `config.json`, or `server-token.json` in the Noesis home with the file tool
+- a change to the `review` settings with `config.update`
+- an action that is longer than 160,000 characters, or whose review fails, gives no valid answer, or takes longer than 30 seconds
 
-A program that the agent runs through `execute` is reviewed as a whole before it starts, and so is each tool call it makes. What its own JavaScript does in between, and what a saved Program does, is judged only from the source or name the reviewer saw.
+Everything else rests on the reviewer. It is told to flag every other way to change Noesis's own controls, such as editing those files from the shell, `noesis server stop`, or a program that connects to the server's socket. It is a model and can miss one. The agent runs as your user, so nothing on this computer keeps it from your files by force.
 
-Every verdict is kept in the `action_reviews` table of `~/.noesis/database/noesis.sqlite`, with the tool, shortened arguments, reason, the reviewer's model and delay, and your decision:
+The reviewer sees your rules, what you asked for, your recent denials in the session with their reasons, the last 10 actions, and the whole action. It never sees what tools returned, files you attached, or input you piped into `noesis run`.
+
+A program that the agent runs through `execute` is reviewed as a whole before it starts, and so is each tool call it makes. For a saved Program, the reviewer and you see the exact code of the revision that will run.
+
+`review.provider` and `review.model` belong together. If you set only one, the other comes from `agent`. `config.update` refuses a pair that does not exist.
+
+Every verdict is kept in the `action_reviews` table of `~/.noesis/database/noesis.sqlite` for 30 days, with the tool, shortened arguments, reason, the reviewer's model and delay, and your decision:
 
 ```sh
 sqlite3 ~/.noesis/database/noesis.sqlite \
@@ -125,6 +139,47 @@ See [long sessions and compaction](session-compaction.md) for the design and its
 Automatic compaction is enabled by default. Before a new turn, Noesis uses the same notebook compactor if history exceeds its allocation. To disable automatic compaction, ask Noesis to turn it off, or set `context.autoCompact` to `false` and restart Noesis. Manual `/compact` remains available. With automation disabled, an over-budget turn stops with guidance instead of silently dropping history.
 
 The notebook uses at most one quarter of the history allocation, capped at 8,000 estimated tokens. If an existing note exceeds a reduced allocation, increase `context.tokenBudget` or shorten the new request. `/compact` cannot shrink an immutable note, and the selected model still limits the available budget.
+
+## Run work on a schedule
+
+Ask Noesis for it: "every weekday at 9, check my open pull requests". Noesis writes a trigger, which is one Markdown file in `~/.noesis/triggers/`. You can write or change these files yourself in any editor. `morning.md`:
+
+```markdown
+---
+source: cron
+schedule: "0 9 * * 1-5"
+timezone: Europe/Berlin
+session: fresh
+project: /Users/me/work/app
+enabled: true
+---
+
+Check my open pull requests with `gh`. Start with the ones whose checks fail, and say why.
+If no check fails, answer exactly [silent].
+```
+
+| Setting    | What it does                                                                                                            |
+| ---------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `source`   | Always `cron`.                                                                                                          |
+| `schedule` | Five cron fields: minute, hour, day of the month, month, day of the week.                                               |
+| `timezone` | An IANA time zone. The default is the one of the computer that runs Noesis.                                             |
+| `session`  | `fresh`, the default, gives every run a new session. Any other name is one session that the runs of this trigger share. |
+| `project`  | The absolute directory the run works in. The default is `<home>/workspace`.                                             |
+| `enabled`  | `false` turns the trigger off. The default is `true`.                                                                   |
+
+The text below is the prompt. A change counts from the next second on. A file with a mistake does not run, and `/triggers` shows what is wrong with it. Files in a project folder are never triggers, so cloning a repository cannot schedule anything.
+
+| Command                          | What it does                                                                                                                             |
+| -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `/triggers` or `noesis triggers` | Lists each trigger with its next run, its last run and result, and its file. `/triggers` also turns one on or off and opens its session. |
+| `/pause` or `noesis pause`       | Stops everything triggers started, takes their waiting runs back, and starts nothing more.                                               |
+| `/unpause` or `noesis resume`    | Lets them run again.                                                                                                                     |
+
+A run is an ordinary turn with the same permissions and the same [review of its actions](#review-the-agents-actions). Nobody has to be there. An action that needs your approval waits for you. When a run has something to say or fails, every open `noesis` shows it until you open its session, and `/resume` marks that session. A run that answers `[silent]` gives no notice.
+
+A due time is skipped when the server was not running, the computer slept, triggers were paused, or the last run of the same trigger still goes. Skipped runs are not made up for. At most two runs work at the same time, and they never hold up a turn you start. The background server does not start by itself after a restart of the computer. Opening `noesis` starts it.
+
+`unattended.maxDollarsPerHour` is the most that triggers and the work they cause may spend in any hour. The default is $5, which is about 10 to 25 ordinary runs. Reaching it does what `/pause` does and says why, and resuming starts a new hour. Some models have no known price, such as those of a subscription. Their tokens count toward `unattended.maxTokensPerHour` instead, 5,000,000 by default. The cost of reflecting on these runs is not included. The amount is checked after each model call, so the last call can go over it.
 
 ## Reopen a session
 
@@ -161,11 +216,11 @@ noesis run --continue "Now fix the first one"
 noesis run --session SESSION_ID "And the second"
 ```
 
-The answer goes to standard output and everything else to standard error. With both an argument and piped input, the prompt is the argument followed by the input, as in `git diff | noesis run "Review this"`.
+The answer goes to standard output and everything else to standard error. With both an argument and piped input, as in `git diff | noesis run "Review this"`, the argument is the prompt and the input goes along as an attached file. The reviewer of the agent's actions takes only the argument as your words.
 
 The exit code is 0 when the turn completed and 1 when it failed, when the server went away, or when your prompt can no longer run because another client took it out of the queue or the queue was paused. It is 130 when you pressed Ctrl+C or the command was told to stop, which also stops the turn.
 
-If the turn needs an answer from a person, an open `noesis` of the same home shows the question. With none open, the turn is told that nobody can answer. An [action that needs your approval](#review-the-agents-actions) waits instead. The command prints how to open the session in another terminal and approve it there.
+If the turn needs an answer from a person, an open `noesis` of the same home shows the question. With none open, the turn is told that nobody can answer. An [action that needs your approval](#review-the-agents-actions) waits instead. The command prints how to open the session in another terminal and approve it there. With `--standalone`, and on Windows, no other terminal can join, so the action is denied, the command says so, and the turn goes on.
 
 ## The background server
 

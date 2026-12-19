@@ -41,6 +41,7 @@ If a problem is unclear, Noesis thinks with you. If the outcome is clear, it doe
 - Continue, resume, or fork sessions. Search earlier conversations with citations.
 - Close the terminal while Noesis works, and open the session again later or [from another device](docs/configuration.md#the-background-server).
 - Run one prompt from a script with `noesis run`.
+- Have Noesis [work on a schedule](docs/configuration.md#run-work-on-a-schedule), and stop all of it with one command.
 - Keep long sessions going with automatic compaction into continuity notes. Inspect them with `/context`.
 - Combine tools in JavaScript with `execute`, delegate to subagents, and save reusable scripts and workflows.
 - Connect local and remote MCP servers, including OAuth, from `/mcp`.
@@ -129,6 +130,8 @@ If you used Capabilities in Noesis 0.0.5 or earlier, see [bring back your Capabi
 | `/skills`, `/programs`, `/program MODE NAME`, `/runs` | Inspect instructional resources, Programs, and run records.                                  |
 | `/fork`                                               | Create a new session from the current session.                                               |
 | `/queue resume`                                       | Resume a queue that you paused.                                                              |
+| `/triggers`                                           | See what runs on a schedule, turn it on or off, and open its session.                        |
+| `/pause`, `/unpause`                                  | Stop everything that triggers started, or let them run again.                                |
 
 Press `?` in the terminal for the full command and keyboard reference.
 

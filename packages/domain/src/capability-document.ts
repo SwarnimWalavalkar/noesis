@@ -45,7 +45,8 @@ function yamlValue(value: string): string {
     ? line
     : JSON.stringify(line);
 }
-function unquoted(value: string): string | undefined {
+/** A frontmatter value without its quotes, or undefined when they do not match. */
+export function frontmatterValue(value: string): string | undefined {
   // A single-quoted YAML string escapes a quote by doubling it.
   if (value.startsWith("'")) {
     const inner = value.slice(1, -1);
@@ -142,8 +143,15 @@ function parseFrontmatter(
   return { ok: true, fields };
 }
 
-/** Reads the editable part of a Capability file, in either format. This checks syntax only. */
-export function parseCapabilityDocument(text: string): CapabilityDocumentParseResult {
+/**
+ * Splits a Markdown file into the fields of its frontmatter and its body. Each field is one line.
+ * `frontmatterValue` takes the quotes off its value.
+ */
+export function readFrontmatter(
+  text: string,
+):
+  | { readonly ok: true; readonly fields: ReadonlyMap<string, string>; readonly body: string }
+  | { readonly ok: false; readonly error: string } {
   const normalized = text.replaceAll("\r\n", "\n");
   if (!normalized.startsWith("---\n"))
     return { ok: false, error: "The file must start with a --- line that opens the frontmatter" };
@@ -151,7 +159,14 @@ export function parseCapabilityDocument(text: string): CapabilityDocumentParseRe
   if (close < 0) return { ok: false, error: "The frontmatter needs a closing --- line" };
   const frontmatter = parseFrontmatter(normalized.slice(4, close));
   if (!frontmatter.ok) return frontmatter;
-  const { fields } = frontmatter;
+  return { ok: true, fields: frontmatter.fields, body: normalized.slice(close + 5) };
+}
+
+/** Reads the editable part of a Capability file, in either format. This checks syntax only. */
+export function parseCapabilityDocument(text: string): CapabilityDocumentParseResult {
+  const parsed = readFrontmatter(text);
+  if (!parsed.ok) return parsed;
+  const { fields, body } = parsed;
   const folderFormat = fields.has("metadata");
   const allowed: readonly string[] = folderFormat ? FOLDER_FIELDS : LEGACY_FIELDS;
   for (const key of fields.keys()) {
@@ -166,7 +181,7 @@ export function parseCapabilityDocument(text: string): CapabilityDocumentParseRe
   }
   const read = (key: string) => {
     const value = fields.get(key);
-    return value === undefined ? undefined : unquoted(value);
+    return value === undefined ? undefined : frontmatterValue(value);
   };
   const name = folderFormat ? (read("metadata.title") ?? read("name")) : read("name");
   const when = folderFormat ? read("metadata.when") : read("when");
@@ -174,11 +189,10 @@ export function parseCapabilityDocument(text: string): CapabilityDocumentParseRe
   if (!name) return { ok: false, error: "The frontmatter needs a name" };
   if (!when) return { ok: false, error: "The frontmatter needs a when line" };
   if (!description) return { ok: false, error: "The frontmatter needs a description" };
-  const rest = normalized.slice(close + 5);
   // The notes start at the marker on a line of its own; guidance may quote the marker text.
-  const lines = rest.split("\n");
+  const lines = body.split("\n");
   const markerLine = lines.findIndex((line) => line.trim() === CAPABILITY_NOTES_MARKER);
-  const guidance = (markerLine < 0 ? rest : lines.slice(0, markerLine).join("\n")).trim();
+  const guidance = (markerLine < 0 ? body : lines.slice(0, markerLine).join("\n")).trim();
   if (guidance.length === 0) return { ok: false, error: "The guidance below the frontmatter is empty" };
   return { ok: true, content: { name, when, description, guidance } };
 }

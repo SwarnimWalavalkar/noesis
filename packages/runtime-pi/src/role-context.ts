@@ -10,7 +10,7 @@ const DEFAULT_EVIDENCE_REFS = 64;
 const isolatedRoleMessageNames = {
   session_compactor: ["compaction_input"],
   session_titler: ["first_message"],
-  action_reviewer: ["review_rules", "instruction", "recent_actions", "action"],
+  action_reviewer: ["review_rules", "instruction", "denied_actions", "recent_actions", "action"],
   reflector: [
     "settled_turn",
     "current_capabilities",
@@ -45,8 +45,8 @@ export function createDefaultRoleContextPolicy(role: AgentRole): RoleContextPoli
     createConditionalObject({
       policyId: foreground ? "foreground-bounded-v1" : `${role}-isolated-v1`,
       maxMessages: compactor ? 2 : DEFAULT_MAX_MESSAGES,
-      maxCharactersPerMessage: compactor ? 4000000 : reviewer ? 48000 : DEFAULT_MESSAGE_CHARACTERS,
-      maxTotalCharacters: compactor ? 4000000 : reviewer ? 96000 : DEFAULT_TOTAL_CHARACTERS,
+      maxCharactersPerMessage: compactor ? 4000000 : reviewer ? 160000 : DEFAULT_MESSAGE_CHARACTERS,
+      maxTotalCharacters: compactor ? 4000000 : reviewer ? 240000 : DEFAULT_TOTAL_CHARACTERS,
       maxEvidenceRefs: DEFAULT_EVIDENCE_REFS,
       maxTools: foreground ? 32 : 0,
     } as const)

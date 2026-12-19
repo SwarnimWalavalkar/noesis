@@ -1,3 +1,4 @@
+import { createConditionalObject } from "@noesis/domain";
 import type { InteractionSnapshot, NoesisClientPort, TurnInteractionEvent } from "@noesis/protocol";
 
 /** The exit code a shell gives a program that Ctrl+C ended. */
@@ -8,20 +9,28 @@ export interface PromptOutput {
   readonly writeError: (line: string) => void;
 }
 
+export interface Prompt {
+  /** The person's own words. The action reviewer takes only these as what the person asked for. */
+  readonly text: string;
+  /** What was piped in next to them. It goes along as an attached file, because others may have written it. */
+  readonly pipedInput?: string;
+}
+
 /**
  * Sends one prompt to a session, writes what the assistant says as it says it, and resolves to the
  * exit code once the turn ended. Aborting `interrupt` stops the turn.
  *
  * Nobody is here to answer a question. One this session raises is left to another client when there
  * is one, and is otherwise answered as unavailable, so the turn goes on without it. An action that
- * waits for approval waits until some client decides.
+ * waits for approval waits until some client decides, unless no other client can ever attach.
  */
 export async function runPrompt(
   port: NoesisClientPort,
   trailId: string,
-  prompt: string,
+  prompt: Prompt,
   output: PromptOutput,
   interrupt: AbortSignal,
+  options: { readonly othersCanAttach: boolean },
 ): Promise<number> {
   const { promise: exitCode, resolve: finish } = Promise.withResolvers<number>();
   let intentId: string | undefined;
@@ -139,23 +148,44 @@ export async function runPrompt(
       const { requestId, sessionId } = request;
       if (sessionId !== trailId || announced.has(requestId)) continue;
       announced.add(requestId);
-      if (request.kind === "action")
+      const isAction = request.kind === "action";
+      if (isAction && options.othersCanAttach) {
         output.writeError(
           `Waiting for approval to run ${request.action.tool}. Open \`noesis --resume ${trailId}\` in another terminal to approve or deny it.`,
         );
-      else
-        void port
-          .answerRequest(
-            requestId,
-            { kind: "unpresentable", message: "Nobody is here to answer: this is a headless run." },
-            clientId,
-          )
-          .catch(() => undefined);
+        continue;
+      }
+      if (isAction)
+        output.writeError(
+          `Did not run ${request.action.tool}, which needs your approval: ${request.action.reason} No other terminal can open a standalone run to approve it.`,
+        );
+      const message = isAction
+        ? "This is a standalone run, so nobody can approve it."
+        : "Nobody is here to answer: this is a headless run.";
+      void port.answerRequest(requestId, { kind: "unpresentable", message }, clientId).catch(() => undefined);
     }
   }, clientId);
   interrupt.addEventListener("abort", stop, { once: true });
   try {
-    const submitted = await port.interact(trailId, { type: "submit", text: prompt });
+    const { text, pipedInput } = prompt;
+    const submitted = await port.interact(
+      trailId,
+      createConditionalObject({ type: "submit" as const, text })
+        .addOptional(
+          pipedInput === undefined
+            ? undefined
+            : {
+                attachments: [
+                  {
+                    name: "piped-input.txt",
+                    mimeType: "text/plain",
+                    data: Buffer.from(pipedInput).toString("base64"),
+                  },
+                ],
+              },
+        )
+        .finish(),
+    );
     intentId = submitted.intentId;
     const held = early;
     early = undefined;

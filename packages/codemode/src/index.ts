@@ -8,7 +8,12 @@ import {
   sha256,
   toJsonValue,
 } from "@noesis/domain";
-import { type FrozenToolDescriptor, type ToolBroker, type ToolInvocationResult } from "@noesis/tools";
+import {
+  childEnvironment,
+  type FrozenToolDescriptor,
+  type ToolBroker,
+  type ToolInvocationResult,
+} from "@noesis/tools";
 import { z } from "zod";
 const DEFAULT_MAX_OUTPUT_BYTES = 256 * 1024;
 const DEFAULT_MAX_PROGRESS_BYTES = 256 * 1024;
@@ -425,6 +430,7 @@ export function createCodeModeRuntime(options: CreateCodeModeRuntimeOptions): Co
     const controller = new AbortController();
     const child = fork(new URL("./runner.mjs", import.meta.url), [], {
       cwd: options.cwd,
+      env: childEnvironment(),
       stdio: ["ignore", "pipe", "pipe", "ipc"],
       serialization: "advanced",
     });

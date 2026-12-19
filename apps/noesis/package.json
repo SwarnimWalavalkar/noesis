@@ -23,6 +23,7 @@
     "@noesis/tools": "workspace:*",
     "@noesis/tui": "workspace:*",
     "@noesis/workspace": "workspace:*",
+    "croner": "11.1.0",
     "zod": "4.6.7"
   }
 }

@@ -1,4 +1,5 @@
-import type { FormElicitationResult } from "@noesis/protocol";
+import type { FormElicitationResult, UnattendedState } from "@noesis/protocol";
+import type { JsonValue } from "@noesis/domain";
 import type { NoesisAgentRuntime } from "@noesis/agent-types";
 import { describe, expect, test, vi } from "vitest";
 import { presentClientRequests, startNoesisTui, type TuiInteractionPresenter } from "../src/index.ts";
@@ -344,7 +345,7 @@ describe("TUI elicitation requests", () => {
     expect(await requests.listRequests()).toHaveLength(0);
   });
 
-  test("shows an action that waits exactly as it will run, and decides nothing by accident", async () => {
+  test("an action waits beside the composer, and only deliberate keys on its whole screen decide it", async () => {
     const agent: NoesisAgentRuntime = {
       name: "approval-scripted",
       run: async () => await Promise.reject(new Error("No turn runs here")),
@@ -359,13 +360,21 @@ describe("TUI elicitation requests", () => {
       terminal,
     );
     await vi.waitFor(() => expect(terminal.output).toContain("● IDLE"));
-    const shows = async (text: string, from = 0) =>
-      await vi.waitFor(() => expect(terminal.output.slice(from)).toContain(text));
+    let seen = 0;
+    const shows = async (text: string) =>
+      await vi.waitFor(() => expect(terminal.output.slice(seen)).toContain(text));
+    const press = (keys: string): void => {
+      seen = terminal.output.length;
+      terminal.send(keys);
+    };
+    const [review, approve, deny] = ["\u0012", "\u0019", "\u000e"];
+    const nested = Array.from({ length: 60 }).reduce<JsonValue>((inner) => [inner], "deepest");
     const ask = (command: string) =>
       requests.ask.approveAction(
         {
           tool: "shell.run",
-          arguments: { command, cwd: "app" },
+          arguments: { command, nested },
+          program: { revisionId: "revision_7", source: "return await tools.files.list({});" },
           workingDirectory: "/work/app",
           project: "/work",
           flaggedBy: "reviewer",
@@ -375,37 +384,162 @@ describe("TUI elicitation requests", () => {
         { sessionId: "trail_elsewhere", turnId: "turn" },
       );
     const filler = Array.from({ length: 80 }, (_, index) => `echo ${String(index)}`);
-    const denied = ask(["echo a\u202eb\u200b", ...filler, "rm -rf ./data"].join("\n"));
+    const first = ask(["echo a\u202eb\u200b", ...filler, "rm -rf ./data"].join("\n"));
+    const second = ask("make clean");
+    await shows("2 actions wait for your approval · ctrl+r review · oldest in another session");
+
+    // Recalling and sending the last prompt, and every other key of the composer, leaves them waiting.
+    for (const key of ["\u001b[A", ENTER, approve, deny, "y", ENTER]) terminal.send(key);
+    expect(terminal.output).not.toContain("An action waits for your approval");
+    expect(await requests.listRequests()).toHaveLength(2);
+
+    // Keys pressed before the screen was drawn do not count.
+    press(review);
+    terminal.send(approve);
     for (const shown of [
       "An action waits for your approval",
       "Tool: shell.run",
       "Working directory: /work/app",
-      "Project: /work",
       "Session: another session, trail_elsewhere",
       "The reviewer model's opinion: It deletes a directory.",
       // Characters that could disguise the command are written out.
       "echo a\\u{202e}b\\u{200b}",
       "more lines below",
+      "read to the end to approve",
     ])
       await shows(shown);
+    for (const key of ["\u001b[A", ENTER, approve, "y", ENTER]) terminal.send(key);
+    press("\u001b");
+    await shows("2 actions wait for your approval");
     expect(terminal.output).not.toContain("rm -rf ./data");
-    terminal.send(ENTER);
-    for (let page = 0; page < 10; page += 1) terminal.send(" ");
-    await shows("rm -rf ./data");
-    expect(await requests.listRequests()).toHaveLength(1);
-    terminal.send(DOWN);
-    terminal.send(ENTER);
+
+    press(review);
+    await shows("more lines below");
+    for (let page = 0; page < 12; page += 1) {
+      terminal.send(" ");
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    }
+    for (const shown of [
+      "rm -rf ./data",
+      "deepest",
+      "The saved code it runs, in full (revision_7):",
+      "return await tools.files.list({});",
+      "ctrl+y approve and run it",
+    ])
+      await shows(shown);
+    press(deny);
     await shows("Deny. Why?");
     terminal.type("Not the data.");
     terminal.send(ENTER);
-    await expect(denied).resolves.toEqual({ action: "deny", reason: "Not the data." });
+    await expect(first).resolves.toEqual({ action: "deny", reason: "Not the data." });
 
-    const before = terminal.output.length;
-    const approved = ask("make clean");
-    await shows("make clean", before);
-    terminal.send("\u001b[A");
+    // The next one opens only when asked for, so a held key cannot decide it too.
+    terminal.send(approve);
+    await shows("1 action waits for your approval");
+    expect(await requests.listRequests()).toHaveLength(1);
+    press(review);
+    await shows("make clean");
+    press(" ");
+    await shows("ctrl+y approve and run it");
+    press(approve);
+    await expect(second).resolves.toEqual({ action: "approve" });
+    await vi.waitFor(async () => expect(await requests.listRequests()).toHaveLength(0));
+    terminal.send("\u0015");
+    terminal.type("/quit\n");
+    await running;
+  });
+
+  test("/triggers lists them, turns one off, opens its session, and shows what is paused or new", async () => {
+    const base = createInMemoryTestRuntime(
+      {
+        name: "triggers-scripted",
+        run: async () => await Promise.reject(new Error("No turn runs here")),
+        steer: async () => await Promise.reject(new Error("No turn runs here")),
+        async abort() {},
+      },
+      createClientRequestStore(),
+    );
+    const { trailId } = await base.startTrail({ title: "morning" });
+    let enabled = true;
+    let state: UnattendedState = {
+      unread: [
+        {
+          sessionId: trailId,
+          trigger: "morning",
+          outcome: "completed",
+          preview: "3 new issues",
+          finishedAt: "2026-03-02T08:01:00.000Z",
+        },
+      ],
+    };
+    let listener: ((next: UnattendedState) => void) | undefined;
+    const change = (next: UnattendedState): void => {
+      state = next;
+      listener?.(state);
+    };
+    const read: string[] = [];
+    const terminal = createTestTerminal();
+    const running = startNoesisTui(
+      {
+        ...base,
+        readSession: async (sessionId) => {
+          read.push(sessionId);
+          return await base.readSession(sessionId);
+        },
+        listTriggers: async () => [
+          {
+            name: "broken",
+            path: "/home/triggers/broken.md",
+            enabled: false,
+            error: "schedule: no such time",
+          },
+          {
+            name: "morning",
+            path: "/home/triggers/morning.md",
+            enabled,
+            schedule: {
+              expression: "0 9 * * 1-5",
+              timezone: "Europe/Berlin",
+              words: "every weekday at 09:00",
+            },
+            lastRun: { at: "2026-03-02T08:00:00.000Z", state: "completed", sessionId: trailId },
+          },
+        ],
+        setTriggerEnabled: async (_name, next) => void (enabled = next),
+        pauseUnattended: async () =>
+          change({ ...state, paused: { reason: "You paused it.", at: "2026-03-02T09:00:00.000Z" } }),
+        resumeUnattended: async () => change({ unread: state.unread }),
+        followUnattended: (follow) => {
+          listener = follow;
+          follow(state);
+          return () => undefined;
+        },
+      },
+      {},
+      terminal,
+    );
+    const shows = async (text: string, since = 0) =>
+      await vi.waitFor(() => expect(terminal.output.slice(since)).toContain(text));
+    await shows("! /triggers · morning: 3 new issues");
+    terminal.type("/pause");
     terminal.send(ENTER);
-    await expect(approved).resolves.toEqual({ action: "approve" });
+    await shows("! Triggers are paused · /unpause to resume · You paused it.");
+
+    terminal.type("/triggers");
+    terminal.send(ENTER);
+    await shows("schedule: no such time");
+    terminal.send("\u001b[B");
+    await shows("/home/triggers/morning.md");
+    await shows("every weekday at 09:00");
+    let seen = terminal.output.length;
+    terminal.type("t");
+    await vi.waitFor(() => expect(enabled).toBe(false));
+    await shows("morning              off", seen);
+    terminal.type("p");
+    await vi.waitFor(() => expect(state.paused).toBeUndefined());
+    seen = read.length;
+    terminal.send(ENTER);
+    await vi.waitFor(() => expect(read.slice(seen)).toEqual([trailId]));
     terminal.type("/quit\n");
     await running;
   });

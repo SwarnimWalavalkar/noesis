@@ -1,3 +1,4 @@
+import { usageOf } from "./usage.ts";
 import { installPromptCacheKey } from "./prompt-cache.ts";
 import { AgentHarness, TODO_CONTEXT, type AgentLane } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, Models, UserMessage } from "@earendil-works/pi-ai";
@@ -157,18 +158,6 @@ function assistantReasoning(message: AssistantMessage): string {
     )
     .filter(Boolean)
     .join("\n\n");
-}
-
-function usageOf(message: AssistantMessage): AgentUsage {
-  const totalTokens =
-    message.usage.totalTokens ||
-    message.usage.input + message.usage.output + message.usage.cacheRead + message.usage.cacheWrite;
-  return Object.freeze({
-    inputTokens: message.usage.input + message.usage.cacheRead + message.usage.cacheWrite,
-    outputTokens: message.usage.output,
-    totalTokens,
-    estimatedCost: message.usage.cost.total,
-  });
 }
 
 function addUsage(total: AgentUsage, next: AgentUsage): AgentUsage {

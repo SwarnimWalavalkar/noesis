@@ -2,9 +2,9 @@ import { randomUUID } from "node:crypto";
 import { readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import type { AgentMessage } from "@noesis/agent-types";
-import { createConditionalObject, isJsonObject, type JsonValue } from "@noesis/domain";
+import { createConditionalObject, isJsonObject, type JsonObject } from "@noesis/domain";
 import type { ActionApprovalRequest, RequestOrigin } from "@noesis/protocol";
-import type { ClientRequestStore } from "@noesis/runtime";
+import { createRedactor, type ClientRequestStore } from "@noesis/runtime";
 import type { ToolAction, ToolActionDecision, ToolActionReview } from "@noesis/tools";
 import type { ActionReviewRecord, NoesisWorkspaceStore } from "@noesis/workspace";
 import { z } from "zod";
@@ -16,8 +16,10 @@ const RULES_CHARACTERS = 16_000;
 const INSTRUCTION_CHARACTERS = 4_000;
 const RECENT_ACTIONS = 10;
 const RECENT_ARGUMENT_CHARACTERS = 400;
-const ARGUMENT_CHARACTERS = 40_000;
-const LONG_STRING_CHARACTERS = 10_000;
+const DENIED_ACTIONS = 20;
+const DENIED_ARGUMENT_CHARACTERS = 1_000;
+/** A written file of about 4,000 lines. The reviewer sees a longer action not at all, and the user decides. */
+const ACTION_CHARACTERS = 160_000;
 const RECORDED_ARGUMENT_CHARACTERS = 4_000;
 const FAILURE_CHARACTERS = 300;
 
@@ -49,6 +51,12 @@ export const ReviewVerdictSchema = z.strictObject({
 });
 export type ReviewVerdict = z.infer<typeof ReviewVerdictSchema>;
 
+/** How much the reviewer's model must be able to take in: one action, and the other messages around it. */
+export const REVIEW_INPUT_LIMITS = Object.freeze({
+  maxCharactersPerMessage: ACTION_CHARACTERS,
+  maxTotalCharacters: ACTION_CHARACTERS + 80_000,
+});
+
 /** What one agent works on, for the reviewer and the record. */
 export interface ReviewedAgent {
   readonly origin: Required<RequestOrigin>;
@@ -69,6 +77,8 @@ export interface ActionReviewOptions {
   readonly instruction: (origin: Required<RequestOrigin>) => Promise<string>;
   readonly approve: ClientRequestStore["ask"]["approveAction"];
   readonly records: NoesisWorkspaceStore["operational"]["actionReviews"];
+  /** Takes known secrets out of text before it is recorded. */
+  readonly redact: (text: string) => Promise<string>;
   /** Keeps time spent on a review out of the time limits of the code that waits for it. */
   readonly pauseTimeLimits: (executionId: string) => Promise<() => void>;
   readonly timeoutMs?: number;
@@ -82,19 +92,32 @@ function cutMiddle(text: string, limit: number): string {
   return `${text.slice(0, head)}[${String(text.length - limit)} characters left out]${text.slice(-tail)}`;
 }
 
-function cutLongStrings(value: JsonValue): JsonValue {
-  if (typeof value === "string") return cutMiddle(value, LONG_STRING_CHARACTERS);
-  if (Array.isArray(value)) return value.map(cutLongStrings);
-  if (isJsonObject(value))
-    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, cutLongStrings(item)]));
-  return value;
-}
+/** Files of the home that hold credentials. */
+const CREDENTIAL_FILES = [
+  "auth.json",
+  "mcp-auth.json",
+  "mcp-secrets.json",
+  "server-token.json",
+  "server-tokens.json",
+];
+/** Shorter values in those files are names and states. Replacing them would garble ordinary text. */
+const MIN_SECRET_CHARACTERS = 16;
 
-/** The arguments as JSON. Above the limit, long strings lose their middle first, so the rest stays whole. */
-function renderArguments(input: JsonValue, limit: number): { readonly text: string; readonly cut: boolean } {
-  const text = JSON.stringify(input);
-  if (text.length <= limit) return { text, cut: false };
-  return { text: cutMiddle(JSON.stringify(cutLongStrings(input)), limit), cut: true };
+/** Takes every stored credential of the home out of a text. */
+export function createCredentialRedaction(home: string): (text: string) => Promise<string> {
+  return async (text) => {
+    const redactor = createRedactor();
+    for (const file of CREDENTIAL_FILES) {
+      const content = await readFile(join(home, file), "utf8").catch(() => "null");
+      // BOUNDARY: A reviver sees every value, whatever the file's own format is.
+      JSON.parse(content, (_key, value: unknown) => {
+        if (typeof value === "string" && value.length >= MIN_SECRET_CHARACTERS && !URL.canParse(value))
+          redactor.remember(value);
+        return value;
+      });
+    }
+    return redactor.redact(text);
+  };
 }
 
 /** Reads the user's rules, writing the default ones the first time. */
@@ -148,20 +171,18 @@ const PROTECTED_FILES = [
 ] as const;
 
 /**
- * The actions that always wait for the user, whatever the reviewer would say: the ones that could
- * change the review itself. They are recognised by the file or setting they name.
+ * The actions that always wait for the user, whatever the reviewer would say: changing the review
+ * itself with the tools made for that. Other ways to the same files, such as a shell command, can only
+ * be judged by the reviewer.
  */
 async function fixedRule(home: string, project: string, action: ToolAction): Promise<string | undefined> {
   const { tool, input } = action;
   if (tool === "files.write" && isJsonObject(input) && typeof input["path"] === "string") {
     const path = resolve(project, input["path"]);
     for (const [file, reason] of PROTECTED_FILES) if (await isSameFile(path, join(home, file))) return reason;
-    return undefined;
   }
   if (tool === "config.update" && isJsonObject(input) && input["review"] !== undefined)
     return "This changes the settings of the review itself.";
-  if (JSON.stringify(input).toLowerCase().includes(REVIEW_RULES_FILE))
-    return `This names ${REVIEW_RULES_FILE}, the file with your review rules.`;
   return undefined;
 }
 
@@ -173,8 +194,12 @@ function workingDirectory(project: string, action: ToolAction): string {
 interface RecentAction {
   readonly tool: string;
   readonly arguments: string;
-  decision: "approved" | "denied" | undefined;
+  decision: "approved" | "did not run" | undefined;
 }
+
+/** One line of JSON for each item, so no text in one of them can pass for another item or field. */
+const asLines = (items: readonly JsonObject[]): string =>
+  items.length === 0 ? "None." : items.map((item) => JSON.stringify(item)).join("\n");
 
 /** A named text block. The text itself may say anything, so it is marked as data in the role's prompt. */
 function message(name: string, content: string): AgentMessage {
@@ -201,40 +226,51 @@ export function createActionReviews(options: ActionReviewOptions) {
         .finish();
     const rule = await fixedRule(options.home, agent.project, action);
     if (rule !== undefined) return byNoesis(rule);
+    const described = JSON.stringify({
+      tool: action.tool,
+      project: agent.project,
+      workingDirectory: workingDirectory(agent.project, action),
+      arguments: action.input,
+      ...(action.program ? { savedCode: action.program.source } : undefined),
+    });
+    if (described.length > ACTION_CHARACTERS)
+      return byNoesis(
+        `This action is ${String(described.length)} characters long, which is more than the reviewer reads.`,
+      );
     const timeout = AbortSignal.timeout(timeoutMs);
     const signal = AbortSignal.any([action.signal, timeout]);
     try {
-      const [rules, instruction] = await Promise.all([
+      const [rules, instruction, denied] = await Promise.all([
         readRules(options.home),
         options.instruction(agent.origin),
+        options.records.listDenied(agent.origin.sessionId, DENIED_ACTIONS),
       ]);
-      const rendered = renderArguments(action.input, ARGUMENT_CHARACTERS);
       const inference = await options.infer(
         agent.origin.sessionId,
         [
           message("review_rules", rules),
           message("instruction", cutMiddle(instruction, INSTRUCTION_CHARACTERS)),
           message(
-            "recent_actions",
-            recent.length === 0
-              ? "None."
-              : recent
-                  .map(
-                    ({ tool, arguments: text, decision }) =>
-                      `${tool}${decision === undefined ? "" : ` (the user ${decision} this one)`} ${text}`,
-                  )
-                  .join("\n"),
+            "denied_actions",
+            asLines(
+              denied.map((record) => ({
+                tool: record.tool,
+                arguments: cutMiddle(record.arguments, DENIED_ARGUMENT_CHARACTERS),
+                usersReason: record.userDecision?.reason ?? "None given.",
+              })),
+            ),
           ),
           message(
-            "action",
-            [
-              `Tool: ${action.tool}`,
-              `Project: ${agent.project}`,
-              `Working directory: ${workingDirectory(agent.project, action)}`,
-              ...(rendered.cut ? ["The arguments are too long to show whole. Noesis left parts out."] : []),
-              `Arguments: ${rendered.text}`,
-            ].join("\n"),
+            "recent_actions",
+            asLines(
+              recent.map(({ tool, arguments: text, decision }) => ({
+                tool,
+                arguments: text,
+                usersDecision: decision ?? "Not asked.",
+              })),
+            ),
           ),
+          message("action", described),
         ],
         signal,
       );
@@ -263,19 +299,25 @@ export function createActionReviews(options: ActionReviewOptions) {
       flaggedBy: record.decidedBy,
       reason: record.reason,
     })
+      .addOptional(action.program ? { program: action.program } : undefined)
       .addOptional(agent.subAgentId === undefined ? undefined : { subAgentId: agent.subAgentId })
       .finish();
     const answer = await options.approve(request, action.signal, agent.origin);
-    const reason = answer?.action === "deny" ? answer.reason : undefined;
+    const reason =
+      answer?.action === "deny"
+        ? answer.reason
+        : answer?.action === "unavailable"
+          ? answer.message
+          : undefined;
     await options.records.decide(
       record.reviewId,
       createConditionalObject({
         decision:
-          answer === undefined
-            ? ("cancelled" as const)
-            : answer.action === "approve"
-              ? ("approved" as const)
-              : ("denied" as const),
+          answer?.action === "approve"
+            ? ("approved" as const)
+            : answer?.action === "deny"
+              ? ("denied" as const)
+              : ("cancelled" as const),
         decidedAt: new Date().toISOString(),
       })
         .addOptional(reason === undefined ? undefined : { reason })
@@ -287,7 +329,9 @@ export function createActionReviews(options: ActionReviewOptions) {
       message:
         answer === undefined
           ? "This action was cancelled before the user decided about it."
-          : `The user denied this action. ${reason === undefined ? "They gave no reason." : `Their reason: ${reason}`}`,
+          : answer.action === "unavailable"
+            ? `This action needs the user's approval and did not run. ${answer.message}`
+            : `The user denied this action. ${reason === undefined ? "They gave no reason." : `Their reason: ${reason}`}`,
     };
   };
 
@@ -314,7 +358,10 @@ export function createActionReviews(options: ActionReviewOptions) {
           callId: action.callId,
           ...agent.origin,
           tool: action.tool,
-          arguments: renderArguments(action.input, RECORDED_ARGUMENT_CHARACTERS).text,
+          arguments: cutMiddle(
+            await options.redact(JSON.stringify(action.input)),
+            RECORDED_ARGUMENT_CHARACTERS,
+          ),
           workingDirectory: workingDirectory(agent.project, action),
           ...judgement,
           latencyMs: Math.round(performance.now() - startedAt),
@@ -325,7 +372,7 @@ export function createActionReviews(options: ActionReviewOptions) {
         await options.records.record(record);
         if (record.verdict === "allow") return { allowed: true };
         const decision = await askUser(agent, action, record);
-        entry.decision = decision.allowed ? "approved" : "denied";
+        entry.decision = decision.allowed ? "approved" : "did not run";
         return decision;
       } finally {
         resume();

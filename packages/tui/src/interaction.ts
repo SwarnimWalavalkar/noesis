@@ -59,14 +59,24 @@ export interface TuiInteractionPresenter {
     request: ProviderAuthenticationRequest,
     requestId: string,
   ) => PresentedInteraction<{ readonly action: "cancel" } | undefined>;
-  /** Asks whether an action may run. Without it, actions are left for another client. */
+  /**
+   * Asks whether an action may run. Closing it without a decision leaves the action waiting. Without
+   * this, actions are left for another client.
+   */
   readonly presentAction?: (
     request: ActionApprovalRequest,
     sessionId: string | undefined,
   ) => PresentedInteraction<ActionApprovalResult | undefined>;
+  /**
+   * The actions that wait, oldest first. They are never shown by themselves, because a key the person
+   * is typing must not reach them: `review` opens the oldest one when the person asks for it.
+   */
+  readonly onWaitingActions?: (actions: readonly WaitingAction[], review: () => void) => void;
   /** Opens a page on this machine. Without it, page requests are left for another client. */
   readonly openUrl?: (url: string) => Promise<void>;
 }
+
+export type WaitingAction = Extract<ClientRequest, { readonly kind: "action" }>;
 
 type PresentableRequest = Extract<
   ClientRequest,
@@ -78,7 +88,6 @@ const isPresentable = (
   presenter: TuiInteractionPresenter,
   request: ClientRequest,
 ): request is PresentableRequest =>
-  (request.kind === "action" && presenter.presentAction !== undefined) ||
   request.kind === "form" ||
   request.kind === "url" ||
   (request.kind === "provider-sign-in" && request.signInId === undefined);
@@ -128,6 +137,7 @@ const SIGN_IN_RECHECK_MS = 1_000;
 
 /**
  * Shows the runtime's waiting requests one at a time, oldest first, and sends back the answers.
+ * An action that waits for approval is only announced, and opens when the person asks for it.
  * A request settled elsewhere closes here. Stopping closes the open one but leaves it waiting,
  * because another client may still answer it.
  *
@@ -159,12 +169,23 @@ export function presentClientRequests(
   const isWaiting = (requestId: string): boolean =>
     !stopped && waiting.some((request) => request.requestId === requestId);
 
+  const waitingActions = (): readonly WaitingAction[] =>
+    waiting.filter(
+      (request): request is WaitingAction => request.kind === "action" && !finished.has(request.requestId),
+    );
+  const announceActions = (): void => presenter.onWaitingActions?.(waitingActions(), reviewAction);
+  const reviewAction = (): void => {
+    const [oldest] = waitingActions();
+    if (oldest && !stopped && !shown) show(oldest);
+  };
   const showNext = (): void => {
     if (stopped || shown) return;
     const request = waiting
       .filter((candidate) => isPresentable(presenter, candidate))
       .find(({ requestId }) => !finished.has(requestId) && !setAside.has(requestId));
-    if (!request) return;
+    if (request) show(request);
+  };
+  const show = (request: PresentableRequest): void => {
     const { requestId } = request;
     const presented = presentRequest(presenter, request, problems.get(requestId));
     const current = { requestId, close: presented.cancel };
@@ -172,6 +193,10 @@ export function presentClientRequests(
     void presented.result.then(async (response) => {
       if (shown !== current) return;
       shown = undefined;
+      if (!response && request.kind === "action") {
+        showNext();
+        return;
+      }
       if (!response) {
         setAside.add(requestId);
         setTimeout(() => {
@@ -182,6 +207,7 @@ export function presentClientRequests(
         return;
       }
       finish(requestId);
+      announceActions();
       showNext();
       const outcome = await retryWhile(
         () => isWaiting(requestId),
@@ -190,6 +216,7 @@ export function presentClientRequests(
       if (outcome?.status !== "invalid") return;
       finished.delete(requestId);
       problems.set(requestId, outcome.message);
+      announceActions();
       showNext();
     });
   };
@@ -221,6 +248,7 @@ export function presentClientRequests(
       current.close();
     }
     if (openUrl) openPages(openUrl);
+    announceActions();
     showNext();
   }, clientId);
 
@@ -546,6 +574,7 @@ export function createTuiInteractionPresenter(options: {
   readonly currentSessionId?: () => string | undefined;
   readonly openUrl?: (url: string) => Promise<void>;
   readonly onActiveChange?: (active: boolean) => void;
+  readonly onWaitingActions?: TuiInteractionPresenter["onWaitingActions"];
   /** Presents provider sign-in through the `/provider` authentication overlay. */
   readonly authenticateProvider?: TuiInteractionPresenter["presentProviderAuthentication"];
 }): TuiInteractionPresenter {
@@ -620,6 +649,7 @@ export function createTuiInteractionPresenter(options: {
     },
   })
     .addOptional(options.openUrl ? { openUrl: options.openUrl } : undefined)
+    .addOptional(options.onWaitingActions ? { onWaitingActions: options.onWaitingActions } : undefined)
     .finish();
   return Object.freeze(presenter);
 }

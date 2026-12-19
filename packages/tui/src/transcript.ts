@@ -65,9 +65,21 @@ export function renderMessageBlock(
   if (width <= 0) return [];
   if (message.origin === "collaboration") return renderCollaborationBlock(message, width, colorEnabled);
   const label =
-    message.role === "user" ? speakers.user : message.role === "assistant" ? speakers.assistant : "NOTE";
+    message.origin === "trigger"
+      ? "TRIGGER · started this turn"
+      : message.role === "user"
+        ? speakers.user
+        : message.role === "assistant"
+          ? speakers.assistant
+          : "NOTE";
   const labelColor =
-    message.role === "user" ? ANSI.cyan : message.role === "assistant" ? ANSI.green : ANSI.yellow;
+    message.origin === "trigger"
+      ? ANSI.magenta
+      : message.role === "user"
+        ? ANSI.cyan
+        : message.role === "assistant"
+          ? ANSI.green
+          : ANSI.yellow;
   const shownLabel = width === 1 ? (label[0] ?? "") : elideText(label, width);
   // Both speakers carry a rail so the conversation scans as a dialogue; notes stay unadorned.
   const rail = width >= 3 ? (message.role === "system" ? "  " : "│ ") : "";

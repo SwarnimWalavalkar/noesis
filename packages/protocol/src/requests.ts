@@ -94,11 +94,14 @@ export interface OpenUrlRequest {
 
 /**
  * An action of the agent that waits for a person. A client draws it from these fields only. Nothing
- * here is a description the agent wrote: `arguments` are what will run, exactly and in full.
+ * here is a description the agent wrote: `arguments` and `program` are what will run, exactly and in
+ * full.
  */
 export interface ActionApprovalRequest {
   readonly tool: string;
   readonly arguments: JsonValue;
+  /** The stored code that runs, when the arguments only name it. */
+  readonly program?: { readonly revisionId: string; readonly source: string };
   readonly workingDirectory: string;
   readonly project: string;
   /** The subagent that wants it, when it is not the session's own agent. */

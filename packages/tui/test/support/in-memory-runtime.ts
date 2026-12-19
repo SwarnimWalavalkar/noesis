@@ -652,6 +652,14 @@ export function createInMemoryTestRuntime(
     listRequests: requests.listRequests,
     followRequests: requests.followRequests,
     answerRequest: requests.answerRequest,
+    listTriggers: async () => [],
+    setTriggerEnabled: async () => undefined,
+    pauseUnattended: async () => undefined,
+    resumeUnattended: async () => undefined,
+    followUnattended: (listener) => {
+      listener({ unread: [] });
+      return () => undefined;
+    },
     resumeTrail,
     moveTrail,
     listProjects: async () => [],

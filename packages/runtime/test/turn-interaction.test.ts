@@ -36,6 +36,7 @@ function createIntentStore(): TurnInteractionIntentStore & {
         createConditionalObject({
           intentId: request.intentId,
           sessionId: request.sessionId,
+          source: request.source ?? "client",
           text: request.text,
           contentDigest: `digest:${request.text}`,
           deliveryMode: "turn",
@@ -117,6 +118,7 @@ function createIntentStore(): TurnInteractionIntentStore & {
       return update({
         intentId,
         sessionId,
+        source: "client",
         text,
         contentDigest: `digest:${text}`,
         deliveryMode: "steer",
@@ -134,6 +136,7 @@ function createIntentStore(): TurnInteractionIntentStore & {
       update({
         intentId,
         sessionId,
+        source: "client",
         text,
         contentDigest: `digest:${text}`,
         deliveryMode: "steer",

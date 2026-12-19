@@ -6,6 +6,7 @@ import {
   type SessionView,
   type TrailState,
   type TurnInteractionEvent,
+  type UnattendedState,
   hasErrorCode,
 } from "@noesis/protocol";
 import { lastContentEntryIndex, tuiUserInputAction } from "./timeline-adapter.ts";
@@ -33,11 +34,14 @@ import { boundedInspectorText, TUI_TIMINGS, type ShutdownSettlement } from "./li
 import { createTuiInspectorOrchestration } from "./inspector-orchestration.ts";
 import { createContextInspector } from "./context-inspector.ts";
 import { createTuiLearningOrchestration } from "./learning.ts";
+import { waitingActionsNotice } from "./action-approval.ts";
+import { unattendedNotices } from "./triggers.ts";
 import { createTuiInteractionOrchestration } from "./interaction-orchestration.ts";
 import { createTuiMcpOrchestration } from "./mcp.ts";
 import { createOptimisticPromptEcho } from "./optimistic-prompt.ts";
 import {
   createHeaderView,
+  createAttentionView,
   createHelpView,
   createInputLabelView,
   createNoesisView,
@@ -186,6 +190,15 @@ export async function startNoesisTui(
   const queuedInputsView = createQueuedInputsView(view, () => terminal.rows);
   const inputLabelView = createInputLabelView(view, () => terminal.rows);
   const helpView = createHelpView(view, () => terminal.rows);
+  let unattended: UnattendedState = { unread: [] };
+  const stopFollowingUnattended = runtime.followUnattended((state) => {
+    unattended = state;
+    tui.requestRender();
+  });
+  const attentionView = createAttentionView(colorEnabled, () => {
+    const actions = waitingActionsNotice(interactions.waitingActions(), view.state.trailId);
+    return [...(actions === undefined ? [] : [actions]), ...unattendedNotices(unattended)];
+  });
   let phase: "picker" | "main" | "stopped" = session.mode === "pick" ? "picker" : "main";
   let exclusiveCommands: ExclusiveCommandBarrier | undefined;
   let turnGeneration = 0,
@@ -284,6 +297,7 @@ export async function startNoesisTui(
       removeExitInputListener();
       removeSubAgentListener();
       stopFollowing();
+      stopFollowingUnattended();
       notifications.dispose();
       tui.requestRender();
       await waitForClosingFeedback();
@@ -418,8 +432,9 @@ export async function startNoesisTui(
       };
       activeTurnToken = token;
       resetStreamed();
-      if (interactionEvent.origin === "collaboration") {
-        view.dispatch({ type: "collaboration-delivered", text: interactionEvent.text });
+      const { origin } = interactionEvent;
+      if (origin) {
+        view.dispatch({ type: "input-delivered", origin, text: interactionEvent.text });
         tui.requestRender();
         return;
       }
@@ -448,7 +463,7 @@ export async function startNoesisTui(
       return;
     }
     if (interactionEvent.type === "reminder-delivered") {
-      view.dispatch({ type: "collaboration-delivered", text: interactionEvent.text });
+      view.dispatch({ type: "input-delivered", origin: "collaboration", text: interactionEvent.text });
       tui.requestRender();
       return;
     }
@@ -728,6 +743,10 @@ export async function startNoesisTui(
       }
       return undefined;
     }
+    if (matchesKey(data, "ctrl+r")) {
+      if (!interactions.reviewAction()) notify("No action waits for your approval.");
+      return { consume: true };
+    }
     // Navigation owns every byte; bypassing the editor preserves its draft and paste parser.
     if (navigationOwnsInput()) {
       if (matchesKey(data, "ctrl+c")) {
@@ -864,6 +883,7 @@ export async function startNoesisTui(
             selectProvider: selection.selectProvider,
             ensureProviderAuthenticated: selection.ensureProviderAuthenticated,
             selectSession: selection.selectSession,
+            openTriggers: selection.openTriggers,
           } as const)
             .addOptional(options.version ? { version: options.version } : undefined)
             .finish(),
@@ -912,6 +932,7 @@ export async function startNoesisTui(
     root.addChild(view);
     root.addChild(subagentsView);
     root.addChild(queuedInputsView);
+    root.addChild(attentionView);
     root.addChild(inputLabelView);
     root.addChild(editorSlot);
     root.addChild(statusView);
@@ -941,6 +962,7 @@ export async function startNoesisTui(
       tui.start();
     }
   } catch (error) {
+    stopFollowingUnattended();
     interactions.dispose();
     selection.dispose();
     learning.dispose();

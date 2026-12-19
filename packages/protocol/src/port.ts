@@ -40,12 +40,14 @@ import type {
   TrailSummary,
 } from "./sessions.ts";
 import type { SignInFrame, SignInTarget } from "./sign-in.ts";
+import type { TriggerSummary, UnattendedState } from "./triggers.ts";
 
 /** The members that send frames until stopped. Every other member besides the handshake is a request. */
 export type ClientPortStream =
   | "followSession"
   | "followRequests"
   | "followSubAgents"
+  | "followUnattended"
   | "holdQueue"
   | "signIn";
 export type ClientPortRequest = Exclude<keyof NoesisClientPort, ClientPortStream | "handshake">;
@@ -56,6 +58,7 @@ export type ClientPortFrame =
   | SubAgentFrame
   | SignInFrame
   | QueueHoldFrame
+  | UnattendedState
   | readonly ClientRequest[];
 
 /**
@@ -172,6 +175,17 @@ export interface NoesisClientPort {
     listener: (frame: SubAgentFrame) => void,
     after?: number,
   ) => () => void;
+
+  /** Every file in the home's `triggers` folder, also those that cannot run, by name. */
+  readonly listTriggers: () => Promise<readonly TriggerSummary[]>;
+  /** Writes `enabled` in the trigger's file. */
+  readonly setTriggerEnabled: (name: string, enabled: boolean) => Promise<void>;
+  /** Stops every running turn that nobody started by hand, drops the queued ones, and starts no more. */
+  readonly pauseUnattended: () => Promise<void>;
+  /** Lets triggers fire again. What was due in between is not made up for. */
+  readonly resumeUnattended: () => Promise<void>;
+  /** Sends the whole state now and again after every change. Reading a session marks its result read. */
+  readonly followUnattended: (listener: (state: UnattendedState) => void) => () => void;
 
   readonly listSkills: (sessionId: string) => Promise<readonly SkillSummary[]>;
   readonly inspectSkill: (sessionId: string, name: string) => Promise<SkillDetail | undefined>;

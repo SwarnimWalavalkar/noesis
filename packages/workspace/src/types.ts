@@ -102,6 +102,31 @@ export interface ActionReviewDecision {
   readonly decidedAt: string;
 }
 
+/** What happened to one trigger last. Its settings and prompt are only in its file. */
+export interface TriggerRunRecord {
+  readonly name: string;
+  /** The last due time that was handled, whether it fired or was skipped. */
+  readonly scheduledAt: string;
+  readonly fired?: {
+    readonly at: string;
+    readonly intentId: string;
+    readonly sessionId?: string;
+    readonly state: "queued" | "running" | "completed" | "failed" | "stopped";
+    readonly detail?: string;
+    readonly finishedAt?: string;
+  };
+  readonly skipped?: { readonly at: string; readonly reason: string };
+}
+
+/** A result of unattended work in a session that nobody has opened since. */
+export interface UnreadResultRecord {
+  readonly sessionId: string;
+  readonly trigger: string;
+  readonly outcome: "completed" | "failed";
+  readonly preview: string;
+  readonly finishedAt: string;
+}
+
 export interface ContextCheckpointSource {
   readonly messageId: string;
   readonly contentDigest: string;
@@ -141,10 +166,13 @@ export type ContextCheckpointActivationResult =
 export type UserIntentMode = "turn" | "steer";
 export type UserIntentStatus = "pending" | "held" | "dispatching" | "unresolved" | "delivered" | "withdrawn";
 export type UserIntentSteerOrigin = "explicit" | "queued";
+/** Who put an item in a session's queue. */
+export type UserIntentSource = "client" | "trigger" | "agent" | "webhook";
 
 export interface UserIntentRecord {
   readonly intentId: string;
   readonly sessionId: string;
+  readonly source: UserIntentSource;
   /** Cleared after delivery; the durable message becomes the sole authority for delivered text. */
   readonly text?: string;
   readonly attachments?: readonly ComposerAttachment[];
@@ -480,9 +508,12 @@ export interface OperationalRepositories {
     readonly listForSession: (sessionId: string) => Promise<readonly MessageRecord[]>;
   };
   readonly userIntents: {
+    /** Storing the same item again returns the one that is there. */
     readonly enqueue: (request: {
       readonly intentId: string;
       readonly sessionId: string;
+      /** Defaults to `client`. */
+      readonly source?: UserIntentSource;
       readonly text: string;
       readonly attachments?: readonly ComposerAttachment[];
       readonly queuedBehindTurnId?: string;
@@ -627,8 +658,61 @@ export interface OperationalRepositories {
     /** Records what became of a flagged action. The first decision stays. */
     readonly decide: (reviewId: string, decision: ActionReviewDecision) => Promise<void>;
     readonly listForSession: (sessionId: string) => Promise<readonly ActionReviewRecord[]>;
+    /** What the user denied last in a session, newest first, with the reasons they gave. */
+    readonly listDenied: (sessionId: string, limit: number) => Promise<readonly ActionReviewRecord[]>;
+    readonly deleteOlderThan: (reviewedAt: string) => Promise<void>;
     /** Cancels every flagged action that still waits. Its turn ended with the process that ran it. */
     readonly cancelWaiting: (cancelledAt: string) => Promise<void>;
+  };
+  readonly triggers: {
+    readonly listRuns: () => Promise<readonly TriggerRunRecord[]>;
+    readonly recordFire: (fire: {
+      readonly name: string;
+      readonly scheduledAt: string;
+      readonly intentId: string;
+      readonly sessionId: string;
+      readonly firedAt: string;
+    }) => Promise<void>;
+    readonly recordSkip: (skip: {
+      readonly name: string;
+      readonly scheduledAt: string;
+      readonly reason: string;
+    }) => Promise<void>;
+    readonly recordResult: (result: {
+      readonly intentId: string;
+      readonly result: "completed" | "failed";
+      readonly detail?: string;
+      readonly finishedAt: string;
+    }) => Promise<void>;
+    /** The queued and running items that triggers put in any session, oldest first. */
+    readonly listOpenItems: () => Promise<
+      readonly {
+        readonly intentId: string;
+        readonly sessionId: string;
+        readonly status: "pending" | "dispatching";
+      }[]
+    >;
+    /** The session a trigger keeps under a name in one project. */
+    readonly findSession: (session: {
+      readonly trigger: string;
+      readonly name: string;
+      readonly projectRoot?: string;
+    }) => Promise<string | undefined>;
+    readonly listUnread: () => Promise<readonly UnreadResultRecord[]>;
+    readonly putUnread: (result: UnreadResultRecord) => Promise<void>;
+    /** Resolves to whether there was something to clear. */
+    readonly clearUnread: (sessionId: string) => Promise<boolean>;
+    readonly getPause: () => Promise<{ readonly reason: string; readonly at: string } | undefined>;
+    readonly pause: (pause: { readonly reason: string; readonly at: string }) => Promise<void>;
+    /** Ends the pause and starts counting what is spent from zero. */
+    readonly resume: () => Promise<void>;
+    /** Adds one model call, forgets everything before `since`, and resolves to the sum that is left. */
+    readonly recordSpend: (spend: {
+      readonly dollars: number;
+      readonly unpricedTokens: number;
+      readonly at: string;
+      readonly since: string;
+    }) => Promise<{ readonly dollars: number; readonly unpricedTokens: number }>;
   };
   readonly codeExecutions: {
     readonly get: (executionId: string) => Promise<CodeExecutionRecord | undefined>;

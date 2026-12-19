@@ -13,3 +13,4 @@ export * from "./runtime-event-surface.ts";
 export * from "./safe-editor.ts";
 export * from "./session-picker.ts";
 export * from "./state.ts";
+export { describeTrigger } from "./triggers.ts";

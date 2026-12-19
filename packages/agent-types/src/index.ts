@@ -1187,6 +1187,8 @@ export interface NoesisAgentRuntime {
   readonly run: (
     request: AgentRuntimeRequest,
     emit: (event: AgentRuntimeEvent) => void,
+    /** Called with what each model call used, as soon as it ends. */
+    onUsage?: (usage: AgentUsage) => void,
   ) => Promise<AgentRuntimeResult>;
   readonly validateImages?: (provider: string, model: string, images: readonly AgentRuntimeImage[]) => void;
   readonly steer: (

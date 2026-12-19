@@ -369,6 +369,7 @@ async function exchangeReaction(
         message.sensitivity === "normal" &&
         message.metadata["turnId"] !== turn.turnId &&
         message.metadata["origin"] !== "collaboration" &&
+        message.metadata["origin"] !== "trigger" &&
         message.createdAt > turn.occurredAt,
     )
     .sort(

@@ -5,6 +5,7 @@ import { createTuiProviderAuthOrchestration } from "./provider-auth.ts";
 import { createTuiProviderPickerOrchestration } from "./provider-picker.ts";
 import { createTuiRoutePickerOrchestration } from "./route-picker.ts";
 import { createTuiSessionPickerOrchestration } from "./session-picker.ts";
+import { createTuiTriggersOrchestration } from "./triggers.ts";
 
 export function createTuiSelectionOrchestration(options: {
   readonly runtime: NoesisClientPort;
@@ -56,6 +57,7 @@ export function createTuiSelectionOrchestration(options: {
     currentTrailId: options.currentTrailId,
     directory: options.directory,
   });
+  const triggers = createTuiTriggersOrchestration(options);
   return Object.freeze({
     selectRoute: withRoutes(route.select),
     selectProvider: withRoutes(provider.select),
@@ -70,17 +72,20 @@ export function createTuiSelectionOrchestration(options: {
       };
     }) satisfies TuiInteractionPresenter["presentProviderAuthentication"],
     selectSession: session.select,
+    openTriggers: triggers.open,
     ownsKeyboardFocus: () =>
       route.ownsKeyboardFocus() ||
       provider.ownsKeyboardFocus() ||
       auth.ownsKeyboardFocus() ||
-      session.ownsKeyboardFocus(),
+      session.ownsKeyboardFocus() ||
+      triggers.ownsKeyboardFocus(),
     dispose() {
       disposed = true;
       route.dispose();
       provider.dispose();
       auth.dispose();
       session.dispose();
+      triggers.dispose();
     },
   });
 }
