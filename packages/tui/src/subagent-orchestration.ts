@@ -2,6 +2,7 @@ import type { NoesisClientPort } from "@noesis/protocol";
 import type { OverlayHandle, TUI } from "@earendil-works/pi-tui";
 import { createConditionalObject } from "@noesis/domain";
 import type { SubAgentInspection, SubAgentRuntimeEvent } from "@noesis/agent-types";
+import { errorMessage, keepsFailing, retryWhile } from "./retry.ts";
 import { createAgentViewOverlay } from "./agent-view.ts";
 import type { NoesisView } from "./rendering.ts";
 import { isActiveSubAgent, siblingAgents, type TuiAgentViewNavigation } from "./state.ts";
@@ -41,6 +42,9 @@ export function createTuiSubAgentOrchestration(options: {
   readonly view: NoesisView;
   readonly tui: TUI;
   readonly height: () => number;
+  /** The runtime is another program's and can come back after it stops. */
+  readonly attached: boolean;
+  readonly notify: (text: string) => void;
   readonly reportFailure: (cause: unknown) => void;
 }): TuiSubAgentOrchestration {
   const { view, tui } = options;
@@ -145,11 +149,13 @@ export function createTuiSubAgentOrchestration(options: {
     const next = siblings[(Math.max(0, index) + offset + siblings.length) % siblings.length];
     if (next) show(next.agentId, current.parents);
   };
-  const refresh = async (): Promise<void> => {
-    const subAgents = await options.runtime.listSubAgents();
-    if (disposed) return;
-    view.dispatch({ type: "subagents-hydrated", subAgents });
-    tui.requestRender();
+  const refresh = async (): Promise<number> => {
+    const { sequence, agents } = await options.runtime.readSubAgents();
+    if (!disposed) {
+      view.dispatch({ type: "subagents-hydrated", subAgents: agents });
+      tui.requestRender();
+    }
+    return sequence;
   };
   const onEvent = (event: SubAgentRuntimeEvent): void => {
     if (disposed) return;
@@ -163,13 +169,6 @@ export function createTuiSubAgentOrchestration(options: {
       tui.requestRender();
       return;
     }
-    if (event.type === "reminder-delivered") {
-      if (event.sessionId === view.state.trailId) {
-        view.dispatch({ type: "collaboration-delivered", text: event.text });
-        tui.requestRender();
-      }
-      return;
-    }
     if (event.type === "message" && event.status === "accepted" && event.recipient.kind === "foreground")
       view.dispatch({
         type: "notification-shown",
@@ -179,7 +178,22 @@ export function createTuiSubAgentOrchestration(options: {
     void refresh().catch(options.reportFailure);
     if (view.state.agentView?.agentId === event.agentId) void hydrate(event.agentId);
   };
-  const removeListener = options.runtime.subscribeSubAgents(onEvent);
+  let stopFollowing = (): void => undefined;
+  const follow = async (): Promise<void> => {
+    const sequence = await retryWhile(
+      () => !disposed,
+      refresh,
+      (cause, failures) => {
+        if (keepsFailing(failures)) options.notify(`Subagents aren't updating. ${errorMessage(cause)}`);
+      },
+    );
+    if (disposed || sequence === undefined) return;
+    stopFollowing = options.runtime.followSubAgents((frame) => {
+      if (frame.type === "event") onEvent(frame.event);
+      // A server that stopped may start again.
+      else if (frame.type === "reset" || options.attached) void follow();
+    }, sequence);
+  };
   // Agents keep their own clock: elapsed time and the pulse advance even while the session idles.
   const stopClock = startWorkingAnimation(
     () => !disposed && view.state.subAgents.some(isActiveSubAgent),
@@ -188,7 +202,7 @@ export function createTuiSubAgentOrchestration(options: {
       tui.requestRender();
     },
   );
-  void refresh().catch(options.reportFailure);
+  void follow();
   return Object.freeze({
     open,
     back,
@@ -199,7 +213,7 @@ export function createTuiSubAgentOrchestration(options: {
       disposed = true;
       stopClock();
       hideOverlay();
-      removeListener();
+      stopFollowing();
     },
   });
 }

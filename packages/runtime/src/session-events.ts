@@ -1,36 +1,31 @@
 import type { SessionFrame, SessionView, TurnInteractionEvent } from "@noesis/protocol";
-
-/** Settled history a briefly disconnected client can catch up on without reading the session again. */
-const RETAINED_EVENTS = 1_000;
-
-type EventFrame = Extract<SessionFrame, { readonly type: "event" }>;
+import { createFollowLog, type FollowLog, sendFrame } from "./follow-log.ts";
 
 interface SessionLog {
-  latest: number;
-  /** Every event after this number is either held or was replaced by a newer one that is. */
-  floor: number;
+  readonly events: FollowLog<TurnInteractionEvent>;
   /** The running turn, and the last event before it began. */
   turn?: { readonly turnId: string; readonly startsAfter: number };
-  /** Ordered by sequence. The key decides which older event a new one replaces. */
-  readonly held: Map<string, EventFrame>;
-  readonly followers: Set<(frame: SessionFrame) => void>;
 }
 
 /**
  * Numbers each session's events and sends them to every follower.
  *
  * This is delivery state, not a record. SQLite holds the session; a client that asks for events no
- * longer held here is told to read the session again.
+ * longer held here is told to read the session again. An idle session nobody follows holds none.
  */
 export interface SessionEventLog {
   readonly publish: (event: TurnInteractionEvent) => void;
   readonly follow: (sessionId: string, listener: (frame: SessionFrame) => void, after?: number) => () => void;
+  /** Whether any client is following the session now. */
+  readonly followed: (sessionId: string) => boolean;
   /** Loads a session's rows together with the number their followers should continue from. */
   readonly read: (
     sessionId: string,
     load: () => Promise<Omit<SessionView, "sequence">>,
   ) => Promise<SessionView>;
+  /** Tells followers the session was deleted. */
   readonly forget: (sessionId: string) => void;
+  /** Tells every follower, and everyone who follows later, that the runtime closed. */
   readonly close: () => void;
 }
 
@@ -47,23 +42,24 @@ export function createSessionEventLog(options: { readonly now?: () => number } =
   const logs = new Map<string, SessionLog>();
   let closed = false;
 
+  const releaseWhenIdle = (log: SessionLog): void => {
+    if (!log.turn && !log.events.followed()) log.events.release();
+  };
+
   const logFor = (sessionId: string): SessionLog => {
     const existing = logs.get(sessionId);
     if (existing) return existing;
-    // Starting from the clock keeps numbers rising across restarts, so a number handed out by an
-    // earlier process falls below the floor instead of matching an unrelated event.
-    const start = now() * 1_000;
-    const created: SessionLog = { latest: start, floor: start, held: new Map(), followers: new Set() };
+    const created: SessionLog = {
+      events: createFollowLog<TurnInteractionEvent>({
+        now,
+        heldAs,
+        // A client that joins during a turn needs all of it, because its view leaves the turn out.
+        keepAfter: () => created.turn?.startsAfter,
+        onUnfollowed: () => releaseWhenIdle(created),
+      }),
+    };
     logs.set(sessionId, created);
     return created;
-  };
-
-  const send = (listener: (frame: SessionFrame) => void, frame: SessionFrame): void => {
-    try {
-      listener(frame);
-    } catch {
-      // Followers render the interaction; they never own its lifecycle.
-    }
   };
 
   const trackTurn = (log: SessionLog, event: TurnInteractionEvent): void => {
@@ -71,52 +67,27 @@ export function createSessionEventLog(options: { readonly now?: () => number } =
     if (event.type !== "state") return;
     const turnId = event.snapshot.active?.turnId;
     if (turnId === undefined) delete log.turn;
-    else if (log.turn?.turnId !== turnId) log.turn = { turnId, startsAfter: log.latest - 1 };
+    else if (log.turn?.turnId !== turnId) log.turn = { turnId, startsAfter: log.events.latest() };
   };
 
-  const trim = (log: SessionLog): void => {
-    for (const [key, frame] of log.held) {
-      if (log.held.size <= RETAINED_EVENTS) return;
-      // A client that joins during a turn needs all of it, because its view leaves the turn out.
-      if (log.turn && frame.sequence > log.turn.startsAfter) return;
-      log.held.delete(key);
-      log.floor = frame.sequence;
-    }
-  };
-
-  const position = (log: SessionLog): number => log.turn?.startsAfter ?? log.latest;
+  const position = (log: SessionLog): number => log.turn?.startsAfter ?? log.events.latest();
 
   return Object.freeze({
     publish(event: TurnInteractionEvent) {
       if (closed) return;
       const log = logFor(event.type === "state" ? event.snapshot.sessionId : event.sessionId);
-      log.latest += 1;
-      const frame: EventFrame = Object.freeze({ type: "event", sequence: log.latest, event });
       trackTurn(log, event);
-      const key = heldAs(event, frame.sequence);
-      if (key !== undefined) {
-        log.held.delete(key);
-        log.held.set(key, frame);
-        trim(log);
-      }
-      for (const follower of log.followers) send(follower, frame);
+      log.events.publish(event);
+      if (event.type === "state") releaseWhenIdle(log);
     },
     follow(sessionId: string, listener: (frame: SessionFrame) => void, after?: number) {
-      if (closed) return () => undefined;
-      const log = logFor(sessionId);
-      if (after !== undefined && (after < log.floor || after > log.latest)) {
-        send(listener, Object.freeze({ type: "reset" }));
+      if (closed) {
+        sendFrame(listener, Object.freeze({ type: "ended", reason: "closed" }));
         return () => undefined;
       }
-      // A separate function per call lets the same listener follow twice and stop independently.
-      const follower = (frame: SessionFrame): void => listener(frame);
-      if (after !== undefined)
-        for (const frame of log.held.values()) if (frame.sequence > after) send(follower, frame);
-      log.followers.add(follower);
-      return () => {
-        log.followers.delete(follower);
-      };
+      return logFor(sessionId).events.follow(listener, after);
     },
+    followed: (sessionId: string) => logs.get(sessionId)?.events.followed() ?? false,
     async read(sessionId: string, load: () => Promise<Omit<SessionView, "sequence">>) {
       for (;;) {
         const log = logFor(sessionId);
@@ -136,11 +107,16 @@ export function createSessionEventLog(options: { readonly now?: () => number } =
       }
     },
     forget(sessionId: string) {
+      const log = logs.get(sessionId);
       logs.delete(sessionId);
+      log?.events.end("deleted");
     },
     close() {
+      if (closed) return;
       closed = true;
+      const open = Array.from(logs.values());
       logs.clear();
+      for (const log of open) log.events.end("closed");
     },
   });
 }

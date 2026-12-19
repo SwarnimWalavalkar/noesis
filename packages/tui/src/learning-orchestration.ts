@@ -13,7 +13,6 @@ export function createTuiLearningOrchestration(options: {
   readonly tui: TUI;
   readonly colorEnabled: boolean;
   readonly height: () => number;
-  readonly reportUnavailable: (message: string) => void;
 }): TuiLearningOrchestration {
   let handle: OverlayHandle | undefined;
   let overlay: LearningAuditOverlay | undefined;
@@ -34,26 +33,10 @@ export function createTuiLearningOrchestration(options: {
         handle.focus();
         return;
       }
-      const { inspectLearningAudit } = options.runtime;
-      if (!inspectLearningAudit) {
-        options.reportUnavailable("The learning audit isn't available here.");
-        options.tui.requestRender();
-        return;
-      }
       // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
       overlay = createLearningAuditOverlay(
         createConditionalObject({
-          runtime: createConditionalObject({
-            inspectLearningAudit,
-          } as const)
-            .addOptional(
-              options.runtime.manageCapability
-                ? {
-                    manageCapability: options.runtime.manageCapability,
-                  }
-                : undefined,
-            )
-            .finish(),
+          runtime: options.runtime,
           sessionId,
           activeOnly,
           colorEnabled: options.colorEnabled,

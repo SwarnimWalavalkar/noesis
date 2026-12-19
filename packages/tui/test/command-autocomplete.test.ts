@@ -102,7 +102,7 @@ describe("Noesis slash command autocomplete", () => {
     let currentProvider = "alpha";
     const provider = createNoesisCommandAutocompleteProvider([], {
       currentRoute: () => ({ provider: currentProvider, model: "alpha-current" }),
-      listModelRoutes: () => [
+      listModelRoutes: async () => [
         {
           provider: "alpha",
           model: "alpha-current",

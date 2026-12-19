@@ -368,7 +368,7 @@ export interface TuiRoutePickerOrchestration {
 
 export function createTuiRoutePickerOrchestration(options: {
   readonly routes: () => readonly ModelRoute[];
-  readonly refreshRoutes?: () => Promise<readonly ModelRoute[]>;
+  readonly refreshRoutes: () => Promise<readonly ModelRoute[]>;
   readonly tui: TUI;
   readonly colorEnabled: boolean;
   readonly height: () => number;
@@ -414,7 +414,7 @@ export function createTuiRoutePickerOrchestration(options: {
       });
       handle.focus();
       void options
-        .refreshRoutes?.()
+        .refreshRoutes()
         .then((routes) => {
           if (overlay === openedOverlay) openedOverlay.updateRoutes(routes);
         })

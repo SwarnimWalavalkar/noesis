@@ -40,7 +40,7 @@ const sampling = {
     throw new Error("Unexpected sampling");
   },
 };
-async function setup(trusted = true, openUrl: (url: string) => Promise<void> = async () => undefined) {
+async function setup(trusted = true) {
   const root = await mkdtemp(join(tmpdir(), "noesis-mcp-agent-"));
   roots.push(root);
   const home = join(root, "home");
@@ -51,7 +51,6 @@ async function setup(trusted = true, openUrl: (url: string) => Promise<void> = a
     projectDirectory: root,
     sampling,
     requests,
-    openUrl,
     workspaceTrusted: trusted,
   });
   return { root, home, requests, integration };
@@ -305,9 +304,19 @@ test.each([false, true])(
       opened = resolve;
     });
     let browserOpens = 0;
-    const { integration } = await setup(true, async (url) => {
-      browserOpens += 1;
-      opened?.(url);
+    const { integration, requests } = await setup();
+    presentClientRequests(requests, {
+      presentProviderAuthentication: unexpectedProviderAuthentication,
+      presentForm: () => {
+        throw new Error("Unexpected form");
+      },
+      presentUrl: () => {
+        throw new Error("Unexpected URL");
+      },
+      openUrl: async (url) => {
+        browserOpens += 1;
+        opened?.(url);
+      },
     });
     integration.setLifecycleAuthorizer(async ({ execute }) => execute());
     const protocol = new McpServer({ name: "oauth-controlled", version: "1.0.0" });
@@ -439,9 +448,6 @@ function reopenedIntegration(home: string, root: string) {
     projectDirectory: root,
     sampling,
     requests: createClientRequestStore(),
-    openUrl: async () => {
-      throw new Error("Restart must not request authentication");
-    },
     workspaceTrusted: true,
   });
   integration.setLifecycleAuthorizer(async ({ execute }) => execute());

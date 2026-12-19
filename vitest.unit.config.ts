@@ -7,11 +7,11 @@ export default defineConfig({
   test: {
     ...config.test,
     include: [
-      "packages/{agent-types,context,domain,policy}/test/**/*.test.ts",
+      "packages/{agent-types,context,domain,policy,protocol}/test/**/*.test.ts",
       "packages/tools/test/broker.test.ts",
       "packages/runtime/test/{capability-coordinator,client-requests,session-compaction,session-events,turn-interaction,turn-settlement}.test.ts",
       "packages/runtime-pi/test/{context-budget,context-inspection,execute-tool,image-input,prompt-efficiency}.test.ts",
-      "packages/tui/test/{attachment-presentation,command-autocomplete,commands,composer,external-editor,learning-audit-view,learning-presentation,elicitation-validation,optimistic-prompt,reducer,rendering,route-picker,syntax}.test.ts",
+      "packages/tui/test/{attachment-presentation,command-autocomplete,commands,composer,external-editor,learning-audit-view,learning-presentation,optimistic-prompt,reducer,rendering,route-picker,syntax}.test.ts",
       "apps/noesis/test/{attachment-history,browser-auth,cli-args,config-tools,project-identity,prompt-surface,update}.test.ts",
     ],
   },

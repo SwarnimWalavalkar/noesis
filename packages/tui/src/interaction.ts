@@ -1,16 +1,19 @@
-import type {
-  ClientRequest,
-  ElicitationValue,
-  FormElicitationRequest,
-  FormElicitationResult,
-  FormField,
-  NoesisClientPort,
-  ProviderAuthenticationRequest,
-  ProviderAuthenticationResult,
-  RequestAnswer,
-  UrlElicitationRequest,
-  UrlElicitationResult,
+import {
+  type ClientRequest,
+  type ElicitationValue,
+  type FormElicitationRequest,
+  type FormElicitationResult,
+  type FormField,
+  type NoesisClientPort,
+  type ProviderAuthenticationRequest,
+  type RequestAnswer,
+  type UrlElicitationRequest,
+  type UrlElicitationResult,
+  validateMultiselectField,
+  validateNumberField,
+  validateTextField,
 } from "@noesis/protocol";
+import { retryWhile } from "./retry.ts";
 import {
   Input,
   matchesKey,
@@ -19,11 +22,7 @@ import {
   type TUI,
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
-import {
-  validateMultiselectField,
-  validateNumberField,
-  validateTextField,
-} from "./elicitation-validation.ts";
+import { createConditionalObject } from "@noesis/domain";
 import { ANSI, elideText, safeTerminalText, styled } from "./theme.ts";
 
 const safeInteractionScalar = (text: string): string =>
@@ -43,90 +42,167 @@ export interface PresentedInteraction<T> {
 }
 
 export interface TuiInteractionPresenter {
-  readonly presentForm: (request: FormElicitationRequest) => PresentedInteraction<FormElicitationResult>;
+  /** `problem` says why the answer this form got before was turned down. */
+  readonly presentForm: (
+    request: FormElicitationRequest,
+    problem?: string,
+  ) => PresentedInteraction<FormElicitationResult>;
   readonly presentUrl: (request: UrlElicitationRequest) => PresentedInteraction<UrlElicitationResult>;
+  /**
+   * Runs the sign-in for this request. The runtime settles the request with how the sign-in ended,
+   * so this gives an answer only when the person cancels.
+   */
   readonly presentProviderAuthentication: (
     request: ProviderAuthenticationRequest,
-  ) => PresentedInteraction<ProviderAuthenticationResult>;
+    requestId: string,
+  ) => PresentedInteraction<{ readonly action: "cancel" } | undefined>;
+  /** Opens a page on this machine. Without it, page requests are left for another client. */
+  readonly openUrl?: (url: string) => Promise<void>;
 }
 
+type PresentableRequest = Extract<ClientRequest, { readonly kind: "form" | "url" | "provider-sign-in" }>;
+
+/** A provider sign-in that a client is already running is left to that client. */
+const isPresentable = (request: ClientRequest): request is PresentableRequest =>
+  request.kind === "form" ||
+  request.kind === "url" ||
+  (request.kind === "provider-sign-in" && request.signInId === undefined);
+
+/**
+ * Shows one request. A presenter that fails answers nothing on the person's behalf: the runtime
+ * hears only that this client cannot show the request, so another client still can.
+ */
 function presentRequest(
   presenter: TuiInteractionPresenter,
-  request: ClientRequest,
-): PresentedInteraction<RequestAnswer> {
-  if (request.kind === "form") {
-    const shown = presenter.presentForm(request.form);
+  request: PresentableRequest,
+  problem: string | undefined,
+): PresentedInteraction<RequestAnswer | undefined> {
+  const failed = (cause: unknown): RequestAnswer => ({
+    kind: "unpresentable",
+    message: cause instanceof Error ? cause.message : String(cause),
+  });
+  try {
+    if (request.kind === "form") {
+      const { result, cancel } = presenter.presentForm(request.form, problem);
+      return { result: result.then((value) => ({ kind: "form", result: value }), failed), cancel };
+    }
+    if (request.kind === "url") {
+      const { result, cancel } = presenter.presentUrl(request.url);
+      return { result: result.then((value) => ({ kind: "url", result: value }), failed), cancel };
+    }
+    const { result, cancel } = presenter.presentProviderAuthentication(request.signIn, request.requestId);
     return {
-      result: shown.result.then(
-        (result) => ({ kind: "form", result }),
-        () => ({ kind: "form", result: { action: "cancel" } }),
-      ),
-      cancel: shown.cancel,
+      result: result.then((value) => value && { kind: "provider-sign-in", result: value }, failed),
+      cancel,
     };
+  } catch (cause) {
+    return { result: Promise.resolve(failed(cause)), cancel: () => undefined };
   }
-  if (request.kind === "url") {
-    const shown = presenter.presentUrl(request.url);
-    return {
-      result: shown.result.then(
-        (result) => ({ kind: "url", result }),
-        () => ({ kind: "url", result: { action: "cancel" } }),
-      ),
-      cancel: shown.cancel,
-    };
-  }
-  const shown = presenter.presentProviderAuthentication(request.signIn);
-  return {
-    result: shown.result.then(
-      (result) => ({ kind: "provider-sign-in", result }),
-      () => ({ kind: "provider-sign-in", result: { action: "cancel" } }),
-    ),
-    cancel: shown.cancel,
-  };
 }
+
+/** Enough to outlast any list that was sent before the runtime heard an answer. */
+const REMEMBERED_REQUESTS = 500;
+
+/** Long enough to hear that another client took a sign-in, or how this client's own one ended. */
+const SIGN_IN_RECHECK_MS = 1_000;
 
 /**
  * Shows the runtime's waiting requests one at a time, oldest first, and sends back the answers.
  * A request settled elsewhere closes here. Stopping closes the open one but leaves it waiting,
  * because another client may still answer it.
+ *
+ * A request this client answered or saw settled is never shown again, even if a list sent earlier
+ * still holds it. Only an answer the runtime turned down brings it back.
  */
 export function presentClientRequests(
   port: Pick<NoesisClientPort, "followRequests" | "answerRequest">,
   presenter: TuiInteractionPresenter,
 ): () => void {
+  const { openUrl } = presenter;
+  const clientId = `tui_${crypto.randomUUID()}`;
+  const finished = new Set<string>();
+  /** Sign-ins that ended here without an answer. They are shown again if they turn out to wait still. */
+  const setAside = new Set<string>();
+  const problems = new Map<string, string>();
   let waiting: readonly ClientRequest[] = [];
-  let shown: { readonly requestId: string; readonly close: () => void; answered: boolean } | undefined;
+  let shown: { readonly requestId: string; readonly close: () => void } | undefined;
   let stopped = false;
 
+  const finish = (requestId: string): void => {
+    finished.add(requestId);
+    problems.delete(requestId);
+    for (const oldest of finished) {
+      if (finished.size <= REMEMBERED_REQUESTS) return;
+      finished.delete(oldest);
+    }
+  };
+  const isWaiting = (requestId: string): boolean =>
+    !stopped && waiting.some((request) => request.requestId === requestId);
+
   const showNext = (): void => {
-    const request = waiting[0];
-    if (stopped || shown || !request) return;
-    const presented = presentRequest(presenter, request);
-    const current = { requestId: request.requestId, close: presented.cancel, answered: false };
+    if (stopped || shown) return;
+    const request = waiting
+      .filter(isPresentable)
+      .find(({ requestId }) => !finished.has(requestId) && !setAside.has(requestId));
+    if (!request) return;
+    const { requestId } = request;
+    const presented = presentRequest(presenter, request, problems.get(requestId));
+    const current = { requestId, close: presented.cancel };
     shown = current;
-    void presented.result
-      .then(async (answer) => {
-        if (shown !== current) return;
-        current.answered = true;
-        await port.answerRequest(request.requestId, answer);
-      })
-      .catch(() => undefined)
-      .then(() => {
-        // Still shown means the answer never settled the request, so ask again.
-        if (shown !== current) return;
-        shown = undefined;
+    void presented.result.then(async (response) => {
+      if (shown !== current) return;
+      shown = undefined;
+      if (!response) {
+        setAside.add(requestId);
+        setTimeout(() => {
+          setAside.delete(requestId);
+          showNext();
+        }, SIGN_IN_RECHECK_MS).unref();
         showNext();
+        return;
+      }
+      finish(requestId);
+      showNext();
+      const outcome = await retryWhile(
+        () => isWaiting(requestId),
+        async () => await port.answerRequest(requestId, response, clientId),
+      );
+      if (outcome?.status !== "invalid") return;
+      finished.delete(requestId);
+      problems.set(requestId, outcome.message);
+      showNext();
+    });
+  };
+
+  const openPages = (open: NonNullable<TuiInteractionPresenter["openUrl"]>): void => {
+    for (const request of waiting) {
+      if (request.kind !== "open-url" || finished.has(request.requestId)) continue;
+      const { requestId } = request;
+      finish(requestId);
+      const claim: RequestAnswer = { kind: "open-url", result: { action: "accept" } };
+      // The claim may have won although its reply was lost, and then the request no longer waits. So
+      // this asks until it knows: the runtime tells the client that won the same thing again.
+      void retryWhile(
+        () => !stopped,
+        async () => await port.answerRequest(requestId, claim, clientId),
+      ).then(async (outcome) => {
+        if (outcome?.status === "accepted") await open(request.openUrl.url).catch(() => undefined);
       });
+    }
   };
 
   const unfollow = port.followRequests((pending) => {
+    const present = new Set(pending.map(({ requestId }) => requestId));
+    for (const { requestId } of waiting) if (!present.has(requestId)) finish(requestId);
     waiting = pending;
     const current = shown;
-    if (current && !pending.some(({ requestId }) => requestId === current.requestId)) {
+    if (current && !present.has(current.requestId)) {
       shown = undefined;
-      if (!current.answered) current.close();
+      current.close();
     }
+    if (openUrl) openPages(openUrl);
     showNext();
-  });
+  }, clientId);
 
   return () => {
     if (stopped) return;
@@ -145,6 +221,7 @@ interface ElicitationOverlay extends Component {
 function createFormOverlay(
   request: FormElicitationRequest,
   options: {
+    readonly problem: string | undefined;
     readonly colorEnabled: boolean;
     readonly height: () => number;
     readonly requestRender: () => void;
@@ -156,7 +233,7 @@ function createFormOverlay(
   let choiceIndex = 0;
   let multiSelected = new Set<string>();
   let input: Input | undefined;
-  let error: string | undefined;
+  let error = options.problem;
   let settled = false;
 
   const field = (): FormField | undefined => request.fields[fieldIndex];
@@ -453,7 +530,6 @@ export function createTuiInteractionPresenter(options: {
 }): TuiInteractionPresenter {
   const present = <T>(
     create: (settle: (result: T) => void) => ElicitationOverlay,
-    beforeShow?: () => void,
   ): PresentedInteraction<T> => {
     let overlay: ElicitationOverlay | undefined;
     let handle: OverlayHandle | undefined;
@@ -471,24 +547,24 @@ export function createTuiInteractionPresenter(options: {
       resolveResult?.(value);
     };
     overlay = create(settle);
-    beforeShow?.();
-    options.onActiveChange?.(true);
     handle = options.tui.showOverlay(overlay, {
       anchor: "center",
       width: "88%",
       maxHeight: "88%",
       margin: 1,
     });
+    options.onActiveChange?.(true);
     return {
       result,
       cancel: () => overlay?.cancel(),
     };
   };
 
-  return Object.freeze({
-    presentForm: (request: FormElicitationRequest) =>
+  const presenter = createConditionalObject({
+    presentForm: (request: FormElicitationRequest, problem?: string) =>
       present<FormElicitationResult>((settle) =>
         createFormOverlay(request, {
+          problem,
           colorEnabled: options.colorEnabled,
           height: options.height,
           requestRender: () => options.tui.requestRender(),
@@ -507,10 +583,12 @@ export function createTuiInteractionPresenter(options: {
           },
         }),
       ),
-    presentProviderAuthentication: (request: ProviderAuthenticationRequest) =>
-      options.authenticateProvider?.(request) ?? {
-        result: Promise.resolve({ action: "error", message: "Provider sign-in isn't available here." }),
-        cancel: () => undefined,
-      },
-  });
+    presentProviderAuthentication: (request: ProviderAuthenticationRequest, requestId: string) => {
+      if (!options.authenticateProvider) throw new Error("Provider sign-in isn't available here.");
+      return options.authenticateProvider(request, requestId);
+    },
+  })
+    .addOptional(options.openUrl ? { openUrl: options.openUrl } : undefined)
+    .finish();
+  return Object.freeze(presenter);
 }

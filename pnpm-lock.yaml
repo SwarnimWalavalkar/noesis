@@ -95,6 +95,9 @@ importers:
       '@noesis/agent-types':
         specifier: workspace:*
         version: link:../../packages/agent-types
+      '@noesis/client':
+        specifier: workspace:*
+        version: link:../../packages/client
       '@noesis/codemode':
         specifier: workspace:*
         version: link:../../packages/codemode
@@ -149,6 +152,12 @@ importers:
       zod:
         specifier: 4.6.7
         version: 4.6.7
+
+  packages/client:
+    dependencies:
+      '@noesis/protocol':
+        specifier: workspace:*
+        version: link:../protocol
 
   packages/codemode:
     dependencies:

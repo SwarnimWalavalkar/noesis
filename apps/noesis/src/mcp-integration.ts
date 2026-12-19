@@ -6,7 +6,7 @@ import type {
   McpServerSummary,
   NoesisClientPort,
 } from "@noesis/protocol";
-import type { ClientRequestStore } from "@noesis/runtime";
+import type { ClientRequestStore, SignInCallbacks } from "@noesis/runtime";
 import {
   createMcpHostManager,
   createSecureMcpOAuthCredentialStore,
@@ -48,9 +48,9 @@ export interface ApplicationMcpIntegration {
   readonly host: McpHostManager;
   readonly start: () => Promise<void>;
   readonly close: () => Promise<void>;
-  readonly listMcpServers: NonNullable<NoesisClientPort["listMcpServers"]>;
-  readonly inspectMcpServer: NonNullable<NoesisClientPort["inspectMcpServer"]>;
-  readonly mutateMcp: NonNullable<NoesisClientPort["mutateMcp"]>;
+  readonly listMcpServers: NoesisClientPort["listMcpServers"];
+  readonly inspectMcpServer: NoesisClientPort["inspectMcpServer"];
+  readonly mutateMcp: NoesisClientPort["mutateMcp"];
   readonly readMcpConfiguration: (
     scope: McpConfigScope,
     name: string,
@@ -61,7 +61,13 @@ export interface ApplicationMcpIntegration {
     config: McpServerConfig,
     signal: AbortSignal,
   ) => Promise<void>;
+  /** Collects whatever a server still needs from a person, on behalf of the agent. */
   readonly authenticateMcp: (scope: McpConfigScope, name: string, signal: AbortSignal) => Promise<void>;
+  /** Runs the OAuth sign-in a person asked for. */
+  readonly signInMcp: (
+    server: { readonly scope: McpConfigScope; readonly name: string },
+    callbacks: Pick<SignInCallbacks, "signal" | "notify">,
+  ) => Promise<void>;
   readonly setSamplingAuthorizer: (authorizer: ApplicationMcpSamplingAuthorizer) => void;
   readonly setLifecycleAuthorizer: (authorizer: ApplicationMcpLifecycleAuthorizer) => void;
 }
@@ -311,11 +317,11 @@ export function createApplicationMcpIntegration(input: {
   readonly projectDirectory: string;
   readonly sampling: PiMcpSamplingPort;
   readonly requests: ClientRequestStore;
-  readonly openUrl: (url: string) => Promise<void>;
   readonly workspaceTrusted: boolean;
 }): ApplicationMcpIntegration {
   const secretStore = createSecureMcpSecretCredentialStore(mcpSecretCredentialPath(input.home));
-  const authenticationRequests = new Map<string, number>();
+  /** Where the newest sign-in to each server sends the page its user has to see. */
+  const signInPages = new Map<string, (url: string) => void>();
   let configPromise = loadMcpConfig(input);
   let eventConfig: LoadedMcpConfig | undefined;
   let host: McpHostManager;
@@ -463,7 +469,7 @@ export function createApplicationMcpIntegration(input: {
         elicit: async (serverName, request, signal) =>
           await presentElicitation(serverName, request, input.requests, signal),
         onOAuthRedirect: async ({ serverName, authorizationUrl }) => {
-          if (authenticationRequests.has(serverName)) await input.openUrl(authorizationUrl.href);
+          signInPages.get(serverName)?.(authorizationUrl.href);
         },
         onEvent: (event) => {
           if (isJsonObject(event.payload)) {
@@ -649,45 +655,54 @@ export function createApplicationMcpIntegration(input: {
       .finish();
     return Object.freeze(detail);
   };
-  const mutateMcp: ApplicationMcpIntegration["mutateMcp"] = async (intent, signal) => {
+  const usableServer = async (scope: McpConfigScope, name: string) => {
+    if (scope === "project" && !input.workspaceTrusted)
+      throw new Error("Project MCP servers require a trusted workspace");
+    const effective = hostConfig(await configPromise, input.workspaceTrusted).servers.get(name);
+    if (!effective || effective.scope !== scope)
+      throw new Error(`MCP server ${scope}/${name} is shadowed or not installed`);
+    return effective;
+  };
+  /** Signs in through OAuth. `showPage` receives the page to open on the person's machine. */
+  const signInWithOAuth = async (
+    { scope, name }: { readonly scope: McpConfigScope; readonly name: string },
+    signal: AbortSignal,
+    showPage: (url: string) => void,
+  ): Promise<void> => {
+    const manager = await currentHost();
+    const { config } = await usableServer(scope, name);
+    if (config.type !== "remote" || config.oauth === false)
+      throw new Error(`MCP server ${name} does not use OAuth`);
+    signal.throwIfAborted();
+    await authorizeLifecycle({
+      operation: "authenticate",
+      operationId: createId("mcp-authenticate"),
+      effect: "network",
+      resource: `server:${scope}:${name}:authentication`,
+      request: toJsonValue({ type: "authenticate", scope, name }),
+      execute: async () => {
+        signInPages.set(name, showPage);
+        try {
+          await manager.authenticate(name, { signal });
+          return null;
+        } finally {
+          if (signInPages.get(name) === showPage) signInPages.delete(name);
+        }
+      },
+    });
+  };
+  const signInMcp: ApplicationMcpIntegration["signInMcp"] = async (server, { signal, notify }) =>
+    await signInWithOAuth(server, signal, (url) => notify({ type: "auth_url", url }));
+  const mutateMcp: ApplicationMcpIntegration["mutateMcp"] = async (intent) => {
     const intentOperationId = createId(`mcp-${intent.type}`);
     const manager = await currentHost();
     if (intent.type === "reload") {
       await reload();
       return { message: "Reloaded MCP servers." };
     }
-    if (intent.type === "authenticate" || intent.type === "logout" || intent.type === "reconnect") {
-      if (intent.scope === "project" && !input.workspaceTrusted)
-        throw new Error("Project MCP servers require a trusted workspace");
-      const effective = hostConfig(await configPromise, input.workspaceTrusted).servers.get(intent.name);
-      if (!effective || effective.scope !== intent.scope)
-        throw new Error(`MCP server ${intent.scope}/${intent.name} is shadowed or not installed`);
-      if (
-        intent.type === "authenticate" &&
-        (effective.config.type !== "remote" || effective.config.oauth === false)
-      )
-        throw new Error(`MCP server ${intent.name} does not use OAuth`);
-      if (intent.type === "authenticate") {
-        signal?.throwIfAborted();
-        await authorizeLifecycle({
-          operation: "authenticate",
-          operationId: intentOperationId,
-          effect: "network",
-          resource: `server:${intent.scope}:${intent.name}:authentication`,
-          request: toJsonValue(intent),
-          execute: async () => {
-            authenticationRequests.set(intent.name, (authenticationRequests.get(intent.name) ?? 0) + 1);
-            try {
-              await manager.authenticate(intent.name, signal ? { signal } : undefined);
-              return null;
-            } finally {
-              const remaining = (authenticationRequests.get(intent.name) ?? 1) - 1;
-              if (remaining > 0) authenticationRequests.set(intent.name, remaining);
-              else authenticationRequests.delete(intent.name);
-            }
-          },
-        });
-      } else if (intent.type === "logout")
+    if (intent.type === "logout" || intent.type === "reconnect") {
+      const effective = await usableServer(intent.scope, intent.name);
+      if (intent.type === "logout")
         await authorizeLifecycle({
           operation: "logout",
           operationId: intentOperationId,
@@ -713,7 +728,7 @@ export function createApplicationMcpIntegration(input: {
           },
         });
       return {
-        message: `${intent.type === "authenticate" ? "Authenticated" : intent.type === "logout" ? "Logged out of" : "Reconnected"} ${intent.name}.`,
+        message: `${intent.type === "logout" ? "Logged out of" : "Reconnected"} ${intent.name}.`,
       };
     }
     if (intent.type === "remove") {
@@ -904,9 +919,18 @@ export function createApplicationMcpIntegration(input: {
         },
       });
     }
-    if (config.type === "remote" && config.oauth !== false)
-      await mutateMcp({ type: "authenticate", scope, name }, signal);
-    else await mutateMcp({ type: "reconnect", scope, name }, signal);
+    if (config.type === "remote" && config.oauth !== false) {
+      // The page request is withdrawn when the sign-in ends, however it ends.
+      const finished = new AbortController();
+      const pageSignal = AbortSignal.any([signal, finished.signal]);
+      try {
+        await signInWithOAuth({ scope, name }, signal, (url) => {
+          void input.requests.ask.openUrl({ source: name, url }, pageSignal);
+        });
+      } finally {
+        finished.abort();
+      }
+    } else await mutateMcp({ type: "reconnect", scope, name });
     signal.throwIfAborted();
     if ((await currentHost()).inspectServer(name)?.status !== "connected")
       throw new Error("MCP authentication did not establish a connected server; inspect its status");
@@ -926,6 +950,7 @@ export function createApplicationMcpIntegration(input: {
     mutateMcp,
     configureMcp,
     authenticateMcp,
+    signInMcp,
     readMcpConfiguration: async (scope: McpConfigScope, name: string) =>
       (await configPromise).installed.find((server) => server.scope === scope && server.name === name)
         ?.config,

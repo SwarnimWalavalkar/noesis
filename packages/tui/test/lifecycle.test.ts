@@ -9,6 +9,7 @@ import {
   startNoesisTui as startTui,
 } from "../src/index.ts";
 import { createInMemoryTestRuntime, type TestNoesisRuntime } from "./support/in-memory-runtime.ts";
+import { withProviderSignIn } from "./support/provider-sign-in.ts";
 import { createTestTerminal } from "./support/test-terminal.ts";
 
 // Keep real cleanup and grace deadlines; only skip the cosmetic animation wait.
@@ -223,8 +224,26 @@ describe("Noesis TUI lifecycle", () => {
     const secret = "sk-route-secret-never-render";
     let storedSecret: string | undefined;
     const runtime = Object.freeze({
-      ...base,
-      listModelRoutes: () =>
+      ...withProviderSignIn(base, async (provider, callbacks) => {
+        storedSecret = await callbacks.prompt({
+          type: "secret",
+          message: "Paste your OpenRouter API key",
+        });
+        return { provider, configured: true, source: "stored-api-key" as const };
+      }),
+      listModelRoutes: async () =>
+        Object.freeze([
+          Object.freeze({
+            provider: "openrouter",
+            providerName: "OpenRouter",
+            model: "openai/gpt-test",
+            name: "Test model",
+            thinkingLevels: Object.freeze(["off"] as const),
+            default: true,
+            allowsCustomModelIds: false,
+          }),
+        ]),
+      refreshModelRoutes: async () =>
         Object.freeze([
           Object.freeze({
             provider: "openrouter",
@@ -241,16 +260,6 @@ describe("Noesis TUI lifecycle", () => {
         configured: false,
         source: "none" as const,
       }),
-      authenticateProvider: async (
-        provider: string,
-        callbacks: Parameters<NonNullable<NoesisClientPort["authenticateProvider"]>>[1],
-      ) => {
-        storedSecret = await callbacks.prompt({
-          type: "secret",
-          message: "Paste your OpenRouter API key",
-        });
-        return { provider, configured: true, source: "stored-api-key" as const };
-      },
     });
     const terminal = createTestTerminal();
     const running = startNoesisTui(runtime, {}, terminal);
@@ -281,7 +290,7 @@ describe("Noesis TUI lifecycle", () => {
       async run(request) {
         prompts.push(request.prompt);
         return {
-          text: request.prompt,
+          text: `reply:${request.prompt}`,
           provider: request.provider,
           model: request.model,
           outcome: "completed",
@@ -296,6 +305,7 @@ describe("Noesis TUI lifecycle", () => {
       releaseFork = resolve;
     });
     let forkStarted = false;
+    let failedReads = 0;
     const runtime = Object.freeze({
       ...base,
       forkTrail: async (trailId: string) => {
@@ -303,6 +313,13 @@ describe("Noesis TUI lifecycle", () => {
         await forkGate;
         const forked = await base.forkTrail(trailId);
         return Object.freeze({ ...forked, model: "forked" });
+      },
+      // One failed read must not leave the new session unfollowed.
+      readSession: async (trailId: string) => {
+        const view = await base.readSession(trailId);
+        if (view.trail.parentTrailId === undefined || failedReads > 0) return view;
+        failedReads += 1;
+        throw new Error("The connection dropped.");
       },
     });
     const terminal = createTestTerminal();
@@ -323,6 +340,8 @@ describe("Noesis TUI lifecycle", () => {
     await vi.waitFor(() => expect(terminal.output).toContain("test-provider/forked"));
     await vi.waitFor(() => expect(prompts).toHaveLength(1));
     expect(prompts).toEqual(["continue in the fork"]);
+    await vi.waitFor(() => expect(terminal.output).toContain("reply:continue in the fork"));
+    expect(failedReads).toBe(1);
     const destination = base
       .listTrails()
       .find((trail) => trail.turns.some((turn) => turn.input === "continue in the fork"));
@@ -353,7 +372,7 @@ describe("Noesis TUI lifecycle", () => {
     const forkGate = Promise.withResolvers<void>();
     const hydrationGate = Promise.withResolvers<void>();
     let forkStarted = false;
-    let destinationTranscriptReads = 0;
+    let destinationReads = 0;
     const runtime = Object.freeze({
       ...base,
       forkTrail: async (trailId: string) => {
@@ -362,13 +381,13 @@ describe("Noesis TUI lifecycle", () => {
         const forked = await base.forkTrail(trailId);
         return Object.freeze({ ...forked, model: "selected-fork" });
       },
-      getTranscript: async (trailId: string) => {
-        const trail = base.getTrail(trailId);
-        if (trail.parentTrailId !== undefined) {
-          destinationTranscriptReads += 1;
-          if (destinationTranscriptReads === 2) await hydrationGate.promise;
+      readSession: async (trailId: string) => {
+        const view = await base.readSession(trailId);
+        if (view.trail.parentTrailId !== undefined) {
+          destinationReads += 1;
+          await hydrationGate.promise;
         }
-        return await base.getTranscript(trailId);
+        return view;
       },
     });
     const terminal = createTestTerminal();
@@ -383,7 +402,7 @@ describe("Noesis TUI lifecycle", () => {
     await vi.waitFor(() => expect(terminal.output).toContain("QUEUED · 1 · paused"));
     forkGate.resolve();
     await vi.waitFor(() => expect(terminal.output).toContain("test-provider/selected-fork"));
-    await vi.waitFor(() => expect(destinationTranscriptReads).toBe(2));
+    await vi.waitFor(() => expect(destinationReads).toBe(1));
     terminal.type("queued after selection\r");
     await vi.waitFor(() => expect(terminal.output).toContain("QUEUED · 2 · paused"));
     const destination = base.listTrails().find((trail) => trail.parentTrailId === sourceTrailId);
@@ -451,7 +470,7 @@ describe("Noesis TUI lifecycle", () => {
     await running;
   });
 
-  test("distinguishes unsupported inspectors from supported empty libraries", async () => {
+  test("shows an empty skill library as a note", async () => {
     const agent: NoesisAgentRuntime = {
       name: "inspector-support-scripted",
       async run(request) {
@@ -466,25 +485,11 @@ describe("Noesis TUI lifecycle", () => {
       steer: consumeSteer,
       async abort() {},
     };
-    const unsupported = await createRuntime(agent);
-    const unsupportedTerminal = createTestTerminal();
-    const unsupportedRun = startNoesisTui(unsupported, {}, unsupportedTerminal);
-    await vi.waitFor(() => expect(unsupportedTerminal.output).toContain("● IDLE"));
-    unsupportedTerminal.type("/skills\r");
-    await vi.waitFor(() => expect(unsupportedTerminal.output).toContain("isn't available here"));
-    unsupportedTerminal.type("/quit\n");
-    await unsupportedRun;
-
-    const empty = Object.freeze({
-      ...(await createRuntime(agent)),
-      listSkills: async () => Object.freeze([]),
-    });
     const emptyTerminal = createTestTerminal();
-    const emptyRun = startNoesisTui(empty, {}, emptyTerminal);
+    const emptyRun = startNoesisTui(await createRuntime(agent), {}, emptyTerminal);
     await vi.waitFor(() => expect(emptyTerminal.output).toContain("● IDLE"));
     emptyTerminal.type("/skills\r");
     await vi.waitFor(() => expect(emptyTerminal.output).toContain("No skills installed"));
-    expect(emptyTerminal.output).not.toContain("isn't available here");
     emptyTerminal.type("/quit\n");
     await emptyRun;
   });
@@ -1030,8 +1035,8 @@ describe("Noesis TUI lifecycle", () => {
     await vi.waitFor(() => expect(prompts).toEqual(["  indented value  "]));
     const trail = runtime.listTrails()[0];
     if (!trail) throw new Error("Expected prompt whitespace trail");
-    await vi.waitFor(() =>
-      expect(runtime.getTrail(trail.trailId).turns[0]?.input).toBe("  indented value  "),
+    await vi.waitFor(async () =>
+      expect((await runtime.getTrail(trail.trailId)).turns[0]?.input).toBe("  indented value  "),
     );
 
     terminal.type("/quit\n");
@@ -1058,19 +1063,31 @@ describe("Noesis TUI lifecycle", () => {
       return Object.freeze({
         runtime: Object.freeze({
           ...base,
-          listLearningActivity: async (sessionId: string) => {
+          inspectLearningAudit: async (sessionId: string) => {
             requestedSessions.push(sessionId);
-            // SAFETY: This test fixture intentionally supplies a controlled representation at this boundary.
-            return Object.freeze([
-              Object.freeze({
-                jobId,
-                stage: "reflection" as const,
-                status: "no_change" as const,
-                summary: "The completed turn already worked well",
-                updatedAt: "2026-08-01T00:00:00.000Z",
-                turnId: `${sessionId}:turn-1`,
-              }),
-            ]);
+            return Object.freeze({
+              projectId: "project-test",
+              sessionId,
+              generatedAt: "2026-08-01T00:00:00.000Z",
+              primitives: Object.freeze([
+                Object.freeze({
+                  id: `capability:${jobId}`,
+                  kind: "capability" as const,
+                  group: "capabilities" as const,
+                  status: "active",
+                  tone: "active" as const,
+                  title: jobId,
+                  summary: "Learned from the completed turn",
+                  evidence: Object.freeze([]),
+                  evidencePreviews: Object.freeze([]),
+                  consideredEvidenceCount: 0,
+                  consideredEvidencePreviews: Object.freeze([]),
+                  relations: Object.freeze([]),
+                  detailSections: Object.freeze([]),
+                  rawJson: "{}",
+                }),
+              ]),
+            });
           },
         }),
         requestedSessions,
@@ -1083,7 +1100,7 @@ describe("Noesis TUI lifecycle", () => {
     await vi.waitFor(() => expect(liveTerminal.output).toContain("● IDLE"));
     liveTerminal.type("/learning\r");
     await vi.waitFor(() => expect(liveTerminal.output).toContain("job-live-learning"));
-    expect(liveTerminal.output).toContain("— no change · reflection");
+    liveTerminal.send("\u001b");
     liveTerminal.type("/quit\n");
     await liveSession;
     expect(live.requestedSessions).toHaveLength(1);
@@ -1099,7 +1116,7 @@ describe("Noesis TUI lifecycle", () => {
     await vi.waitFor(() => expect(resumedTerminal.output).toContain("● IDLE"));
     resumedTerminal.type("/learning\r");
     await vi.waitFor(() => expect(resumedTerminal.output).toContain("job-resumed-learning"));
-    expect(resumedTerminal.output).toContain("The completed turn already worked well");
+    resumedTerminal.send("\u001b");
     resumedTerminal.type("/quit\n");
     await resumedSession;
     expect(resumed.requestedSessions).toEqual([selected.trailId]);
@@ -1299,8 +1316,7 @@ describe("Noesis TUI lifecycle", () => {
     ];
     const runtime = Object.freeze({
       ...base,
-      getTranscript: async (trailId: string) =>
-        trailId === selected.trailId ? transcript : base.getTranscript(trailId),
+      readSession: async (trailId: string) => ({ ...(await base.readSession(trailId)), transcript }),
     });
     const terminal = createTestTerminal();
 
@@ -1672,10 +1688,10 @@ describe("Noesis TUI lifecycle", () => {
       ["agent-a", "Map the capability lifecycle."],
       ["agent-b", "Inspect the capability runtime."],
     ]);
-    let listener: Parameters<NoesisClientPort["subscribeSubAgents"]>[0] | undefined;
+    let listener: Parameters<NoesisClientPort["followSubAgents"]>[0] | undefined;
     const runtime: NoesisClientPort = Object.freeze({
       ...base,
-      listSubAgents: async () => agents,
+      readSubAgents: async () => ({ sequence: 0, agents }),
       inspectSubAgent: async (agentId: string) => {
         const found = agents.find((agent) => agent.agentId === agentId);
         if (!found) throw new Error(`Subagent not found: ${agentId}`);
@@ -1696,7 +1712,7 @@ describe("Noesis TUI lifecycle", () => {
           createdAt: "2026-08-31T00:00:00.000Z",
         },
       ],
-      subscribeSubAgents: (next: Parameters<NoesisClientPort["subscribeSubAgents"]>[0]) => {
+      followSubAgents: (next: Parameters<NoesisClientPort["followSubAgents"]>[0]) => {
         listener = next;
         return () => {
           listener = undefined;
@@ -1720,10 +1736,14 @@ describe("Noesis TUI lifecycle", () => {
     expect(terminal.output.slice(beforeOpen)).toContain("read-only");
 
     listener?.({
-      type: "live",
-      agentId: "agent-a",
-      taskId: "task-agent-a",
-      event: { type: "delta", text: "Live lifecycle finding." },
+      type: "event",
+      sequence: 1,
+      event: {
+        type: "live",
+        agentId: "agent-a",
+        taskId: "task-agent-a",
+        event: { type: "delta", text: "Live lifecycle finding." },
+      },
     });
     await vi.waitFor(() => expect(terminal.output).toContain("Live lifecycle finding."));
 
@@ -1823,7 +1843,7 @@ describe("Noesis TUI lifecycle", () => {
     ]);
     const runtime: NoesisClientPort = Object.freeze({
       ...base,
-      listSubAgents: async () => agents,
+      readSubAgents: async () => ({ sequence: 0, agents }),
       inspectSubAgent: async (agentId: string) => {
         const found = agents.find((agent) => agent.agentId === agentId);
         if (!found) throw new Error(`Subagent not found: ${agentId}`);
@@ -1836,7 +1856,7 @@ describe("Noesis TUI lifecycle", () => {
         });
       },
       getSubAgentTranscript: async (agentId: string) => transcripts.get(agentId) ?? [],
-      subscribeSubAgents: () => () => undefined,
+      followSubAgents: () => () => undefined,
     });
     const terminal = createTestTerminal();
     const running = startNoesisTui(runtime, {}, terminal);
@@ -1964,7 +1984,52 @@ describe("Noesis TUI lifecycle", () => {
     expect(terminal.output).not.toContain("DETACHED-LATE-DELTA");
     const trail = runtime.listTrails()[0];
     if (!trail) throw new Error("Expected the completed tool-loop trail");
-    expect(runtime.getTrail(trail.trailId).turns.at(-1)?.output).toBe("authoritative final answer");
+    expect((await runtime.getTrail(trail.trailId)).turns.at(-1)?.output).toBe("authoritative final answer");
+    terminal.type("/quit\n");
+    await running;
+  });
+
+  test.each([
+    { order: "text, thinking, tool", deltas: ["SPOKEN-ONCE", undefined] },
+    { order: "text, thinking, text", deltas: ["SPOKEN-ONCE", undefined, " and the rest"] },
+    { order: "no deltas, as for a client that joins late", deltas: [] },
+  ])("shows a message once while its turn runs: $order", async ({ deltas }) => {
+    const turnGate = Promise.withResolvers<void>();
+    const text = deltas.join("") || "SPOKEN-ONCE";
+    const boundary = { timelineSequence: 1, createdAt: "2026-07-31T00:00:00.000Z" };
+    const runtime = await createRuntime({
+      name: "message-shapes-scripted",
+      async run(request, emit) {
+        for (const delta of deltas)
+          emit(
+            delta === undefined ? { type: "reasoning-delta", text: "hm" } : { type: "delta", text: delta },
+          );
+        emit({ type: "reasoning-message", text: "hm", ...boundary });
+        emit({ type: "assistant-message", text, ...boundary });
+        emit({ type: "tool-start", actionId: "inspect-1", name: "inspect", input: {} });
+        await turnGate.promise;
+        return {
+          text,
+          provider: request.provider,
+          model: request.model,
+          outcome: "completed",
+          stopReason: "stop",
+        };
+      },
+      steer: consumeSteer,
+      async abort() {},
+    });
+    const terminal = createTestTerminal();
+    const running = startNoesisTui(runtime, {}, terminal);
+    await vi.waitFor(() => expect(terminal.output).toContain("● IDLE"));
+    terminal.type("speak\r");
+    await vi.waitFor(() => expect(terminal.output).toContain("inspect"));
+    // A resize draws the whole screen again, so this output is exactly what is on it.
+    const before = terminal.output.length;
+    terminal.resize(100, 40);
+    await vi.waitFor(() => expect(terminal.output.slice(before)).toContain("SPOKEN-ONCE"));
+    expect(terminal.output.slice(before).split("SPOKEN-ONCE")).toHaveLength(2);
+    turnGate.resolve();
     terminal.type("/quit\n");
     await running;
   });
@@ -2036,7 +2101,7 @@ describe("Noesis TUI lifecycle", () => {
     const failedTrail = runtime.listTrails()[0];
     expect(failedTrail).toBeDefined();
     if (!failedTrail) throw new Error("Failed trail fixture was not recorded");
-    expect(runtime.getTrail(failedTrail.trailId).status).toBe("failed");
+    expect((await runtime.getTrail(failedTrail.trailId)).status).toBe("failed");
 
     terminal.type("/quit\n");
     await running;
@@ -2064,12 +2129,12 @@ describe("Noesis TUI lifecycle", () => {
     const trail = await runtime.startTrail({ title: "unexpected failure" });
 
     await expect(runtime.runTurn(trail.trailId, "first")).rejects.toBe(unexpected);
-    expect(runtime.getTrail(trail.trailId).status).toBe("idle");
+    expect((await runtime.getTrail(trail.trailId)).status).toBe("idle");
     await expect(runtime.runTurn(trail.trailId, "second")).resolves.toMatchObject({
       outcome: "completed",
       output: "recovered",
     });
-    expect(runtime.getTrail(trail.trailId).turns).toEqual([{ input: "second", output: "recovered" }]);
+    expect((await runtime.getTrail(trail.trailId)).turns).toEqual([{ input: "second", output: "recovered" }]);
   });
 
   test("interrupts gracefully, preserves queued work, and resumes only on request", async () => {
@@ -2406,15 +2471,15 @@ describe("Noesis TUI lifecycle", () => {
     terminal.send("d");
     await vi.waitFor(() => expect(terminal.output).toContain("Delete this session?"));
     terminal.send("\r");
-    expect(runtime.listTrailSummaries().map((summary) => summary.trailId)).toEqual(
+    expect((await runtime.listTrailSummaries()).map((summary) => summary.trailId)).toEqual(
       expect.arrayContaining([current.trailId, older.trailId]),
     );
     expect(terminal.output).toContain("d again to delete · esc keep");
     terminal.send("d");
     await vi.waitFor(() => expect(terminal.output).toContain("Session deleted."));
 
-    expect(runtime.listTrailSummaries().map((summary) => summary.trailId)).toEqual([current.trailId]);
-    expect(() => runtime.getTrail(older.trailId)).toThrow(`Trail not found: ${older.trailId}`);
+    expect((await runtime.listTrailSummaries()).map((summary) => summary.trailId)).toEqual([current.trailId]);
+    await expect(runtime.getTrail(older.trailId)).rejects.toThrow(`Trail not found: ${older.trailId}`);
     terminal.send("\u001b");
     terminal.type("/quit\n");
     await running;

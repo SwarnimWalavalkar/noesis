@@ -33,6 +33,7 @@ export interface CliInput {
 type SessionStartup = CliInput["session"];
 const COMMANDS = new Set([
   "tui",
+  "serve",
   "onboard",
   "inspect",
   "rebuild",
@@ -104,7 +105,7 @@ export function parseArgs(argv: readonly string[]): CliInput {
   const command = args[0] === undefined || args[0].startsWith("--") ? "tui" : args[0];
   if (!COMMANDS.has(command))
     throw new Error(
-      `Unknown command ${command}. Use tui, onboard, inspect, rebuild, config, auth, skills, learning, update, or help.`,
+      `Unknown command ${command}. Use tui, serve, onboard, inspect, rebuild, config, auth, skills, learning, update, or help.`,
     );
   const commandIndex = command === "tui" && args[0]?.startsWith("--") ? -1 : 0;
   const consumed = new Set<number>();
@@ -171,15 +172,15 @@ export function parseArgs(argv: readonly string[]): CliInput {
   }
   const allowedOptions = new Set<string>(["--help"]);
   if (command !== "help" && command !== "update") allowedOptions.add("--home");
-  if (command === "tui" || command === "inspect" || command === "rebuild")
+  if (["tui", "serve", "inspect", "rebuild"].includes(command))
     for (const name of AGENT_OPTIONS) allowedOptions.add(name);
   if (command === "config" && (subcommand === "show" || subcommand === "set"))
     for (const name of AGENT_OPTIONS) allowedOptions.add(name);
   if (command === "tui") {
     allowedOptions.add("--resume");
     allowedOptions.add("--continue");
-    allowedOptions.add("--trust-workspace");
   }
+  if (command === "tui" || command === "serve") allowedOptions.add("--trust-workspace");
   if (command === "learning") allowedOptions.add("--days");
   if (command === "skills") {
     allowedOptions.add("--workspace");
@@ -188,7 +189,7 @@ export function parseArgs(argv: readonly string[]): CliInput {
   if (workspaceIndexes[0] !== undefined && !allowedOptions.has("--workspace"))
     throw new Error("--workspace is valid only for skills commands");
   if (trustWorkspaceIndexes[0] !== undefined && !allowedOptions.has("--trust-workspace"))
-    throw new Error("--trust-workspace is valid only for the tui or skills command");
+    throw new Error("--trust-workspace is valid only for the tui, serve, or skills command");
   const startupOption =
     startup.session.mode === "new" ? [] : startup.session.mode === "continue" ? ["--continue"] : ["--resume"];
   for (const name of [...optionValues.keys(), ...startupOption]) {

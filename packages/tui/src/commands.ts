@@ -1,9 +1,9 @@
 import type {
   InteractionDispatchResult,
   LearningActivitySummary,
-  LearningInspection,
   ModelRoute,
   NoesisClientPort,
+  TrailState,
 } from "@noesis/protocol";
 import { routeSubmission } from "./submission-routing.ts";
 import { paginateInspectorText } from "./lifecycle-utils.ts";
@@ -86,11 +86,10 @@ function isThinkingLevel(value: string): value is AgentThinkingLevel {
 }
 
 async function refreshedModelRoutes(runtime: NoesisClientPort): Promise<readonly ModelRoute[]> {
-  if (!runtime.refreshModelRoutes) return runtime.listModelRoutes?.() ?? [];
   try {
     return await runtime.refreshModelRoutes();
   } catch {
-    return runtime.listModelRoutes?.() ?? [];
+    return await runtime.listModelRoutes();
   }
 }
 
@@ -107,7 +106,7 @@ const routeThinkingLevel = (
   route.thinkingLevels.includes(current) ? current : (route.thinkingLevels.at(-1) ?? "off");
 
 async function selectFreshRoute(
-  current: ReturnType<NoesisClientPort["getTrail"]>,
+  current: TrailState,
   route: Pick<ModelRoute, "provider" | "providerName" | "model" | "thinkingLevels">,
   context: SlashCommandContext,
   requestedThinkingLevel?: AgentThinkingLevel,
@@ -157,7 +156,7 @@ async function selectFreshRoute(
 }
 
 async function selectProvider(
-  current: ReturnType<NoesisClientPort["getTrail"]>,
+  current: TrailState,
   provider: string,
   providerName: string,
   context: SlashCommandContext,
@@ -195,7 +194,7 @@ async function selectProvider(
 }
 
 async function setCurrentReasoningLevel(
-  current: ReturnType<NoesisClientPort["getTrail"]>,
+  current: TrailState,
   level: AgentThinkingLevel,
   context: SlashCommandContext,
 ): Promise<void> {
@@ -206,10 +205,6 @@ async function setCurrentReasoningLevel(
       tone: "info",
     });
     context.requestRender();
-    return;
-  }
-  if (!context.runtime.setTrailThinkingLevel) {
-    context.publishInspector("Changing reasoning isn't available here.");
     return;
   }
   await context.runtime.setTrailThinkingLevel(current.trailId, level);
@@ -223,7 +218,7 @@ async function setCurrentReasoningLevel(
 }
 
 async function applyRoutePickerSelection(
-  current: ReturnType<NoesisClientPort["getTrail"]>,
+  current: TrailState,
   selection: TuiRoutePickerSelection,
   context: SlashCommandContext,
 ): Promise<void> {
@@ -343,10 +338,6 @@ export async function runSlashCommand(text: string, context: SlashCommandContext
   }
 
   if (command === "/skills") {
-    if (!runtime.listSkills) {
-      publishInspector("Skill inspection isn't available here.");
-      return true;
-    }
     const skills = await runtime.listSkills();
     publishInspector(
       skills.length === 0
@@ -371,10 +362,6 @@ export async function runSlashCommand(text: string, context: SlashCommandContext
       publishInspector("Usage: /skill <name> · /skills lists them");
       return true;
     }
-    if (!runtime.inspectSkill) {
-      publishInspector("Skill details aren't available here.");
-      return true;
-    }
     const skill = await runtime.inspectSkill(name);
     publishInspector(
       skill
@@ -392,10 +379,6 @@ export async function runSlashCommand(text: string, context: SlashCommandContext
   }
 
   if (command === "/programs") {
-    if (!runtime.listPrograms) {
-      publishInspector("Program inspection isn't available here.");
-      return true;
-    }
     const programs = await runtime.listPrograms();
     publishInspector(
       programs.length === 0
@@ -418,10 +401,6 @@ export async function runSlashCommand(text: string, context: SlashCommandContext
     const name = nameParts.join(" ");
     if ((mode !== "script" && mode !== "workflow") || name.length === 0) {
       publishInspector("Usage: /program <script|workflow> <name>");
-      return true;
-    }
-    if (!runtime.inspectProgram) {
-      publishInspector("Program details aren't available here.");
       return true;
     }
     const program = await runtime.inspectProgram(mode, name);
@@ -458,10 +437,6 @@ export async function runSlashCommand(text: string, context: SlashCommandContext
   }
 
   if (command === "/runs") {
-    if (!runtime.listExecutions) {
-      publishInspector("Run inspection isn't available here.");
-      return true;
-    }
     const runs = await runtime.listExecutions(trailId);
     publishInspector(
       runs.length === 0
@@ -481,10 +456,6 @@ export async function runSlashCommand(text: string, context: SlashCommandContext
     const executionId = command.slice("/run".length).trim();
     if (!executionId) {
       publishInspector("Usage: /run <id> · /runs lists them");
-      return true;
-    }
-    if (!runtime.inspectExecution) {
-      publishInspector("Run details aren't available here.");
       return true;
     }
     const run = await runtime.inspectExecution(trailId, executionId);
@@ -534,15 +505,7 @@ export async function runSlashCommand(text: string, context: SlashCommandContext
       context.openLearningAudit();
       return true;
     }
-    if (!runtime.inspectLearning && !runtime.listLearningActivity) {
-      publishInspector("Learning activity isn't available here.");
-      return true;
-    }
-    const inspection: LearningInspection = runtime.inspectLearning
-      ? await runtime.inspectLearning(trailId)
-      : runtime.listLearningActivity
-        ? Object.freeze({ activity: await runtime.listLearningActivity(trailId) })
-        : Object.freeze({ activity: Object.freeze([]) });
+    const inspection = await runtime.inspectLearning(trailId);
     if (inspection.activity.length === 0) {
       publishInspector("No learning activity in this session yet.");
       return true;
@@ -594,13 +557,13 @@ export async function runSlashCommand(text: string, context: SlashCommandContext
   }
 
   if (command === "/provider") {
-    const routes = runtime.listModelRoutes?.() ?? [];
-    const current = runtime.getTrail(trailId);
+    const current = await runtime.getTrail(trailId);
     if (context.selectProvider) {
       const selected = await context.selectProvider({ currentProvider: current.provider });
       if (selected) await selectProvider(current, selected.provider, selected.providerName, context);
       return true;
     }
+    const routes = await runtime.listModelRoutes();
     const providers = [...new Set(routes.map((route) => route.provider))];
     publishInspector(
       providers.length === 0
@@ -621,18 +584,18 @@ export async function runSlashCommand(text: string, context: SlashCommandContext
 
   if (command.startsWith("/provider ")) {
     const provider = command.slice("/provider ".length).trim();
-    const known = (runtime.listModelRoutes?.() ?? []).find((route) => route.provider === provider);
+    const known = (await runtime.listModelRoutes()).find((route) => route.provider === provider);
     if (!known) {
       publishInspector(`Unknown provider: ${provider} · /provider lists them`);
       return true;
     }
-    await selectProvider(runtime.getTrail(trailId), provider, known.providerName ?? provider, context);
+    await selectProvider(await runtime.getTrail(trailId), provider, known.providerName ?? provider, context);
     return true;
   }
 
   if (command === "/model") {
-    const current = runtime.getTrail(trailId);
-    const routes = (runtime.listModelRoutes?.() ?? []).filter((route) => route.provider === current.provider);
+    const current = await runtime.getTrail(trailId);
+    const routes = (await runtime.listModelRoutes()).filter((route) => route.provider === current.provider);
     if (context.selectRoute && routes.length > 0) {
       const selected = await context.selectRoute({
         kind: "model",
@@ -661,7 +624,7 @@ export async function runSlashCommand(text: string, context: SlashCommandContext
 
   if (command.startsWith("/model ")) {
     const model = command.slice("/model ".length).trim();
-    const current = runtime.getTrail(trailId);
+    const current = await runtime.getTrail(trailId);
     const knownRoutes = (await refreshedModelRoutes(runtime)).filter(
       (route) => route.provider === current.provider,
     );
@@ -683,10 +646,10 @@ export async function runSlashCommand(text: string, context: SlashCommandContext
   }
 
   if (command === "/reasoning") {
-    const current = runtime.getTrail(trailId);
-    const route = runtime
-      .listModelRoutes?.()
-      .find((candidate) => candidate.provider === current.provider && candidate.model === current.model);
+    const current = await runtime.getTrail(trailId);
+    const route = (await runtime.listModelRoutes()).find(
+      (candidate) => candidate.provider === current.provider && candidate.model === current.model,
+    );
     if (context.selectRoute && route) {
       const selected = await context.selectRoute({
         kind: "reasoning",
@@ -715,7 +678,7 @@ export async function runSlashCommand(text: string, context: SlashCommandContext
       publishInspector(`Unknown reasoning level: ${level} · /reasoning lists them`);
       return true;
     }
-    const current = runtime.getTrail(trailId);
+    const current = await runtime.getTrail(trailId);
     const route = (await refreshedModelRoutes(runtime)).find(
       (candidate) => candidate.provider === current.provider && candidate.model === current.model,
     );

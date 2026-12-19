@@ -1,9 +1,5 @@
 import { describe, expect, test } from "vitest";
-import {
-  validateMultiselectField,
-  validateNumberField,
-  validateTextField,
-} from "../src/elicitation-validation.ts";
+import { validateMultiselectField, validateNumberField, validateTextField } from "../src/index.ts";
 
 describe("elicitation field validation", () => {
   // SAFETY: This test fixture intentionally supplies a controlled representation at this boundary.

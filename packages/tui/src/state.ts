@@ -246,6 +246,11 @@ export type NoesisTuiAction =
       readonly text: string;
     }
   | {
+      readonly type: "stream-completed";
+      readonly text: string;
+      readonly streamed: string;
+    }
+  | {
       readonly type: "reasoning-delta";
       readonly text: string;
     }
@@ -722,6 +727,7 @@ export function reduceTui(state: NoesisTuiState, action: NoesisTuiAction): Noesi
       };
     case "stream-delta":
     case "stream-reconciled":
+    case "stream-completed":
     case "reasoning-delta":
     case "reasoning-reconciled":
     case "action-updated": {

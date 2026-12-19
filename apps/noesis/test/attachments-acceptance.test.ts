@@ -183,7 +183,7 @@ test.each([false])(
         attachments: [{ ...image, data: bytes.toString("base64") }],
       });
       expect(result.effect).toBe("queued");
-      await vi.waitFor(() => expect(runtime.getTrail(trail.trailId).turns).toHaveLength(1));
+      await vi.waitFor(async () => expect((await runtime.getTrail(trail.trailId)).turns).toHaveLength(1));
       expect(events).toEqual(["1 image couldn't be shown to the model. The file is still attached."]);
       expect(order).toEqual(["started", "notice"]);
       const user = (await runtime.debug.workspace.operational.messages.listForSession(trail.trailId)).find(
@@ -202,7 +202,7 @@ test.each([false])(
       expect(JSON.stringify(blocks)).toContain("Some attached images are not visible to you");
       events.length = 0;
       await runtime.interact(trail.trailId, { type: "submit", text: "A follow-up without attachments" });
-      await vi.waitFor(() => expect(runtime.getTrail(trail.trailId).turns).toHaveLength(2));
+      await vi.waitFor(async () => expect((await runtime.getTrail(trail.trailId)).turns).toHaveLength(2));
       expect(events).toEqual([]);
     } finally {
       await runtime.shutdown();

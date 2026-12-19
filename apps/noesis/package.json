@@ -8,6 +8,7 @@
   "type": "module",
   "dependencies": {
     "@noesis/agent-types": "workspace:*",
+    "@noesis/client": "workspace:*",
     "@noesis/codemode": "workspace:*",
     "@noesis/config": "workspace:*",
     "@noesis/context": "workspace:*",

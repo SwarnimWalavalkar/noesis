@@ -1,9 +1,10 @@
-import type { FormElicitationResult, NoesisClientPort } from "@noesis/protocol";
+import type { FormElicitationResult } from "@noesis/protocol";
 import type { NoesisAgentRuntime } from "@noesis/agent-types";
 import { describe, expect, test, vi } from "vitest";
 import { presentClientRequests, startNoesisTui, type TuiInteractionPresenter } from "../src/index.ts";
 import { createClientRequestStore } from "@noesis/runtime";
 import { createInMemoryTestRuntime } from "./support/in-memory-runtime.ts";
+import { withProviderSignIn } from "./support/provider-sign-in.ts";
 import { createTestTerminal } from "./support/test-terminal.ts";
 
 const ENTER = "\r";
@@ -374,6 +375,78 @@ describe("TUI elicitation requests", () => {
     expect(shown).toEqual(["First", "Second"]);
   });
 
+  test("a client that cannot show a request leaves it to the others, until no client can", async () => {
+    const requests = createClientRequestStore();
+    const broken = (): never => {
+      throw new Error("This terminal is too small.");
+    };
+    const brokenPresenter = {
+      presentProviderAuthentication: broken,
+      presentForm: broken,
+      presentUrl: broken,
+    };
+    const problems: (string | undefined)[] = [];
+    const answers = [{}, { topic: "agents" }];
+    const detachBroken = presentClientRequests(requests, brokenPresenter);
+    const detachHealthy = presentClientRequests(requests, {
+      ...brokenPresenter,
+      presentForm: (_request, problem) => {
+        problems.push(problem);
+        const values = answers.shift();
+        return {
+          result: values ? Promise.resolve({ action: "accept", values }) : new Promise(() => undefined),
+          cancel: () => undefined,
+        };
+      },
+    });
+    const ask = () =>
+      requests.ask.elicitForm({
+        source: "linear",
+        title: "Input",
+        message: "Input needed",
+        fields: [{ type: "text", name: "topic", label: "Topic", required: true }],
+      });
+    await expect(ask()).resolves.toEqual({ action: "accept", values: { topic: "agents" } });
+    expect(problems).toEqual([undefined, "Topic is required."]);
+
+    const abandoned = ask();
+    await vi.waitFor(() => expect(problems).toHaveLength(3));
+    detachHealthy();
+    await expect(abandoned).resolves.toEqual({ action: "cancel" });
+    await expect(
+      requests.ask.authenticateProvider({ providerId: "other", providerName: "Other", reason: "Needed" }),
+    ).resolves.toEqual({ action: "error", message: "This terminal is too small." });
+    detachBroken();
+  });
+
+  test("opens a page although the reply to its claim was lost", async () => {
+    const requests = createClientRequestStore();
+    const opened: string[] = [];
+    let lost = 0;
+    const detach = presentClientRequests(
+      {
+        ...requests,
+        answerRequest: async (...answer) => {
+          const result = await requests.answerRequest(...answer);
+          if (lost > 0) return result;
+          lost += 1;
+          throw new Error("The connection dropped.");
+        },
+      },
+      {
+        presentProviderAuthentication: unexpectedProviderAuthentication,
+        presentForm: unexpectedProviderAuthentication,
+        presentUrl: unexpectedProviderAuthentication,
+        openUrl: async (url) => {
+          opened.push(url);
+        },
+      },
+    );
+    await requests.ask.openUrl({ source: "linear", url: "https://auth.example.test" });
+    await vi.waitFor(() => expect(opened).toEqual(["https://auth.example.test"]));
+    detach();
+  });
+
   test("sanitizes server-controlled form and URL strings before rendering", async () => {
     const agent: NoesisAgentRuntime = {
       name: "mcp-elicitation-sanitization",
@@ -547,7 +620,8 @@ describe("TUI elicitation requests", () => {
     await running;
     await expect(elicitation).resolves.toEqual({ action: "cancel" });
   });
-  test("runs provider sign-in in the /provider overlay without exposing the entered key", async () => {
+
+  test("runs provider sign-in in the /provider overlay of one client without exposing the entered key", async () => {
     const agent: NoesisAgentRuntime = {
       name: "provider-elicitation",
       async run(request) {
@@ -567,24 +641,29 @@ describe("TUI elicitation requests", () => {
     const secret = "sk-agent-requested-never-render";
     let stored: string | undefined;
     let configured = true;
+    let signIns = 0;
     const requests = createClientRequestStore();
     const runtime = Object.freeze({
-      ...createInMemoryTestRuntime(agent, requests),
+      ...withProviderSignIn(
+        createInMemoryTestRuntime(agent, requests),
+        async (provider, callbacks) => {
+          signIns += 1;
+          stored = await callbacks.prompt({ type: "secret", message: "Paste your Other Provider API key" });
+          configured = true;
+          return { provider, configured, source: "stored-api-key" as const };
+        },
+        requests,
+      ),
       providerAuthStatus: async (provider: string) => ({
         provider,
         configured,
         source: configured ? ("stored-api-key" as const) : ("none" as const),
       }),
-      authenticateProvider: async (
-        provider: string,
-        callbacks: Parameters<NonNullable<NoesisClientPort["authenticateProvider"]>>[1],
-      ) => {
-        stored = await callbacks.prompt({ type: "secret", message: "Paste your Other Provider API key" });
-        configured = true;
-        return { provider, configured, source: "stored-api-key" as const };
-      },
     });
     const terminal = createTestTerminal();
+    const other = createTestTerminal();
+    const otherRunning = startNoesisTui(runtime, { attached: true }, other);
+    await vi.waitFor(() => expect(other.output).toContain("● IDLE"));
     const running = startNoesisTui(runtime, { onShutdown: async () => requests.shutdown() }, terminal);
     await vi.waitFor(() => expect(terminal.output).toContain("● IDLE"));
 
@@ -593,7 +672,14 @@ describe("TUI elicitation requests", () => {
       providerName: "Other Provider",
       reason: "Noesis asked you to sign in to Other Provider.",
     });
+    // Both clients hear of it and one runs it. When that client quits, the other one takes over.
+    await vi.waitFor(() => expect(other.output).toContain("Paste your Other Provider API key"));
+    expect(terminal.output).not.toContain("Paste your Other Provider API key");
+    expect(signIns).toBe(1);
+    other.send(INTERRUPT);
+    await otherRunning;
     await vi.waitFor(() => expect(terminal.output).toContain("Paste your Other Provider API key"));
+    expect(signIns).toBe(2);
     expect(terminal.output).toContain("Noesis asked you to sign in to Other Provider.");
     terminal.send(`\u001b[200~${secret}\u001b[201~`);
     await vi.waitFor(() => expect(terminal.output).toContain("•".repeat(secret.length)));

@@ -1,0 +1,208 @@
+import {
+  ComposerAttachmentInputSchema,
+  ComposerAttachmentSchema,
+  ComposerFileInputSchema,
+} from "@noesis/domain";
+import type {
+  ClientPortFrame,
+  ClientPortRequest,
+  ClientPortResult,
+  ClientPortStream,
+  NoesisClientPort,
+} from "@noesis/protocol";
+import { z } from "zod";
+
+/** A call to the client port whose arguments were checked and that has not started yet. */
+export type ServerCall =
+  | { readonly kind: "request"; readonly run: () => Promise<ClientPortResult> }
+  | { readonly kind: "stream"; readonly start: (send: (frame: ClientPortFrame) => void) => () => void };
+
+/** BOUNDARY: One member of the port. Checks the arguments a client sent and throws for bad ones. */
+export type ServerRoute = (input: unknown) => ServerCall;
+
+/** Fails to compile when the schema turns down something the port's own type allows. */
+type Covers<Input, Schema extends z.ZodType> = Input extends z.output<Schema> ? unknown : never;
+
+function request<Input extends readonly unknown[], Schema extends z.ZodType<Input>>(
+  call: (...input: Input) => Promise<ClientPortResult>,
+  schema: Schema & Covers<Input, Schema>,
+): ServerRoute {
+  return (input) => {
+    const checked: Input = schema.parse(input);
+    return { kind: "request", run: async () => await call(...checked) };
+  };
+}
+
+function stream<Input extends readonly unknown[]>(
+  start: (send: (frame: ClientPortFrame) => void, ...input: Input) => () => void,
+  schema: z.ZodType<Input>,
+): ServerRoute {
+  return (input) => {
+    const checked = schema.parse(input);
+    return { kind: "stream", start: (send) => start(send, ...checked) };
+  };
+}
+
+const id = z.string().min(1);
+const none = z.tuple([]);
+const oneId = z.tuple([id]);
+const sequence = z.number().int().nonnegative();
+const thinkingLevel = z.enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+const texts = z.array(z.string()).readonly();
+
+const attachments = z
+  .array(z.union([ComposerAttachmentInputSchema, ComposerFileInputSchema, ComposerAttachmentSchema]))
+  .readonly()
+  .exactOptional();
+const interactionCommand = z.discriminatedUnion("type", [
+  z.strictObject({ type: z.enum(["submit", "enqueue"]), text: z.string(), attachments }),
+  z.strictObject({ type: z.literal("steer"), text: z.string().exactOptional(), attachments }),
+  z.strictObject({ type: z.literal("reroute-pending"), sourceSessionId: id, intentIds: texts }),
+  z.strictObject({ type: z.enum(["restore-newest", "resume-queue", "pause-queue"]) }),
+  z.strictObject({ type: z.literal("interrupt"), turnId: id }),
+]);
+
+const declined = z.strictObject({ action: z.enum(["decline", "cancel"]) });
+const cancelled = z.strictObject({ action: z.literal("cancel") });
+const requestAnswer = z.discriminatedUnion("kind", [
+  z.strictObject({
+    kind: z.literal("form"),
+    result: z.union([
+      z.strictObject({
+        action: z.literal("accept"),
+        values: z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), texts])),
+      }),
+      declined,
+    ]),
+  }),
+  z.strictObject({
+    kind: z.literal("url"),
+    result: z.strictObject({ action: z.enum(["accept", "decline", "cancel"]) }),
+  }),
+  z.strictObject({ kind: z.literal("provider-sign-in"), result: cancelled }),
+  z.strictObject({
+    kind: z.literal("sign-in-prompt"),
+    result: z.union([z.strictObject({ action: z.literal("accept"), value: z.string() }), cancelled]),
+  }),
+  z.strictObject({
+    kind: z.literal("open-url"),
+    result: z.strictObject({ action: z.literal("accept") }),
+  }),
+  z.strictObject({ kind: z.literal("unpresentable"), message: z.string() }),
+]);
+
+const mcpScope = z.enum(["global", "project"]);
+const mcpServer = { scope: mcpScope, name: id };
+const mcpMutation = z.discriminatedUnion("type", [
+  z.strictObject({ type: z.enum(["add-local", "edit-local"]), ...mcpServer, command: texts }),
+  z.strictObject({
+    type: z.enum(["add-remote", "edit-remote"]),
+    ...mcpServer,
+    url: z.string(),
+    oauth: z.boolean(),
+  }),
+  z.strictObject({ type: z.enum(["logout", "reconnect", "remove"]), ...mcpServer }),
+  z.strictObject({ type: z.literal("set-enabled"), ...mcpServer, enabled: z.boolean() }),
+  z.strictObject({ type: z.literal("reload") }),
+]);
+const signInTarget = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("provider"), providerId: id, requestId: id.exactOptional() }),
+  z.strictObject({ kind: z.literal("mcp"), ...mcpServer }),
+]);
+
+const binding = { capabilityId: id, expectedBindingRevision: z.number().int() };
+const capabilityIntent = z.union([
+  z.strictObject({ type: z.enum(["pause", "resume"]), ...binding }),
+  z.strictObject({
+    type: z.literal("set-activation-mode"),
+    ...binding,
+    mode: z.enum(["relevant", "always"]),
+  }),
+  z.strictObject({ type: z.literal("set-scope"), ...binding, scope: z.enum(["global", "project"]) }),
+  z.strictObject({
+    type: z.literal("set-scope"),
+    ...binding,
+    scope: z.literal("session"),
+    sessionId: id,
+  }),
+  z.strictObject({
+    type: z.literal("restore"),
+    ...binding,
+    target: z.strictObject({
+      kind: z.literal("capability_revision"),
+      capabilityId: id,
+      capabilityRevisionId: id,
+      bundleDigest: id,
+    }),
+  }),
+  z.strictObject({ type: z.enum(["approve", "deny"]), gateRequestId: id }),
+  z.strictObject({ type: z.literal("change"), gateRequestId: id, instruction: z.string() }),
+]);
+
+/** Every member of the port besides the handshake, with a check of the arguments it is sent. */
+export function createServerRoutes(port: NoesisClientPort) {
+  return {
+    startTrail: request(
+      port.startTrail,
+      z.tuple([
+        z.strictObject({
+          title: z.string(),
+          provider: z.string().exactOptional(),
+          model: z.string().exactOptional(),
+          thinkingLevel: thinkingLevel.exactOptional(),
+        }),
+      ]),
+    ),
+    listTrailSummaries: request(port.listTrailSummaries, none),
+    getTrail: request(port.getTrail, oneId),
+    getTranscript: request(port.getTranscript, oneId),
+    resumeTrail: request(port.resumeTrail, oneId),
+    deleteTrail: request(port.deleteTrail, oneId),
+    discardTrailIfEmpty: request(port.discardTrailIfEmpty, oneId),
+    forkTrail: request(port.forkTrail, z.tuple([id, z.string().optional()])),
+    setTrailThinkingLevel: request(port.setTrailThinkingLevel, z.tuple([id, thinkingLevel])),
+    compact: request(port.compact, z.tuple([id, z.string().optional()])),
+    inspectContext: request(port.inspectContext, oneId),
+    interact: request(
+      port.interact,
+      z.tuple([
+        id,
+        interactionCommand,
+        z.strictObject({ thinkingLevel: thinkingLevel.exactOptional() }).optional(),
+      ]),
+    ),
+    inspectInteraction: request(port.inspectInteraction, oneId),
+    readSession: request(port.readSession, oneId),
+    followSession: stream(
+      (send, sessionId, after?: number) => port.followSession(sessionId, send, after),
+      z.tuple([id, sequence.optional()]),
+    ),
+    listRequests: request(port.listRequests, none),
+    followRequests: stream(port.followRequests, z.tuple([id.optional()])),
+    answerRequest: request(port.answerRequest, z.tuple([id, requestAnswer, id.optional()])),
+    readSubAgents: request(port.readSubAgents, none),
+    inspectSubAgent: request(port.inspectSubAgent, z.tuple([id, id.optional()])),
+    getSubAgentTranscript: request(port.getSubAgentTranscript, z.tuple([id, id.optional()])),
+    followSubAgents: stream(port.followSubAgents, z.tuple([sequence.optional()])),
+    listSkills: request(port.listSkills, none),
+    inspectSkill: request(port.inspectSkill, oneId),
+    listPrograms: request(port.listPrograms, none),
+    inspectProgram: request(port.inspectProgram, z.tuple([z.enum(["script", "workflow"]), id])),
+    listExecutions: request(port.listExecutions, oneId),
+    inspectExecution: request(port.inspectExecution, z.tuple([id, id])),
+    listModelRoutes: request(port.listModelRoutes, none),
+    refreshModelRoutes: request(port.refreshModelRoutes, none),
+    providerAuthStatus: request(port.providerAuthStatus, oneId),
+    disconnectProvider: request(port.disconnectProvider, oneId),
+    signIn: stream((send, target) => port.signIn(target, send), z.tuple([signInTarget])),
+    cancelSignIn: request(port.cancelSignIn, oneId),
+    listLearningActivity: request(port.listLearningActivity, oneId),
+    inspectLearning: request(port.inspectLearning, oneId),
+    inspectLearningAudit: request(port.inspectLearningAudit, oneId),
+    manageCapability: request(port.manageCapability, z.tuple([capabilityIntent])),
+    waitForLearningActivity: request(port.waitForLearningActivity, z.tuple([id, id])),
+    listMcpServers: request(port.listMcpServers, none),
+    inspectMcpServer: request(port.inspectMcpServer, z.tuple([mcpScope, id])),
+    mutateMcp: request(port.mutateMcp, z.tuple([mcpMutation])),
+  } satisfies Record<ClientPortRequest | ClientPortStream, ServerRoute>;
+}

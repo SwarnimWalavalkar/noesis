@@ -133,8 +133,8 @@ A new package, `packages/protocol`, holds the client contract. `NoesisTuiRuntime
 The contract has four parts.
 
 - **Commands.** Start, resume, fork, and delete a session. Submit an inbox item. Interrupt a turn. Manage Capabilities, Programs, MCP servers, and configuration.
-- **A per-session event log.** Each event has a sequence number. A client reads with `after=<seq>` and then follows live. This replaces the single `onEvent` callback, so many clients can watch one session. The log is a projection of rows SQLite already owns, so it adds no second authority. Streaming text deltas stay live-only.
-- **Requests.** A flagged action, a form, and a sign-in are rows with a status. Any attached client can list them and answer once.
+- **A per-session event log.** Each event has a sequence number. A client reads with `after=<seq>` and then follows live. This replaces the single `onEvent` callback, so many clients can watch one session. The numbers are kept in memory as a delivery buffer, because the rows have no per-session order of change and tool events are published before their rows are written. SQLite stays the authority: a client that asks for events no longer held is told to read the session again. Streaming text deltas stay live-only.
+- **Requests.** A flagged action, a form, and a sign-in are requests with a status. Any attached client can list them and answer once. Forms and sign-ins stay in memory, because their answers can hold secrets and the code that asked dies with the process. A flagged action is stored in SQLite.
 - **A handshake.** It carries the protocol version.
 
 ### 3. Transport
@@ -143,11 +143,11 @@ The first transport is HTTP with server-sent events on a Unix socket in a privat
 
 - Anyone can write a client with an HTTP library.
 - A Unix socket is not reachable from a web page. This removes the kind of bug behind the four OpenCode advisories at no cost.
-- `hono` is already a dependency.
+- It is plain `node:http`. There are about 40 routes of one shape, so a router would add an adapter and save nothing.
 
 Webhooks arrive on a second listener that has only ingest routes. A TCP listener for remote clients is left for later.
 
-We do not adopt `@earendil-works/pi-server`. It is experimental and has no compatibility guarantees. The unused dependency should be removed.
+We do not adopt `@earendil-works/pi-server` as the server. It is experimental and has no compatibility guarantees. The dependency stays in `package.json`, because Pi's coding agent package imports it without declaring it.
 
 ### 4. The inbox
 
@@ -278,9 +278,9 @@ A crash aborts running turns, as it does today. The inbox item survives, so the 
 
 Each phase ships by itself and leaves the product working.
 
-**Phase 1. Extract the contract.** Create `packages/protocol` and move the client port into it. Replace the single observer with a per-session numbered event log and many subscribers. Turn forms and sign-in prompts into stored requests. Build the in-process host and run the TUI on it. No user-visible change.
+**Phase 1. Extract the contract (built 2026-12-19, under review fixes).** Create `packages/protocol` and move the client port into it. Replace the single observer with a per-session numbered event log and many subscribers. Turn forms and sign-in prompts into stored requests. Build the in-process host and run the TUI on it. No user-visible change.
 
-**Phase 2. The server.** Add `noesis serve`, the Unix socket transport, discovery and auto-start, and a small client package. The TUI attaches over the socket. Sessions record their project. Add `noesis run` for one headless turn. Remove the load-all-sessions startup step.
+**Phase 2. The server (first part built 2026-12-19).** `noesis serve`, the socket transport, `packages/client`, and attaching the TUI to a running server are in place for one project per server. Starting a server automatically, sessions that record their project, `noesis run`, and removing the load-all-sessions step are still to do. The whole phase: First make every member of the port a request or a stream of plain data, so it can cross a process boundary. Then add `noesis serve`, the Unix socket transport, discovery and auto-start, and a small client package. The TUI attaches over the socket. Sessions record their project. Add `noesis run` for one headless turn. Remove the load-all-sessions startup step.
 
 **Phase 3. Action review.** Add the reviewer hook at the Broker, the rules file, the stored request for a flagged action, and the fixed approval screen in the TUI. Measure the reviewer's delay and its rate of wrong flags on real sessions. This phase is useful in the TUI before any trigger exists, and it must be in place before unattended turns are.
 

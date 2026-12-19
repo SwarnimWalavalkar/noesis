@@ -208,7 +208,7 @@ describe("Noesis slash commands", () => {
     const dispatched: NoesisTuiAction[] = [];
     const runtime = Object.freeze({
       ...base,
-      listModelRoutes: () =>
+      listModelRoutes: async () =>
         Object.freeze([
           Object.freeze({
             provider: "test-provider",
@@ -238,7 +238,7 @@ describe("Noesis slash commands", () => {
     });
 
     expect(handled).toBe(true);
-    expect(base.getTrail(current.trailId)).toMatchObject({
+    expect(await base.getTrail(current.trailId)).toMatchObject({
       trailId: current.trailId,
       model: "test-model",
     });
@@ -282,7 +282,7 @@ describe("Noesis slash commands", () => {
     const dispatched: NoesisTuiAction[] = [];
     const runtime = Object.freeze({
       ...base,
-      listModelRoutes: () => Object.freeze([]),
+      listModelRoutes: async () => Object.freeze([]),
       refreshModelRoutes: async () => {
         refreshes += 1;
         return Object.freeze([liveRoute]);
@@ -323,7 +323,7 @@ describe("Noesis slash commands", () => {
     let pickerIntent: unknown;
     const runtime = Object.freeze({
       ...base,
-      listModelRoutes: () => Object.freeze([selectedRoute]),
+      listModelRoutes: async () => Object.freeze([selectedRoute]),
     });
 
     await expect(
@@ -374,7 +374,8 @@ describe("Noesis slash commands", () => {
     });
     const runtime = Object.freeze({
       ...base,
-      listModelRoutes: () => Object.freeze([route]),
+      listModelRoutes: async () => Object.freeze([route]),
+      refreshModelRoutes: async () => Object.freeze([route]),
       startTrail: async (input: Parameters<typeof base.startTrail>[0]) => {
         events.push("start-session");
         return await base.startTrail(input);
@@ -412,7 +413,7 @@ describe("Noesis slash commands", () => {
     });
     const runtime = Object.freeze({
       ...base,
-      listModelRoutes: () => Object.freeze([route]),
+      listModelRoutes: async () => Object.freeze([route]),
       refreshModelRoutes: async () => {
         events.push("refresh-models");
         return Object.freeze([route]);
@@ -456,7 +457,7 @@ describe("Noesis slash commands", () => {
       default: true,
       allowsCustomModelIds: false,
     });
-    const runtime = Object.freeze({ ...base, listModelRoutes: () => Object.freeze([route]) });
+    const runtime = Object.freeze({ ...base, listModelRoutes: async () => Object.freeze([route]) });
 
     await runSlashCommand("/provider provider-next", {
       runtime,
@@ -488,7 +489,7 @@ describe("Noesis slash commands", () => {
       default: true,
       allowsCustomModelIds: false,
     });
-    const runtime = Object.freeze({ ...base, listModelRoutes: () => Object.freeze([route]) });
+    const runtime = Object.freeze({ ...base, listModelRoutes: async () => Object.freeze([route]) });
     const cancelled: NoesisTuiAction[] = [];
     await runSlashCommand("/provider", {
       runtime,
@@ -534,10 +535,10 @@ describe("Noesis slash commands", () => {
     const dispatched: NoesisTuiAction[] = [];
     const runtime = Object.freeze({
       ...base,
-      listModelRoutes: () => Object.freeze([route]),
+      listModelRoutes: async () => Object.freeze([route]),
       setTrailThinkingLevel: async (trailId: string, thinkingLevel: AgentThinkingLevel) => {
         persisted = `${trailId}:${thinkingLevel}`;
-        return Object.freeze({ ...base.getTrail(trailId), thinkingLevel });
+        return Object.freeze({ ...(await base.getTrail(trailId)), thinkingLevel });
       },
     });
 
@@ -565,7 +566,7 @@ describe("Noesis slash commands", () => {
     const dispatched: NoesisTuiAction[] = [];
     const runtime = Object.freeze({
       ...base,
-      listModelRoutes: () =>
+      listModelRoutes: async () =>
         Object.freeze([
           Object.freeze({
             provider: "test-provider",
@@ -578,7 +579,7 @@ describe("Noesis slash commands", () => {
         ]),
       setTrailThinkingLevel: async (trailId: string, thinkingLevel: AgentThinkingLevel) => {
         persisted = `${trailId}:${thinkingLevel}`;
-        return Object.freeze({ ...base.getTrail(trailId), thinkingLevel });
+        return Object.freeze({ ...(await base.getTrail(trailId)), thinkingLevel });
       },
     });
 
@@ -614,10 +615,10 @@ describe("Noesis slash commands", () => {
     let persisted: string | undefined;
     const runtime = Object.freeze({
       ...base,
-      listModelRoutes: () => Object.freeze([route]),
+      listModelRoutes: async () => Object.freeze([route]),
       setTrailThinkingLevel: async (trailId: string, thinkingLevel: AgentThinkingLevel) => {
         persisted = `${trailId}:${thinkingLevel}`;
-        return Object.freeze({ ...base.getTrail(trailId), thinkingLevel });
+        return Object.freeze({ ...(await base.getTrail(trailId)), thinkingLevel });
       },
     });
 
@@ -673,53 +674,55 @@ describe("Noesis slash commands", () => {
     const requestedSessions: string[] = [];
     const runtime = Object.freeze({
       ...base,
-      listLearningActivity: async (sessionId: string) => {
+      inspectLearning: async (sessionId: string) => {
         requestedSessions.push(sessionId);
         // SAFETY: This test fixture intentionally supplies a controlled representation at this boundary.
-        return Object.freeze([
-          Object.freeze({
-            jobId: "job-reflection-running",
-            stage: "reflection" as const,
-            status: "running" as const,
-            summary: "Running reflection on the completed turn",
-            updatedAt: "2026-08-01T00:00:01.000Z",
-            turnId: "turn-1",
-            capabilityId: "general-collaboration",
-          }),
-          Object.freeze({
-            jobId: "job-reflection-no-change",
-            stage: "reflection" as const,
-            status: "no_change" as const,
-            summary: "The turn already worked well",
-            updatedAt: "2026-08-01T00:00:02.000Z",
-            turnId: "turn-2",
-            projectId: "project-1",
-            evidenceRefs: Object.freeze([
-              Object.freeze({
-                kind: "database_row" as const,
-                table: "messages" as const,
-                rowId: "message-learning-decision",
-              }),
-            ]),
-          }),
-          Object.freeze({
-            jobId: "job-reflection-failed",
-            stage: "reflection" as const,
-            status: "failed" as const,
-            summary: "The reflector stopped before a decision",
-            failure: "The reflector stopped before a decision",
-            updatedAt: "2026-08-01T00:00:03.000Z",
-          }),
-          Object.freeze({
-            jobId: "job-reflection-activated",
-            stage: "reflection" as const,
-            status: "activated" as const,
-            summary: "Research briefs start from the decisive unknown",
-            updatedAt: "2026-08-01T00:00:04.000Z",
-            capabilityId: "research-brief",
-            capabilityRevisionId: "research-brief-v2",
-          }),
-        ]);
+        return Object.freeze({
+          activity: Object.freeze([
+            Object.freeze({
+              jobId: "job-reflection-running",
+              stage: "reflection" as const,
+              status: "running" as const,
+              summary: "Running reflection on the completed turn",
+              updatedAt: "2026-08-01T00:00:01.000Z",
+              turnId: "turn-1",
+              capabilityId: "general-collaboration",
+            }),
+            Object.freeze({
+              jobId: "job-reflection-no-change",
+              stage: "reflection" as const,
+              status: "no_change" as const,
+              summary: "The turn already worked well",
+              updatedAt: "2026-08-01T00:00:02.000Z",
+              turnId: "turn-2",
+              projectId: "project-1",
+              evidenceRefs: Object.freeze([
+                Object.freeze({
+                  kind: "database_row" as const,
+                  table: "messages" as const,
+                  rowId: "message-learning-decision",
+                }),
+              ]),
+            }),
+            Object.freeze({
+              jobId: "job-reflection-failed",
+              stage: "reflection" as const,
+              status: "failed" as const,
+              summary: "The reflector stopped before a decision",
+              failure: "The reflector stopped before a decision",
+              updatedAt: "2026-08-01T00:00:03.000Z",
+            }),
+            Object.freeze({
+              jobId: "job-reflection-activated",
+              stage: "reflection" as const,
+              status: "activated" as const,
+              summary: "Research briefs start from the decisive unknown",
+              updatedAt: "2026-08-01T00:00:04.000Z",
+              capabilityId: "research-brief",
+              capabilityRevisionId: "research-brief-v2",
+            }),
+          ]),
+        });
       },
     });
     const published: string[] = [];
@@ -765,7 +768,7 @@ describe("Noesis slash commands", () => {
     const published: string[] = [];
     const runtime = Object.freeze({
       ...base,
-      listLearningActivity: async () => activity,
+      inspectLearning: async () => Object.freeze({ activity }),
     });
 
     const handled = await runSlashCommand("/learning", {

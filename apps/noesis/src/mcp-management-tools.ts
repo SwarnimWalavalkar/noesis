@@ -50,7 +50,7 @@ export function createMcpManagementTools(
       }),
       execute: async ({ scope, name }, context) => {
         context.signal.throwIfAborted();
-        await port.mutateMcp({ type: operation, scope, name }, context.signal);
+        await port.mutateMcp({ type: operation, scope, name });
         return await status(scope, name);
       },
     });
@@ -128,7 +128,7 @@ export function createMcpManagementTools(
       }),
       execute: async ({ scope, name, enabled }, context) => {
         context.signal.throwIfAborted();
-        await port.mutateMcp({ type: "set-enabled", scope, name, enabled }, context.signal);
+        await port.mutateMcp({ type: "set-enabled", scope, name, enabled });
         return await status(scope, name);
       },
     }),
@@ -142,7 +142,7 @@ export function createMcpManagementTools(
       effect: () => ({ effect: "write", resource: "mcp:configuration:reload", estimatedCost: 0 }),
       execute: async (_, context) => {
         context.signal.throwIfAborted();
-        await port.mutateMcp({ type: "reload" }, context.signal);
+        await port.mutateMcp({ type: "reload" });
         return toJsonValue(await port.listMcpServers());
       },
     }),

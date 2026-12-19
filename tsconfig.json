@@ -19,6 +19,7 @@
     "baseUrl": ".",
     "paths": {
       "@noesis/agent-types": ["packages/agent-types/src/index.ts"],
+      "@noesis/client": ["packages/client/src/index.ts"],
       "@noesis/config": ["packages/config/src/index.ts"],
       "@noesis/context": ["packages/context/src/index.ts"],
       "@noesis/codemode": ["packages/codemode/src/index.ts"],

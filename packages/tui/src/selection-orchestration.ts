@@ -1,4 +1,4 @@
-import type { NoesisClientPort, ProviderAuthenticationResult } from "@noesis/protocol";
+import type { ModelRoute, NoesisClientPort } from "@noesis/protocol";
 import type { SelectListTheme, TUI } from "@earendil-works/pi-tui";
 import type { TuiInteractionPresenter } from "./interaction.ts";
 import { createTuiProviderAuthOrchestration } from "./provider-auth.ts";
@@ -15,16 +15,22 @@ export function createTuiSelectionOrchestration(options: {
   readonly currentTrailId: () => string | undefined;
   readonly openUrl?: ((url: string) => Promise<void>) | undefined;
 }) {
-  const routeOptions = {
-    routes: () => options.runtime.listModelRoutes?.() ?? [],
+  let disposed = false;
+  let routes: readonly ModelRoute[] = [];
+  /** Opens a picker over the current routes, unless the TUI closed while they were loading. */
+  const withRoutes =
+    <Intent, Selection>(select: (intent: Intent) => Promise<Selection | undefined>) =>
+    async (intent: Intent): Promise<Selection | undefined> => {
+      routes = await options.runtime.listModelRoutes();
+      return disposed ? undefined : await select(intent);
+    };
+  const route = createTuiRoutePickerOrchestration({
+    routes: () => routes,
+    refreshRoutes: options.runtime.refreshModelRoutes,
     tui: options.tui,
     colorEnabled: options.colorEnabled,
     height: options.height,
-  } as const;
-  const refreshModelRoutes = options.runtime.refreshModelRoutes;
-  const route = createTuiRoutePickerOrchestration(
-    refreshModelRoutes ? { ...routeOptions, refreshRoutes: () => refreshModelRoutes() } : routeOptions,
-  );
+  });
   const auth = createTuiProviderAuthOrchestration({
     runtime: options.runtime,
     tui: options.tui,
@@ -34,7 +40,7 @@ export function createTuiSelectionOrchestration(options: {
   });
   const provider = createTuiProviderPickerOrchestration({
     runtime: options.runtime,
-    routes: routeOptions.routes,
+    routes: () => routes,
     tui: options.tui,
     theme: options.theme,
     colorEnabled: options.colorEnabled,
@@ -49,23 +55,15 @@ export function createTuiSelectionOrchestration(options: {
     currentTrailId: options.currentTrailId,
   });
   return Object.freeze({
-    selectRoute: route.select,
-    selectProvider: provider.select,
+    selectRoute: withRoutes(route.select),
+    selectProvider: withRoutes(provider.select),
     ensureProviderAuthenticated: auth.ensure,
-    presentProviderAuthentication: ((request) => {
+    presentProviderAuthentication: ((request, requestId) => {
       const controller = new AbortController();
       return {
         result: auth
-          .authenticate(request.providerId, request.providerName, request.reason, controller.signal)
-          .then(
-            (authenticated): ProviderAuthenticationResult => ({
-              action: authenticated ? "accept" : "cancel",
-            }),
-            (cause: unknown): ProviderAuthenticationResult => ({
-              action: "error",
-              message: cause instanceof Error ? cause.message : String(cause),
-            }),
-          ),
+          .authenticate({ ...request, requestId, signal: controller.signal })
+          .then(({ status }) => (status === "cancelled" ? { action: "cancel" } : undefined)),
         cancel: () => controller.abort(),
       };
     }) satisfies TuiInteractionPresenter["presentProviderAuthentication"],
@@ -76,6 +74,7 @@ export function createTuiSelectionOrchestration(options: {
       auth.ownsKeyboardFocus() ||
       session.ownsKeyboardFocus(),
     dispose() {
+      disposed = true;
       route.dispose();
       provider.dispose();
       auth.dispose();

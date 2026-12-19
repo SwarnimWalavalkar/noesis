@@ -171,6 +171,55 @@ describe("session event log", () => {
     expect(crossed.transcript).toHaveLength(2);
   });
 
+  test("an idle session nobody follows lets go of its events, and a running turn keeps them", () => {
+    const log = createLog();
+    const after = (sequence: number) => {
+      const late = collect();
+      log.follow(sessionId, late.listen, sequence)();
+      return late.frames;
+    };
+    log.publish(state("turn-1"));
+    log.publish(turnStarted("turn-1"));
+    expect(after(1000)).toHaveLength(2);
+
+    const stop = log.follow(sessionId, () => undefined);
+    log.publish(turnSettled("turn-1"));
+    log.publish(state());
+    stop();
+    expect(after(1000)).toEqual([{ type: "reset" }]);
+    expect(after(1004)).toEqual([]);
+
+    // The same happens when a turn ends with nobody there.
+    log.publish(state("turn-2"));
+    log.publish(turnSettled("turn-2"));
+    log.publish(state());
+    expect(after(1004)).toEqual([{ type: "reset" }]);
+  });
+
+  test("a follower that joins inside a listener gets that event once, and every follower hears the end", () => {
+    const log = createLog();
+    const nested = collect();
+    const first = collect();
+    log.follow(sessionId, (frame) => {
+      first.listen(frame);
+      if (frame.type === "event" && frame.sequence === 1001) log.follow(sessionId, nested.listen, 1000);
+    });
+    log.publish(notice("one"));
+    log.publish(notice("two"));
+    expect(sequences(nested.frames)).toEqual([1001, 1002]);
+
+    const other = collect();
+    log.follow("session-2", other.listen);
+    log.forget(sessionId);
+    log.close();
+    expect(nested.frames.at(-1)).toEqual({ type: "ended", reason: "deleted" });
+    expect(first.frames.at(-1)).toEqual({ type: "ended", reason: "deleted" });
+    expect(other.frames).toEqual([{ type: "ended", reason: "closed" }]);
+    const late = collect();
+    log.follow(sessionId, late.listen);
+    expect(late.frames).toEqual([{ type: "ended", reason: "closed" }]);
+  });
+
   test("one failing follower does not stop the others", () => {
     const log = createLog();
     const healthy = collect();

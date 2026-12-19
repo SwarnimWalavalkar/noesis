@@ -731,6 +731,22 @@ describe("Noesis TUI reducer", () => {
     ]);
   });
 
+  test("puts the whole text in place of a message that was only partly streamed", () => {
+    let state = reduceTui(initialTuiState("fake"), { type: "stream-delta", text: "Earlier." });
+    state = reduceTui(state, { type: "stream-delta", text: "\n\nhalf" });
+    state = reduceTui(state, { type: "reasoning-delta", text: "thinking" });
+    state = reduceTui(state, { type: "stream-delta", text: " then end" });
+    state = reduceTui(state, {
+      type: "stream-completed",
+      text: "The first half and then the end",
+      streamed: "\n\nhalf then end",
+    });
+    expect(state.timeline).toEqual([
+      { kind: "message", role: "assistant", text: "Earlier.\n\nThe first half and then the end" },
+      { kind: "reasoning", text: "thinking" },
+    ]);
+  });
+
   test("waits for the authoritative transcript instead of reconstructing trail turns", () => {
     const state = reduceTui(initialTuiState("fake"), {
       type: "trail-selected",

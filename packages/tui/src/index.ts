@@ -3,11 +3,11 @@ import {
   type InteractionDispatchResult,
   type InteractionSnapshot,
   type NoesisClientPort,
-  type RuntimeTranscriptEntry,
-  type TrailState,
+  type SessionView,
   type TurnInteractionEvent,
 } from "@noesis/protocol";
-import { tuiUserInputAction } from "./timeline-adapter.ts";
+import { lastContentEntryIndex, tuiUserInputAction } from "./timeline-adapter.ts";
+import { errorMessage, keepsFailing, retryWhile } from "./retry.ts";
 import { createConditionalObject } from "@noesis/domain";
 import {
   Container,
@@ -70,26 +70,26 @@ export async function startNoesisTui(
   waitForClosingFeedback: () => Promise<void> = () =>
     new Promise((resolve) => setTimeout(resolve, TUI_TIMINGS.closingFeedbackMs)),
 ): Promise<void> {
-  const session = resolveTuiSessionRequest(runtime, options.session);
+  const session = await resolveTuiSessionRequest(runtime, options.session);
   const tui = new TuiMainScreen(terminal);
   tui.setClearOnShrink(false);
   const root = new Container();
-  const requestedProvider = options.provider ?? runtime.agentDefaults.provider;
-  const requestedReasoning = options.thinkingLevel ?? runtime.agentDefaults.thinkingLevel;
+  const requestedProvider = options.provider ?? runtime.handshake.agentDefaults.provider;
+  const requestedReasoning = options.thinkingLevel ?? runtime.handshake.agentDefaults.thinkingLevel;
   const colorEnabled =
     terminal instanceof ProcessTerminal && shouldUseColor(process.env) && process.stdout.hasColors();
   const selectTheme = createSelectTheme(colorEnabled);
   const view = createNoesisView(
-    initialTuiState(runtime.agentName ?? "runtime", {
+    initialTuiState(runtime.handshake.agentName, {
       provider: requestedProvider,
-      model: options.model ?? runtime.agentDefaults.model,
+      model: options.model ?? runtime.handshake.agentDefaults.model,
       reasoningLevel: requestedReasoning,
       colorEnabled,
     }),
     () => terminal.rows,
   );
   const editor = createSafeEditor(tui, colorEnabled, selectTheme, () => terminal.rows, [], {
-    listModelRoutes: () => runtime.listModelRoutes?.() ?? [],
+    listModelRoutes: runtime.listModelRoutes,
     currentRoute: () => view.state,
   });
   const reportFailure = (cause: unknown): void => {
@@ -143,7 +143,7 @@ export async function startNoesisTui(
     colorEnabled,
     height: () => terminal.rows,
     mutationsEnabled: () => view.state.interaction.phase === "idle",
-    reportUnavailable: notify,
+    openUrl: options.openUrl,
   });
   const contextInspector = createContextInspector({
     runtime,
@@ -156,7 +156,6 @@ export async function startNoesisTui(
     tui,
     colorEnabled,
     height: () => terminal.rows,
-    reportUnavailable: notify,
   });
   const selection = createTuiSelectionOrchestration({
     runtime,
@@ -210,6 +209,16 @@ export async function startNoesisTui(
     reasoningDeltas = streams.reasoning;
   let removeExitInputListener = (): void => undefined;
   let removeSubAgentListener = (): void => undefined;
+  let stopFollowing = (): void => undefined;
+  /** The deltas of the message being written. The whole message arrives after them. */
+  let streamedText = "",
+    streamedReasoning = "";
+  const resetStreamed = (): void => {
+    streamedText = "";
+    streamedReasoning = "";
+  };
+  /** The session whose events are arriving. A selected session has none until it has been read. */
+  let followedSessionId: string | undefined;
   let terminalStopped = false;
   let shutdownPromise: Promise<void> | undefined;
   const stopWorkingAnimation = startWorkingAnimation(
@@ -235,7 +244,7 @@ export async function startNoesisTui(
     const trailId = view.state.trailId;
     const exclusiveCommand = exclusiveCommands?.activeWork();
     const abortAndSettle =
-      trailId && view.state.interaction.phase !== "idle"
+      !options.attached && trailId && view.state.interaction.phase !== "idle"
         ? Promise.resolve()
             .then(async () => await runtime.interact(trailId, stopVisibleInteraction(visibleTurnId)))
             .then<ShutdownSettlement, ShutdownSettlement>(
@@ -257,7 +266,7 @@ export async function startNoesisTui(
       editor.onSubmit = (): void => undefined;
       removeExitInputListener();
       removeSubAgentListener();
-      followed?.stop();
+      stopFollowing();
       notifications.dispose();
       tui.requestRender();
       await waitForClosingFeedback();
@@ -319,6 +328,8 @@ export async function startNoesisTui(
     view,
     tui,
     height: () => terminal.rows,
+    attached: options.attached ?? false,
+    notify,
     reportFailure,
   });
   removeSubAgentListener = subAgents.dispose;
@@ -390,6 +401,7 @@ export async function startNoesisTui(
         turnId: interactionEvent.turnId,
       };
       activeTurnToken = token;
+      resetStreamed();
       if (interactionEvent.origin === "collaboration") {
         view.dispatch({ type: "collaboration-delivered", text: interactionEvent.text });
         tui.requestRender();
@@ -419,6 +431,11 @@ export async function startNoesisTui(
       tui.requestRender();
       return;
     }
+    if (interactionEvent.type === "reminder-delivered") {
+      view.dispatch({ type: "collaboration-delivered", text: interactionEvent.text });
+      tui.requestRender();
+      return;
+    }
     if (interactionEvent.type === "turn-settled") {
       const token = activeTurnToken;
       if (token?.turnId === interactionEvent.turnId) {
@@ -445,39 +462,114 @@ export async function startNoesisTui(
     const event = interactionEvent.event;
     if (event.type === "reasoning-delta") {
       streamDeltas.flush(token);
+      streamedReasoning += event.text;
       reasoningDeltas.queue(token, event.text);
       return;
     }
     if (event.type === "delta") {
       reasoningDeltas.flush(token);
+      streamedText += event.text;
       streamDeltas.queue(token, event.text);
       return;
     }
     reasoningDeltas.flush(token);
     streamDeltas.flush(token);
+    if (event.type === "assistant-message" || event.type === "reasoning-message") {
+      // Deltas are never replayed. A client that joined or reconnected during the message saw only
+      // some of them, or none, and takes the rest from here.
+      const isText = event.type === "assistant-message";
+      const streamed = isText ? streamedText : streamedReasoning;
+      if (isText) streamedText = "";
+      else streamedReasoning = "";
+      if (!streamed) {
+        const { timeline } = view.state;
+        const last = timeline[lastContentEntryIndex(timeline)];
+        const continues = isText
+          ? last?.kind === "message" && last.role === "assistant"
+          : last?.kind === "reasoning";
+        view.dispatch({
+          type: isText ? "stream-delta" : "reasoning-delta",
+          text: continues ? `\n\n${event.text}` : event.text,
+        });
+      } else if (!isText) view.dispatch({ type: "reasoning-reconciled", text: event.text });
+      else if (!streamed.endsWith(event.text))
+        view.dispatch({ type: "stream-completed", text: event.text, streamed });
+      tui.requestRender();
+      return;
+    }
     const action = tuiActionForAgentEvent(event);
     if (action) view.dispatch(action);
     tui.requestRender();
   };
-  let followed: { readonly sessionId: string; readonly stop: () => void } | undefined;
-  /** Only the visible session's events are shown, so the TUI follows one session at a time. */
-  const followSession = (sessionId: string): void => {
-    if (followed?.sessionId === sessionId) return;
-    followed?.stop();
-    followed = undefined;
-    const stop = runtime.followSession(sessionId, (frame) => {
-      if (frame.type === "event") onInteractionEvent(frame.event);
-    });
-    followed = { sessionId, stop };
+  const stopFollowingSession = (): void => {
+    stopFollowing();
+    stopFollowing = () => undefined;
+    followedSessionId = undefined;
+  };
+  /**
+   * Shows a session as it was read, then everything that happened since. Only the visible session's
+   * events are shown, so the TUI follows one session at a time.
+   */
+  const showSession = (session: SessionView): void => {
+    const sessionId = session.trail.trailId;
+    stopFollowingSession();
+    resetStreamed();
+    activeTurnToken = undefined;
+    streamDeltas.clear();
+    reasoningDeltas.clear();
+    optimisticPrompts.clear();
+    view.dispatch({ type: "transcript-hydrated", trailId: sessionId, transcript: session.transcript });
+    applyInteractionSnapshot(session.interaction);
+    followedSessionId = sessionId;
+    stopFollowing = runtime.followSession(
+      sessionId,
+      (frame) => {
+        if (frame.type === "event") {
+          onInteractionEvent(frame.event);
+          return;
+        }
+        followedSessionId = undefined;
+        if (phase !== "main" || view.state.trailId !== sessionId) return;
+        if (frame.type === "ended")
+          notify(frame.reason === "deleted" ? "This session was deleted." : "Noesis stopped.");
+        // A server that stopped may start again, and the session is then still there.
+        if (frame.type === "reset" || (frame.reason === "closed" && options.attached))
+          void attachSession(sessionId);
+      },
+      session.sequence,
+    );
+  };
+  /**
+   * Follows the selected session in place of the last one. Resolves after the first try: a read that
+   * fails is tried again in the background, and until one succeeds replies carry the session's state.
+   */
+  const attachSession = async (sessionId: string): Promise<void> => {
+    if (followedSessionId !== sessionId) stopFollowingSession();
+    const firstTry = Promise.withResolvers<void>();
+    void retryWhile(
+      () => phase === "main" && view.state.trailId === sessionId && followedSessionId !== sessionId,
+      async () => await runtime.readSession(sessionId),
+      (cause, failures) => {
+        firstTry.resolve();
+        if (keepsFailing(failures)) notify(`This session isn't updating. ${errorMessage(cause)}`);
+      },
+    )
+      .then((session) => {
+        if (session && phase === "main" && view.state.trailId === sessionId && !followedSessionId)
+          showSession(session);
+      })
+      .catch(reportFailure)
+      .finally(firstTry.resolve);
+    await firstTry.promise;
   };
   const interactWithSession = async (
     trailId: string,
     command: InteractionCommand,
   ): Promise<InteractionDispatchResult> => {
     // The session owns its reasoning level; the runtime reads it when the turn starts.
-    followSession(trailId);
     const result = await runtime.interact(trailId, command);
-    applyInteractionSnapshot(result.snapshot);
+    // A followed session sends this state as an event, and a reply can arrive after newer events.
+    if (followedSessionId !== trailId) applyInteractionSnapshot(result.snapshot);
     return result;
   };
   const interact = async (command: InteractionCommand): Promise<InteractionDispatchResult> => {
@@ -702,18 +794,12 @@ export async function startNoesisTui(
             },
             openMcpManager: mcp.openManager,
             openContextInspector: () => contextInspector.open(submittedTrailId),
+            openLearningAudit: (activeOnly?: boolean) => learning.open(submittedTrailId, activeOnly),
             selectRoute: selection.selectRoute,
             selectProvider: selection.selectProvider,
             ensureProviderAuthenticated: selection.ensureProviderAuthenticated,
             selectSession: selection.selectSession,
           } as const)
-            .addOptional(
-              runtime.inspectLearningAudit
-                ? {
-                    openLearningAudit: (activeOnly?: boolean) => learning.open(submittedTrailId, activeOnly),
-                  }
-                : undefined,
-            )
             .addOptional(options.version ? { version: options.version } : undefined)
             .finish(),
         );
@@ -721,21 +807,7 @@ export async function startNoesisTui(
       }
       if (handled) {
         const selectedTrailId = ownedTrailId;
-        if (selectedTrailId && selectedTrailId !== submittedTrailId) {
-          followSession(selectedTrailId);
-          const [transcript, interaction] = await Promise.all([
-            runtime.getTranscript(selectedTrailId),
-            runtime.inspectInteraction(selectedTrailId),
-          ]);
-          if (isCurrentSubmission()) {
-            view.dispatch({
-              type: "transcript-hydrated",
-              trailId: selectedTrailId,
-              transcript,
-            });
-            applyInteractionSnapshot(interaction);
-          }
-        }
+        if (selectedTrailId && selectedTrailId !== submittedTrailId) await attachSession(selectedTrailId);
         return;
       }
       if (route.kind !== "prompt") {
@@ -764,23 +836,12 @@ export async function startNoesisTui(
     showPreviews: () => terminal.rows >= 12,
   });
   tui.addChild(root);
-  const mountMain = (
-    trail: TrailState,
-    transcript: readonly RuntimeTranscriptEntry[],
-    interaction: InteractionSnapshot,
-  ): void => {
+  const mountMain = (session: SessionView): void => {
     phase = "main";
     inspector.hideOverlay();
     subAgents.hideOverlay();
-    optimisticPrompts.clear();
-    view.dispatch({ type: "trail-selected", trail });
-    followSession(trail.trailId);
-    view.dispatch({
-      type: "transcript-hydrated",
-      trailId: trail.trailId,
-      transcript,
-    });
-    applyInteractionSnapshot(interaction);
+    view.dispatch({ type: "trail-selected", trail: session.trail });
+    showSession(session);
     root.clear();
     root.addChild(headerView);
     root.addChild(view);
@@ -803,11 +864,7 @@ export async function startNoesisTui(
       }
       try {
         const trail = await resumableTrail(runtime, trailId);
-        const [transcript, interaction] = await Promise.all([
-          runtime.getTranscript(trail.trailId),
-          runtime.inspectInteraction(trail.trailId),
-        ]);
-        mountMain(trail, transcript, interaction);
+        mountMain(await runtime.readSession(trail.trailId));
       } catch (error) {
         await shutdown();
         throw error;
@@ -819,14 +876,10 @@ export async function startNoesisTui(
           : await runtime.startTrail({
               title: "Noesis session",
               provider: requestedProvider,
-              model: options.model ?? runtime.agentDefaults.model,
+              model: options.model ?? runtime.handshake.agentDefaults.model,
               thinkingLevel: requestedReasoning,
             });
-      const [transcript, interaction] = await Promise.all([
-        runtime.getTranscript(trail.trailId),
-        runtime.inspectInteraction(trail.trailId),
-      ]);
-      mountMain(trail, transcript, interaction);
+      mountMain(await runtime.readSession(trail.trailId));
       tui.start();
     }
   } catch (error) {

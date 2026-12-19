@@ -353,12 +353,6 @@ export type SubAgentRuntimeEvent =
       readonly recipient: AgentAddress;
       readonly kind: AgentMessageKind;
       readonly status: "accepted" | "delivered";
-    }
-  | {
-      /** A reminder was consumed by an active foreground turn and recorded in its session. */
-      readonly type: "reminder-delivered";
-      readonly sessionId: string;
-      readonly text: string;
     };
 export const ProgramWorkflowPhaseSchema = z.strictObject({
   name: z.string().regex(/^[a-z][a-z0-9-]{0,63}$/u),

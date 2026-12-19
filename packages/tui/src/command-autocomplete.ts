@@ -45,7 +45,7 @@ const completeThinking = (argumentPrefix: string): AutocompleteItem[] => {
 };
 
 export interface TuiCommandAutocompleteContext {
-  readonly listModelRoutes?: () => readonly ModelRoute[];
+  readonly listModelRoutes?: () => Promise<readonly ModelRoute[]>;
   readonly currentRoute?: () =>
     | {
         readonly provider: string;
@@ -54,13 +54,13 @@ export interface TuiCommandAutocompleteContext {
     | undefined;
 }
 
-const completeModel = (
+const completeModel = async (
   argumentPrefix: string,
   context: TuiCommandAutocompleteContext,
-): AutocompleteItem[] => {
+): Promise<AutocompleteItem[]> => {
   const current = context.currentRoute?.();
   if (!current) return [];
-  const routes = (context.listModelRoutes?.() ?? [])
+  const routes = ((await context.listModelRoutes?.()) ?? [])
     .filter((route) => route.provider === current.provider)
     .sort((left, right) => {
       if (left.model === current.model) return -1;

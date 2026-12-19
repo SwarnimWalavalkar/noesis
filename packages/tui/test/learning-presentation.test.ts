@@ -158,6 +158,7 @@ describe("learning notice presentation", () => {
             ]),
           getTrail: async () => settledTrail,
           listLearningActivity: async () => await Promise.reject(failure),
+          waitForLearningActivity: async () => undefined,
         },
         {
           trailId: "trail-1",
@@ -265,6 +266,7 @@ describe("learning notice presentation", () => {
         getTranscript: async () => Object.freeze([]),
         getTrail: async () => settledTrail,
         listLearningActivity: async () => Object.freeze([]),
+        waitForLearningActivity: async () => undefined,
       },
       {
         trailId: "trail-1",

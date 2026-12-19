@@ -1,4 +1,9 @@
-import { type RuntimeTranscriptEntry, wrapCollaborationReminder } from "@noesis/protocol";
+import {
+  type RuntimeTranscriptEntry,
+  type SubAgentFrame,
+  type SubAgentView,
+  wrapCollaborationReminder,
+} from "@noesis/protocol";
 import type {
   AgentAddress,
   AgentMessageKind,
@@ -19,6 +24,7 @@ import type {
   SubAgentTaskRecord,
 } from "@noesis/workspace";
 import { createConditionalObject } from "@noesis/domain";
+import { createFollowLog } from "./follow-log.ts";
 
 const terminalTaskStatuses: ReadonlySet<SubAgentTaskRecord["status"]> = new Set([
   "completed",
@@ -89,7 +95,9 @@ export interface SubAgentSupervisor {
     reminder: ForegroundReminder,
     outcome: "delivered" | "released",
   ) => Promise<void>;
-  readonly subscribe: (listener: (event: SubAgentRuntimeEvent) => void) => () => void;
+  /** Lists a project's subagents together with the number their followers should continue from. */
+  readonly read: (projectId: string) => Promise<SubAgentView>;
+  readonly follow: (listener: (frame: SubAgentFrame) => void, after?: number) => () => void;
   readonly shutdown: () => Promise<void>;
 }
 
@@ -219,9 +227,19 @@ function isTerminal(task: SubAgentTaskRecord): boolean {
   return terminalTaskStatuses.has(task.status);
 }
 
+/** A change carries no content, so only the newest of each agent and task is worth replaying. */
+function heldAs(event: SubAgentRuntimeEvent, sequence: number): string | undefined {
+  if (event.type === "changed") return `changed:${event.agentId}:${event.taskId ?? ""}`;
+  if (event.type === "message") return String(sequence);
+  if (event.event.type === "delta" || event.event.type === "reasoning-delta") return undefined;
+  return event.event.type === "tool-update"
+    ? `progress:${event.taskId}:${event.event.actionId}`
+    : String(sequence);
+}
+
 export function createSubAgentSupervisor(options: CreateSubAgentSupervisorOptions): SubAgentSupervisor {
   const now = options.now ?? (() => new Date().toISOString());
-  const listeners = new Set<(event: SubAgentRuntimeEvent) => void>();
+  const events = createFollowLog<SubAgentRuntimeEvent>({ now: Date.now, heldAs });
   const running = new Map<string, Promise<void>>();
   const deliveries = new Set<Promise<void>>();
   interface TaskWaiter {
@@ -285,9 +303,7 @@ export function createSubAgentSupervisor(options: CreateSubAgentSupervisorOption
     };
   };
 
-  const publish = (event: SubAgentRuntimeEvent): void => {
-    for (const listener of listeners) listener(event);
-  };
+  const { publish } = events;
   const serializeAgent = async <Value>(agentId: string, operation: () => Promise<Value>): Promise<Value> => {
     const prior = agentTails.get(agentId) ?? Promise.resolve();
     const active = prior.catch(() => undefined).then(operation);
@@ -580,7 +596,6 @@ export function createSubAgentSupervisor(options: CreateSubAgentSupervisorOption
         return 0;
       }
       for (const message of reminder.messages) publishMessage(message, "delivered");
-      publish({ type: "reminder-delivered", sessionId, text: reminder.text });
       return reminder.messages.length;
     });
 
@@ -993,32 +1008,36 @@ export function createSubAgentSupervisor(options: CreateSubAgentSupervisorOption
   const shutdown: SubAgentSupervisor["shutdown"] = async () => {
     if (closing) return;
     closing = true;
-    // Queued tasks wake, see the shutdown, and end without starting.
-    for (const grant of slotQueue.splice(0)) {
-      occupiedSlots += 1;
-      grant();
-    }
-    const agents = await Promise.all(
-      [...running.keys()].map(async (taskId) => {
-        const task = await options.workspace.operational.subAgents.getTask(taskId);
-        if (task) await options.taskExecution.cancel(taskId).catch(() => undefined);
-        return task;
-      }),
-    );
-    await Promise.allSettled(running.values());
-    await Promise.allSettled(deliveries);
-    const interruptedAt = now();
-    for (const task of agents) {
-      if (!task) continue;
-      const current = await options.workspace.operational.subAgents.getTask(task.taskId);
-      if (current && !isTerminal(current))
-        await settleTask(current, {
-          status: "interrupted",
-          error: "Primary process shut down before task settled",
-        });
-      const agent = await options.workspace.operational.subAgents.get(task.agentId);
-      if (agent && agent.status !== "closed" && agent.status !== "suspended")
-        await updateAgentStatus(agent, "suspended", interruptedAt);
+    try {
+      // Queued tasks wake, see the shutdown, and end without starting.
+      for (const grant of slotQueue.splice(0)) {
+        occupiedSlots += 1;
+        grant();
+      }
+      const agents = await Promise.all(
+        [...running.keys()].map(async (taskId) => {
+          const task = await options.workspace.operational.subAgents.getTask(taskId);
+          if (task) await options.taskExecution.cancel(taskId).catch(() => undefined);
+          return task;
+        }),
+      );
+      await Promise.allSettled(running.values());
+      await Promise.allSettled(deliveries);
+      const interruptedAt = now();
+      for (const task of agents) {
+        if (!task) continue;
+        const current = await options.workspace.operational.subAgents.getTask(task.taskId);
+        if (current && !isTerminal(current))
+          await settleTask(current, {
+            status: "interrupted",
+            error: "Primary process shut down before task settled",
+          });
+        const agent = await options.workspace.operational.subAgents.get(task.agentId);
+        if (agent && agent.status !== "closed" && agent.status !== "suspended")
+          await updateAgentStatus(agent, "suspended", interruptedAt);
+      }
+    } finally {
+      events.end("closed");
     }
   };
 
@@ -1034,10 +1053,12 @@ export function createSubAgentSupervisor(options: CreateSubAgentSupervisorOption
     deliverPendingForeground,
     claimForegroundReminder,
     settleForegroundReminder,
-    subscribe: (listener: (event: SubAgentRuntimeEvent) => void) => {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
+    read: async (projectId: string) => {
+      // Read before the rows, so a change made meanwhile is repeated rather than lost.
+      const sequence = events.latest();
+      return Object.freeze({ sequence, agents: await list(projectId) });
     },
+    follow: events.follow,
     shutdown,
   });
 }
