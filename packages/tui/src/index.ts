@@ -175,6 +175,7 @@ export async function startNoesisTui(
       tui,
       colorEnabled,
       height: () => terminal.rows,
+      currentSessionId: () => view.state.trailId,
       authenticateProvider: selection.presentProviderAuthentication,
     } as const)
       .addOptional(options.openUrl ? { openUrl: options.openUrl } : undefined)

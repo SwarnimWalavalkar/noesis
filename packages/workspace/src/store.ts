@@ -47,6 +47,7 @@ import { createWorkspaceAuthorityBoundary } from "./authority-state.ts";
 import { createBackup, inspectWorkspaceIntegrity } from "./backup.ts";
 import { createCapabilityLifecycleStore } from "./capability-lifecycle.ts";
 import {
+  liveRuntimeOwner,
   openWorkspaceDatabase,
   optionalString,
   parseJson,
@@ -55,6 +56,7 @@ import {
   type WorkspaceDatabase,
 } from "./database.ts";
 import {
+  decodeActionReview,
   decodeCodeExecution,
   decodeAgentMailboxMessage,
   decodeFileRevisionRef,
@@ -89,6 +91,8 @@ import {
 } from "./paths.ts";
 import { createProtectedWorkspaceRuntime, registerWorkspaceRuntimeInternals } from "./protected-runtime.ts";
 import type {
+  ActionReviewDecision,
+  ActionReviewRecord,
   CanonicalSearchSource,
   AgentMailboxMessageRecord,
   CodeExecutionRecord,
@@ -307,22 +311,14 @@ export async function createWorkspaceStore(
   const acquireRuntimeOwner = (): void => {
     if (runtimeOwnerId) {
       database.transaction(() => {
-        const current = db.prepare("SELECT owner_id, pid FROM runtime_owner WHERE singleton = 1").get();
-        if (current !== undefined) {
-          const ownerId = requiredString(current, "owner_id");
-          const pid = requiredNumber(current, "pid");
-          let live = true;
-          try {
-            process.kill(pid, 0);
-          } catch (error) {
-            live = !(error instanceof Error && "code" in error && error["code"] === "ESRCH");
-          }
-          if (live)
-            throw Object.assign(
-              new Error(`Workspace already has a live runtime owner (${ownerId}, pid ${String(pid)})`),
-              { code: "home-in-use" },
-            );
-        }
+        const current = liveRuntimeOwner(db);
+        if (current)
+          throw Object.assign(
+            new Error(
+              `Workspace already has a live runtime owner (${current.ownerId}, pid ${String(current.pid)})`,
+            ),
+            { code: "home-in-use" },
+          );
         db.prepare(`INSERT INTO runtime_owner(singleton, owner_id, pid, acquired_at)
            VALUES (1, ?, ?, ?)
            ON CONFLICT(singleton) DO UPDATE SET
@@ -1300,6 +1296,7 @@ export async function createWorkspaceStore(
       await operational.modelCalls.interruptRunning(interruptedAt);
       await operational.codeExecutions.interruptRunning(interruptedAt);
       await operational.workflows.interruptRunning(interruptedAt);
+      await operational.actionReviews.cancelWaiting(interruptedAt);
     }
     registerWorkspaceRuntimeInternals(
       workspace,
@@ -4174,6 +4171,47 @@ function createOperationalRepositories(
           }
           return running.length;
         }),
+    }),
+    actionReviews: Object.freeze({
+      record: async (record: Omit<ActionReviewRecord, "userDecision">) => {
+        db.prepare(`INSERT INTO action_reviews(
+            review_id, call_id, session_id, turn_id, subagent_id, tool, arguments, working_directory,
+            verdict, decided_by, reason, reviewer_model, latency_ms, reviewed_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+          record.reviewId,
+          record.callId,
+          record.sessionId,
+          record.turnId,
+          record.subAgentId ?? null,
+          record.tool,
+          record.arguments,
+          record.workingDirectory,
+          record.verdict,
+          record.decidedBy,
+          record.reason,
+          record.reviewerModel ?? null,
+          record.latencyMs,
+          record.reviewedAt,
+        );
+      },
+      decide: async (reviewId: string, { decision, reason, decidedAt }: ActionReviewDecision) => {
+        db.prepare(`UPDATE action_reviews SET user_decision = ?, user_reason = ?, user_decided_at = ?
+           WHERE review_id = ? AND verdict = 'flag' AND user_decision IS NULL`).run(
+          decision,
+          reason ?? null,
+          decidedAt,
+          reviewId,
+        );
+      },
+      listForSession: async (sessionId: string) =>
+        db
+          .prepare("SELECT * FROM action_reviews WHERE session_id = ? ORDER BY reviewed_at, rowid")
+          .all(sessionId)
+          .map(decodeActionReview),
+      cancelWaiting: async (cancelledAt: string) => {
+        db.prepare(`UPDATE action_reviews SET user_decision = 'cancelled', user_decided_at = ?
+           WHERE verdict = 'flag' AND user_decision IS NULL`).run(cancelledAt);
+      },
     }),
     codeExecutions: Object.freeze({
       get: async (executionId: string) =>

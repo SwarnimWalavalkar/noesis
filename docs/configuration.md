@@ -39,7 +39,12 @@ Noesis stores local state under `~/.noesis/` by default. Set model options and t
   "reflection": {
     "thinkingLevel": "low",
     "idleMinutes": 10
-  }
+  },
+  "review": {
+    "enabled": true,
+    "thinkingLevel": "low"
+  },
+  "server": {}
 }
 ```
 
@@ -49,21 +54,23 @@ Noesis stores local state under `~/.noesis/` by default. Set model options and t
 
 `reflection` configures the model that reviews each exchange for lasting lessons. An exchange is one turn and your reaction to it. Noesis reflects on a turn when you send your next message, or after the session has been idle for `idleMinutes`. Set `provider` and `model` to use a smaller model. Without them, reflection uses the foreground route. Reasoning defaults to `low`, because most exchanges teach nothing lasting. Changes apply when Noesis next starts.
 
+`review` configures the model that checks the agent's actions. See [Review the agent's actions](#review-the-agents-actions). `server.listen` is the address on which the server answers [your other devices](#use-it-from-your-other-devices).
+
 Earlier versions also accepted `learning`, `autonomy`, and `experiments` sections. Noesis never applied them. Files that still contain them load normally, and the next configuration change removes them.
 
 ### Ask Noesis to change its configuration
 
 You can ask Noesis what it can change about itself, or ask for a specific change, such as "use Claude for subagents" or "lower the context budget to 96k". The bundled `noesis` skill guides the agent. It uses these tools through codemode:
 
-| Tool                     | What it does                                                                                                                                                                                                      |
-| ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `config.inspect`         | Shows the stored settings, the effective values, where each foreground model value came from, and what each setting does.                                                                                         |
-| `config.update`          | Validates and writes one change. `null` clears a field: foreground fields fall back to their defaults, subagent fields inherit the foreground route, and title and reflection fields use the session's own model. |
-| `providers.list`         | Lists providers and their sign-in status. With a provider, lists its models and reasoning levels.                                                                                                                 |
-| `providers.authenticate` | Opens the same sign-in overlay as `/provider` and waits for you to finish.                                                                                                                                        |
-| `providers.logout`       | Removes stored credentials for a provider.                                                                                                                                                                        |
-| `session.inspect`        | Shows the current session's title, the model it runs, the reasoning level the next turn will use, how full its context is, its compaction history, and this turn's permissions.                                   |
-| `session.update`         | Changes the current session's reasoning level, from the next turn, or its title. The model, provider, and compaction stay with you: use `/model`, `/provider`, and `/compact`.                                    |
+| Tool                     | What it does                                                                                                                                                                                                               |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `config.inspect`         | Shows the stored settings, the effective values, where each foreground model value came from, and what each setting does.                                                                                                  |
+| `config.update`          | Validates and writes one change. `null` clears a field: foreground fields fall back to their defaults, subagent fields inherit the foreground route, and title, reflection, and review fields use the session's own model. |
+| `providers.list`         | Lists providers and their sign-in status. With a provider, lists its models and reasoning levels.                                                                                                                          |
+| `providers.authenticate` | Opens the same sign-in overlay as `/provider` and waits for you to finish.                                                                                                                                                 |
+| `providers.logout`       | Removes stored credentials for a provider.                                                                                                                                                                                 |
+| `session.inspect`        | Shows the current session's title, the model it runs, the reasoning level the next turn will use, how full its context is, its compaction history, and this turn's permissions.                                            |
+| `session.update`         | Changes the current session's reasoning level, from the next turn, or its title. The model, provider, and compaction stay with you: use `/model`, `/provider`, and `/compact`.                                             |
 
 Changes made this way apply without a restart where possible:
 
@@ -71,9 +78,36 @@ Changes made this way apply without a restart where possible:
 - Foreground model defaults apply the next time Noesis starts a session without a chosen route, normally the next launch. Use `/provider`, `/model`, or `/reasoning` to change the current session.
 - Command-line flags and `NOESIS_*` environment variables still take precedence. Noesis tells you when one of them overrides a change.
 
+A change to `review` applies from the next action and always asks you first.
+
 When Noesis needs you to sign in, it opens the sign-in overlay in the terminal. OAuth providers open your browser. API keys go into a masked field. The key goes directly to protected storage; it never appears in the conversation, tool results, or logs. Subagents cannot change configuration or credentials.
 
 The default context budget is 160,000 tokens. Set `context.tokenBudget` to another positive value to change it. The budget covers the whole model request, not only the transcript. Noesis keeps it below the selected model's context window and reserves room for the model's maximum output.
+
+### Review the agent's actions
+
+Before the agent changes something, runs a command, or reaches the network, a second model reads that action. It lets ordinary work run and flags what looks dangerous. A flagged action waits until you approve or deny it. Every open `noesis` shows it, and the first answer counts. Press ↓ and Enter to deny, and type a reason if you like. The agent gets that reason.
+
+You decide what gets flagged. The rules are in `~/.noesis/review-rules.md`, which Noesis creates with its default text before the first review. Edit it in plain language, up to 16,000 characters. Changes apply from the next action. The default rules ask about destruction that is hard to undo, secrets leaving the machine, spending money, messages and posts to other people, changes to the review itself or the server's token, and actions that do not follow from what you asked for.
+
+| Setting                            | What it does                                                                                                                   |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `review.enabled`                   | `false` turns the review off. Nothing is checked or recorded then. The default is `true`.                                      |
+| `review.provider` / `review.model` | The model that reviews. Choose a small, fast one, because the agent waits for it. Without them, it is the session's own model. |
+| `review.thinkingLevel`             | The reviewer's reasoning. The default is `low`.                                                                                |
+
+Some actions always wait for you, whatever the reviewer thinks: writing `review-rules.md`, `config.json`, or `server-token.json` in the Noesis home with the file tool, any command or code that names `review-rules.md`, and a change to the `review` settings. An action also waits when the reviewer fails, gives no valid answer, or takes longer than 30 seconds.
+
+The reviewer sees your rules, your message, the last 10 actions of the turn, and the action itself. It does not see what tools returned. Arguments of more than 40,000 characters reach it shortened, and it is told so. You always see them in full.
+
+A program that the agent runs through `execute` is reviewed as a whole before it starts, and so is each tool call it makes. What its own JavaScript does in between, and what a saved Program does, is judged only from the source or name the reviewer saw.
+
+Every verdict is kept in the `action_reviews` table of `~/.noesis/database/noesis.sqlite`, with the tool, shortened arguments, reason, the reviewer's model and delay, and your decision:
+
+```sh
+sqlite3 ~/.noesis/database/noesis.sqlite \
+  "SELECT verdict, count(*), round(avg(latency_ms)) FROM action_reviews GROUP BY verdict, user_decision"
+```
 
 ### Compaction controls
 
@@ -127,7 +161,11 @@ noesis run --continue "Now fix the first one"
 noesis run --session SESSION_ID "And the second"
 ```
 
-The answer goes to standard output and everything else to standard error. The exit code is 0 when the turn completed, 1 when it failed, and 130 when you pressed Ctrl+C, which also stops the turn. If the turn needs an answer from a person, an open `noesis` of the same home shows the question. With none open, the turn is told that nobody can answer.
+The answer goes to standard output and everything else to standard error. With both an argument and piped input, the prompt is the argument followed by the input, as in `git diff | noesis run "Review this"`.
+
+The exit code is 0 when the turn completed and 1 when it failed, when the server went away, or when your prompt can no longer run because another client took it out of the queue or the queue was paused. It is 130 when you pressed Ctrl+C or the command was told to stop, which also stops the turn.
+
+If the turn needs an answer from a person, an open `noesis` of the same home shows the question. With none open, the turn is told that nobody can answer. An [action that needs your approval](#review-the-agents-actions) waits instead. The command prints how to open the session in another terminal and approve it there.
 
 ## The background server
 
@@ -156,14 +194,17 @@ The server listens on `<home>/run/noesis.sock`, which only your user can open. I
 
 ### Use it from your other devices
 
-Your other devices can use the same server over [Tailscale](https://tailscale.com). On the computer that runs Noesis, stop the background server and start one that also listens on the computer's Tailscale address:
+Your other devices can use the same server over [Tailscale](https://tailscale.com). On the computer that runs Noesis, set the address to listen on and start the server again:
 
 ```sh
-noesis server stop
-tailscale ip -4                             # prints an address such as 100.101.102.103
-noesis serve --listen 100.101.102.103:4710
-noesis server token                         # in another terminal: prints the token
+tailscale ip -4                                    # prints an address such as 100.101.102.103
+noesis config set --listen 100.101.102.103:4710
+noesis server stop                                 # the next noesis starts one that listens
+noesis
+noesis server token                                # in another terminal: prints the token
 ```
+
+Every server start reads this setting, also one in the background. `noesis config set --listen off` removes it. `noesis serve --listen` listens on an address once, without changing the setting.
 
 On the other device, sign in once and then use the server:
 
@@ -172,15 +213,15 @@ noesis server login http://100.101.102.103:4710   # asks for the token
 noesis --server http://100.101.102.103:4710
 ```
 
-The token is all it takes to run commands as your user on that computer, so treat it like a password. It is kept in `<home>/server-tokens.json`, readable only by you, on both devices. Set `NOESIS_SERVER_TOKEN` to use a token without keeping it. To replace the token, delete that file on the computer that runs Noesis and start the server again.
+The token is all it takes to run commands as your user on that computer, so treat it like a password. The server's own token is in `<home>/server-token.json`, and the tokens you entered for other servers are in `<home>/server-tokens.json` on the device you use. Only you can read them. Set `NOESIS_SERVER_TOKEN` to use a token without keeping it. To replace the server's token, run `noesis server token --new` on the computer that runs Noesis and start the server again.
 
 The server speaks plain HTTP, and Tailscale encrypts it on the way. Noesis therefore listens only on Tailscale addresses and on the computer itself. `--allow-any-address` lifts this, also for `0.0.0.0` and addresses of your local network. Use it only if you protect the connection yourself. The server refuses every request that a web page sends.
 
 From another device:
 
-- The directory you are in means nothing to the server. `noesis --server` asks which of the server's projects a new session works in, or offers `<home>/workspace`. `noesis --server URL --continue` opens the latest session of any project. `noesis run --server URL` works in `<home>/workspace`, or in an existing session with `--session` or `--continue`.
+- The directory you are in means nothing to the server. `noesis --server` asks which of the server's projects a new session works in, or offers `<home>/workspace`. `noesis --server URL --continue` opens the latest session of any project. `noesis run --server URL` works in `<home>/workspace`, or in an existing session with `--session` or `--continue`. A session can start only in a directory that already has one on the server.
 - Files you attach are sent to the server, up to 32 MB per message.
-- You can't trust a directory, add or edit an MCP server that runs a command, or sign in to an MCP server. Do this on the computer that runs Noesis.
+- You can't trust a directory, add or edit an MCP server that runs a command, or sign in to an MCP server. Do this on the computer that runs Noesis. A page that such a sign-in opens is left to a terminal there.
 
 ## Connect MCP servers
 

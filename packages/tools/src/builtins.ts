@@ -977,7 +977,7 @@ export function createLocalWorkTools(options: CreateLocalWorkToolsOptions): read
       truncated: z.boolean(),
     }),
     effect: ({ path = "." }) => ({
-      effect: "execute",
+      effect: "read",
       resource: `search:${projectPath(projectRoot, path)}`,
       estimatedCost: 0,
     }),

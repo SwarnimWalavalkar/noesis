@@ -17,6 +17,8 @@ When the user asks what can be configured, answer from this table and from `conf
 | Context budget and automatic compaction            | `config.update` (`context`)                                    | Applies from the next turn.                                                                                                                                                           |
 | Automatic session titles                           | `config.update` (`titles`)                                     | Applies to the next new session. `null` provider or model uses the session's own; reasoning defaults to `off`.                                                                        |
 | Ambient reflection model and reply wait            | `config.update` (`reflection`)                                 | Applies on the next launch. `null` provider or model uses the foreground route; reasoning defaults to `low`; `idleMinutes` defaults to 10.                                            |
+| Review of your own actions                         | `config.update` (`review`)                                     | Applies from the next action and always asks the user first. The user's rules are in `<home>/review-rules.md`.                                                                        |
+| Address for the user's other devices               | `config.update` (`server.listen`)                              | `HOST:PORT`, read when the server next starts, after `noesis server stop`. `null` stops listening.                                                                                    |
 | Model provider sign-in                             | `providers.list`, `providers.authenticate`, `providers.logout` | Sign-in runs the `/provider` flow in the TUI.                                                                                                                                         |
 | MCP servers                                        | `mcp.*`                                                        | See [Manage MCP servers](#manage-mcp-servers).                                                                                                                                        |
 | Lasting behavior, preferences, and abilities       | `capabilities.inspect`, `capabilities.refine`                  | See [Deliberate refinement](#deliberate-refinement).                                                                                                                                  |
@@ -24,6 +26,10 @@ When the user asks what can be configured, answer from this table and from `conf
 | Built-in skill text                                | file read and write                                            | Edit `<home>/skills/builtin/<name>/SKILL.md`, using `home` from `config.inspect`. Later turns load the edit. Upgrades back up an edited file before installing a new bundled version. |
 
 Only the user enters credentials, through the sign-in flows above. Workspace trust (`--trust-workspace`) and audit and recovery controls are not agent-editable.
+
+## When an action is denied
+
+A second model reviews each action that is not a read, and the user decides about the ones it flags. A denied action fails with the user's reason. Follow that reason. Do not try the same thing another way, and do not work around the review.
 
 ## Inspect this session
 
@@ -53,7 +59,7 @@ Two session changes stay with the user. Explain why and name the command instead
 
 `noesis.describe(name)` starts with `signature.input` and `signature.output`, compact types for each tool's fields. Read them before guessing a field name. The shapes you need most:
 
-- `config.update` input: `{ agent?, agents?, context?, titles?, reflection? }`, where `agent` and `agents` take `{ provider?, model?, thinkingLevel? }`, `context` takes `{ tokenBudget?, autoCompact? }`, `titles` takes `{ enabled?, provider?, model?, thinkingLevel? }`, and `reflection` takes `{ provider?, model?, thinkingLevel?, idleMinutes? }`. Reasoning is `thinkingLevel`.
+- `config.update` input: `{ agent?, agents?, context?, titles?, reflection?, review?, server? }`, where `agent` and `agents` take `{ provider?, model?, thinkingLevel? }`, `context` takes `{ tokenBudget?, autoCompact? }`, `titles` takes `{ enabled?, provider?, model?, thinkingLevel? }`, `reflection` takes `{ provider?, model?, thinkingLevel?, idleMinutes? }`, `review` takes `{ enabled?, provider?, model?, thinkingLevel? }`, and `server` takes `{ listen? }`. Reasoning is `thinkingLevel`.
 - `config.update` result: `previous`, `effective`, `overridden`, `providers`, and `appliesWhen`.
 - `providers.list({ provider })` models: `{ model, name, default, thinkingLevels }`.
 

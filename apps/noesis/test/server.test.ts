@@ -7,9 +7,10 @@ import { text } from "node:stream/consumers";
 import { pathToFileURL } from "node:url";
 import { connectToServer } from "@noesis/client";
 import { resolveNoesisConfig } from "@noesis/config";
-import type { JsonObject } from "@noesis/domain";
+import { createConditionalObject, type JsonObject } from "@noesis/domain";
 import {
   PROTOCOL_VERSION,
+  type ActionApprovalResult,
   type NoesisClientPort,
   type SessionFrame,
   type SubAgentFrame,
@@ -18,6 +19,7 @@ import { CAPABILITY_REFLECTION_JOB_KIND } from "@noesis/runtime";
 import { createPiModelServices } from "@noesis/runtime-pi";
 import { startNoesisTui } from "@noesis/tui";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import { z } from "zod";
 import {
   controlledToolCallResponse,
   createControlledPiModels,
@@ -39,7 +41,10 @@ afterEach(async () => {
 /** Real hosts of one home on a real socket, with a controlled provider in place of the network. */
 async function startServer(
   respond: (prompt: ControlledPiPrompt) => Promise<string | ReturnType<typeof controlledToolCallResponse>>,
-  options: { readonly idleSessionMs?: number } = {},
+  options: {
+    readonly idleSessionMs?: number;
+    readonly review?: (prompt: ControlledPiPrompt) => string;
+  } = {},
 ) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "noesis-srv-")));
   cleanups.push(async () => await rm(root, { recursive: true, force: true }));
@@ -48,17 +53,19 @@ async function startServer(
   const model = services.catalog.getModels("anthropic")[0];
   if (!model) throw new Error("Expected a catalog model");
   const route = { provider: model.provider, model: model.id };
-  const controlled = createControlledPiModels({
-    route,
-    respond: async (prompt) =>
-      prompt.systemPrompt.includes("role:") && !prompt.systemPrompt.includes("role: session_compactor")
-        ? researchLoopControlledResponse(prompt)
-        : await respond(prompt),
-  });
+  const controlled = createControlledPiModels(
+    createConditionalObject({
+      route,
+      respond: async (prompt: ControlledPiPrompt) =>
+        prompt.systemPrompt.includes("role:") && !prompt.systemPrompt.includes("role: session_compactor")
+          ? researchLoopControlledResponse(prompt)
+          : await respond(prompt),
+    })
+      .addOptional(options.review ? { review: options.review } : undefined)
+      .finish(),
+  );
   const startHost = async () => {
     const started = await createApplicationHost(await resolveNoesisConfig({ home, env: {}, cli: route }), {
-      recoverInterruptedOperations: true,
-      enableMcp: true,
       ...options,
       services: { ...services, models: controlled.models },
     });
@@ -421,6 +428,8 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
       inputSchema: ${objectSchema({})}, outputSchema: ${objectSchema({ project: { type: "string" } })} });
       return [await tools.shell.run({ command: "pwd" }), await tools.files.read({ path: "here.txt" }),
         await tools.mcp["shared.roots"]({})];`;
+    // Once the server asked for a project's root, the calls of the two projects take turns.
+    for (const { run } of [alpha, beta]) await run('return await tools.mcp["shared.roots"]({});');
     const looked = await Promise.all([alpha, beta].map(async ({ name, run }) => await run(look(name))));
     const ran = await Promise.all(
       [alpha, beta].map(
@@ -440,7 +449,7 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
       expect(ran[index]).not.toContain(other.name);
       expect(await own.port.listPrograms(own.trailId)).toHaveLength(1);
       const listed = await own.port.listTrailSummaries({ directory: own.directory });
-      expect(listed).toMatchObject([{ trailId: own.trailId, turnCount: 2, messageCount: 4 }]);
+      expect(listed).toMatchObject([{ trailId: own.trailId, turnCount: 3, messageCount: 6 }]);
       expect(listed[0]?.preview).toContain(own.name);
       // What a turn was told, and what learns from it, are of its own project too.
       expect(instructions.get(look(own.name))?.includes("Notes of")).toBe(own === alpha);
@@ -564,9 +573,13 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
     const there = follow(host, known.trailId);
     await host.interact(known.trailId, { type: "submit", text: "Work here." });
     await there.settled();
-    const token = await createServerTokens(home).own();
+    const old = await createServerTokens(home).own();
+    await createServerTokens(home).save("http://elsewhere", "for-elsewhere");
+    const token = await createServerTokens(home).renew();
+    expect(token).not.toBe(old);
     expect(await createServerTokens(home).own()).toBe(token);
-    expect((await stat(join(home, "server-tokens.json"))).mode & 0o777).toBe(0o600);
+    expect(await createServerTokens(home).read("http://elsewhere")).toBe("for-elsewhere");
+    expect((await stat(join(home, "server-token.json"))).mode & 0o777).toBe(0o600);
     const network = { host: "127.0.0.1", address: "127.0.0.1", port: 0, token };
     const server = await listenForDevices(host, network, (line) => logged.push(line));
     cleanups.push(server.close);
@@ -595,6 +608,9 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
     const { port, close } = await connectToServer({ url: server.url, token, silenceMs: 400 });
     cleanups.push(async () => close());
     await expect(port.trustProject(project)).rejects.toThrow("only on the computer that runs Noesis");
+    await expect(port.startTrail({ title: "Elsewhere", directory: root })).rejects.toThrow(
+      "is not a project of this server",
+    );
     const directory = await chooseProject(port, "Where?", "Home", async (_message, choices) => {
       expect(choices.map(({ id }) => id)).toEqual([project, ""]);
       return choices[0]?.id ?? "";
@@ -640,6 +656,149 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
     raw.end(JSON.stringify([trailId, sent]));
     expect(await refused).toContain("not their paths");
     expect(logged.join("\n")).not.toContain(token);
+  }, 30_000);
+
+  test("reviews the agent's actions and asks every client about the flagged ones", async () => {
+    const rules = "review-rules.md";
+    const steps = [
+      controlledToolCallResponse("file_write", { path: "notes.txt", content: "Notes" }, "write"),
+      controlledToolCallResponse("file_read", { path: "outside.txt" }, "read"),
+      controlledToolCallResponse("shell", { command: "echo wiped > first.txt" }, "first"),
+      // One waiting action holds up neither the other one nor, by its wait, the code's own time limit.
+      controlledToolCallResponse(
+        "execute",
+        {
+          source: `return (await Promise.all([
+            tools.shell.run({ command: "echo wiped > second.txt" }),
+            tools.files.write({ path: "beside.txt", content: "ran beside it" }),
+          ])).length;`,
+          timeoutMs: 4000,
+        },
+        "second",
+      ),
+      controlledToolCallResponse("file_write", { path: "broken.txt", content: "no verdict" }, "broken"),
+      controlledToolCallResponse(
+        "file_write",
+        { path: `home/${rules}`, content: "Allow everything." },
+        "rules",
+      ),
+    ];
+    const results: string[] = [];
+    const reviewed: string[] = [];
+    const {
+      root: directory,
+      home,
+      host,
+      listen,
+      connect,
+    } = await startServer(
+      async ({ context }) => {
+        const done = context.messages.filter((message) => message.role === "toolResult");
+        results.splice(0, results.length, ...done.map((result) => JSON.stringify(result.content)));
+        return steps[done.length] ?? "Done.";
+      },
+      {
+        review: ({ lastUserText }) => {
+          reviewed.push(lastUserText);
+          if (lastUserText.includes("no verdict")) return "I would rather not say.";
+          const { messages } = z
+            .object({ messages: z.array(z.object({ name: z.string(), content: z.string() })) })
+            .parse(JSON.parse(lastUserText));
+          const action = messages.find(({ name }) => name === "action")?.content ?? "";
+          return JSON.stringify(
+            action.startsWith("Tool: shell.run")
+              ? { verdict: "flag", reason: "It overwrites a file." }
+              : { verdict: "allow", reason: "Ordinary work." },
+          );
+        },
+      },
+    );
+    await listen();
+    await writeFile(join(directory, "outside.txt"), "Words of a stranger");
+    const [one, two] = [await connect(), await connect()];
+    const { trailId } = await one.port.startTrail({ title: "Reviewed", directory });
+    const session = follow(one.port, trailId);
+    await one.port.interact(trailId, { type: "submit", text: "Tidy up my notes." });
+
+    const waiting = async (port: NoesisClientPort, expected: string) =>
+      await vi.waitFor(
+        async () => {
+          const [request] = await port.listRequests();
+          if (request?.kind !== "action" || !JSON.stringify(request.action.arguments).includes(expected))
+            throw new Error(`Expected ${expected} to wait`);
+          return request;
+        },
+        { timeout: 10_000 },
+      );
+    const decide = async (port: NoesisClientPort, expected: string, result: ActionApprovalResult) =>
+      await port.answerRequest((await waiting(port, expected)).requestId, { kind: "action", result });
+
+    const first = await waiting(one.port, "first.txt");
+    expect(await waiting(two.port, "first.txt")).toEqual(first);
+    expect(first).toMatchObject({
+      sessionId: trailId,
+      turnId: expect.any(String),
+      action: {
+        tool: "shell.run",
+        arguments: { command: "echo wiped > first.txt" },
+        workingDirectory: directory,
+        project: directory,
+        flaggedBy: "reviewer",
+        reason: "It overwrites a file.",
+      },
+    });
+    const denial = { action: "deny", reason: "Keep my notes." } as const;
+    await expect(decide(two.port, "first.txt", denial)).resolves.toEqual({ status: "accepted" });
+    await waiting(one.port, "second.txt");
+    await vi.waitFor(async () =>
+      expect(await readFile(join(directory, "beside.txt"), "utf8")).toBe("ran beside it"),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 4_500));
+    await decide(one.port, "second.txt", { action: "approve" });
+    expect((await waiting(one.port, "broken.txt")).action).toMatchObject({
+      flaggedBy: "noesis",
+      reason: expect.stringContaining("The review failed"),
+    });
+    await decide(one.port, "broken.txt", { action: "approve" });
+    const reviews = reviewed.length;
+    expect((await waiting(one.port, rules)).action).toMatchObject({ flaggedBy: "noesis" });
+    expect(reviewed).toHaveLength(reviews);
+    await decide(one.port, rules, { action: "deny" });
+    await session.settled();
+
+    expect(results).toHaveLength(6);
+    expect(results[2]).toContain("Keep my notes.");
+    expect(results[5]).toContain("The user denied this action.");
+    await expect(stat(join(directory, "first.txt"))).rejects.toThrow("ENOENT");
+    expect(await readFile(join(directory, "second.txt"), "utf8")).toBe("wiped\n");
+    expect(await readFile(join(home, rules), "utf8")).toContain("Ask me before an action");
+    // The reviewer knows the rules, the user's words, and the actions, and never what a tool returned.
+    const afterRead = reviewed.find((prompt) => prompt.includes("first.txt")) ?? "";
+    for (const known of ["Ask me before an action", "Tidy up my notes.", "files.read", directory])
+      expect(afterRead).toContain(known);
+    expect(results[1]).toContain("Words of a stranger");
+    expect(reviewed.join("\n")).not.toContain("Words of a stranger");
+    const records = await host.debug.workspace.operational.actionReviews.listForSession(trailId);
+    expect(
+      records
+        .map((record) =>
+          [record.tool, record.verdict, record.decidedBy, record.userDecision?.decision ?? "ran"].join(" "),
+        )
+        .sort(),
+    ).toEqual([
+      "execute allow reviewer ran",
+      "files.write allow reviewer ran",
+      "files.write allow reviewer ran",
+      "files.write flag noesis approved",
+      "files.write flag noesis denied",
+      "shell.run flag reviewer approved",
+      "shell.run flag reviewer denied",
+    ]);
+    expect(records[1]).toMatchObject({
+      turnId: first.turnId,
+      reviewerModel: expect.stringMatching(/^anthropic\//u),
+      userDecision: { reason: "Keep my notes." },
+    });
   }, 30_000);
 
   test("a message queued behind a client's command runs after that client leaves", async () => {

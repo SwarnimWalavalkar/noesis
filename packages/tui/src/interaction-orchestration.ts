@@ -18,6 +18,7 @@ export function createTuiInteractionOrchestration(options: {
   readonly tui: TUI;
   readonly colorEnabled: boolean;
   readonly height: () => number;
+  readonly currentSessionId: () => string | undefined;
   readonly openUrl?: (url: string) => Promise<void>;
   readonly authenticateProvider: TuiInteractionPresenter["presentProviderAuthentication"];
 }): TuiInteractionOrchestration {
@@ -30,6 +31,7 @@ export function createTuiInteractionOrchestration(options: {
         tui: options.tui,
         colorEnabled: options.colorEnabled,
         height: options.height,
+        currentSessionId: options.currentSessionId,
         authenticateProvider: options.authenticateProvider,
       } as const)
         .addOptional(options.openUrl ? { openUrl: options.openUrl } : undefined)

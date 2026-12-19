@@ -107,6 +107,16 @@ Capability updated · Verify research against primary sources
 
 Routine reflection does not interrupt the conversation. Credential export, recovery or audit control, and irreversible external actions without foreground user intent require an explicit decision through protected code.
 
+## Action review
+
+Noesis acts without asking for most things. Before it changes a file, runs a command, or reaches the network, a second, smaller model reads that action and lets it run or flags it. Reading does not need a review.
+
+A flagged action waits for the user. Every open Noesis shows it, also one that shows another session, and the first answer counts. The screen shows the exact tool, all of its arguments, the working directory, and the project. Noesis draws it from the stored action, so the agent cannot describe its own action there. The reviewer's reason is marked as the reviewer's opinion. Approving runs the action once. The agent is told when an action was denied, with the reason if the user gave one, and goes on from there. Other actions that need no approval keep running.
+
+The reviewer sees the action, what the user asked for, and the agent's last few actions. It does not see files, web pages, or other results that a tool returned, so text from a stranger cannot argue with it. It is still a model and can be wrong in both directions. If it fails or takes longer than 30 seconds, the action waits for the user.
+
+What gets flagged is up to the user. The rules are a short text in `review-rules.md` that they can change in their own words, such as "always ask before sending email". A change to that file or to the review's settings always waits for the user. [Action review settings](configuration.md#review-the-agents-actions) explains both.
+
 ## Self-improvement the user can understand
 
 Improvement may feel effortless, but it should never be hidden.

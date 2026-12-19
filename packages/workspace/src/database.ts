@@ -68,6 +68,25 @@ async function enableWriteAheadLog(connection: DatabaseSync): Promise<void> {
   }
 }
 
+/** The process that has this home, if it still runs. */
+export function liveRuntimeOwner(
+  connection: DatabaseSync,
+): { readonly ownerId: string; readonly pid: number } | undefined {
+  const table = connection
+    .prepare("SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = 'runtime_owner'")
+    .get();
+  const row =
+    table && connection.prepare("SELECT owner_id, pid FROM runtime_owner WHERE singleton = 1").get();
+  if (!row) return undefined;
+  const pid = z.number().int().parse(row["pid"]);
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ESRCH") return undefined;
+  }
+  return { ownerId: requiredString(row, "owner_id"), pid };
+}
+
 async function applyMigrations(connection: DatabaseSync, now: () => string): Promise<void> {
   const migrationDirectory = new URL("../migrations/", import.meta.url);
   const files = (await readdir(migrationDirectory)).filter((file) => file.endsWith(".sql")).sort();
@@ -103,6 +122,15 @@ async function applyMigrations(connection: DatabaseSync, now: () => string): Pro
           connection.exec("COMMIT");
           continue;
         }
+        // A running server keeps the schema it was written for.
+        const owner = liveRuntimeOwner(connection);
+        if (owner)
+          throw Object.assign(
+            new Error(
+              `A Noesis server of another version is using this home (pid ${String(owner.pid)}). Run \`noesis server stop\` first.`,
+            ),
+            { code: "home-in-use" },
+          );
         connection.exec(sql);
         const violation = connection.prepare("PRAGMA foreign_key_check").get();
         if (violation !== undefined)
@@ -115,6 +143,7 @@ async function applyMigrations(connection: DatabaseSync, now: () => string): Pro
         connection.exec("COMMIT");
       } catch (error) {
         connection.exec("ROLLBACK");
+        if (error instanceof Error && "code" in error && error.code === "home-in-use") throw error;
         throw new Error(`Workspace migration ${file} failed`, {
           cause: error,
         });

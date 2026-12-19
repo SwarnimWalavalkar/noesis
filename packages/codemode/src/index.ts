@@ -183,6 +183,8 @@ export interface CodeModeRuntime {
     emit?: (event: CodeExecutionEvent) => void,
   ) => Promise<CodeExecutionResult>;
   readonly terminate: (executionId: string) => Promise<void>;
+  /** Stops the time limit of a running execution until the returned function is called. */
+  readonly pauseTimeLimit: (executionId: string) => () => void;
   readonly shutdown: () => Promise<void>;
 }
 export interface CreateCodeModeRuntimeOptions {
@@ -196,6 +198,51 @@ interface ActiveExecution {
   readonly controller: AbortController;
   readonly closed: Promise<void>;
   readonly settled: Promise<void>;
+  readonly timeLimit: TimeLimit | undefined;
+}
+interface TimeLimit {
+  readonly start: (expire: () => void) => void;
+  readonly pause: () => () => void;
+  readonly stop: () => void;
+}
+/** Counts only the time in which nobody paused it. */
+function createTimeLimit(limitMs: number): TimeLimit {
+  let remaining = limitMs;
+  let pauses = 0;
+  let runningSince: number | undefined;
+  let timer: NodeJS.Timeout | undefined;
+  let expire: (() => void) | undefined;
+  const run = (): void => {
+    if (!expire || pauses > 0) return;
+    runningSince = Date.now();
+    timer = setTimeout(expire, remaining);
+  };
+  const halt = (): void => {
+    clearTimeout(timer);
+    if (runningSince !== undefined) remaining = Math.max(0, remaining - (Date.now() - runningSince));
+    runningSince = undefined;
+  };
+  return {
+    start(onExpire) {
+      expire = onExpire;
+      run();
+    },
+    pause() {
+      let released = false;
+      pauses += 1;
+      if (pauses === 1) halt();
+      return () => {
+        if (released) return;
+        released = true;
+        pauses -= 1;
+        if (pauses === 0) run();
+      };
+    },
+    stop() {
+      halt();
+      expire = undefined;
+    },
+  };
 }
 // BOUNDARY: SDK messages arrive as parsed protocol values and are measured through JSON serialization.
 function jsonBytes(value: unknown): number {
@@ -386,7 +433,8 @@ export function createCodeModeRuntime(options: CreateCodeModeRuntimeOptions): Co
     const settled = new Promise<void>((resolve) => {
       settleActive = resolve;
     });
-    active.set(executionId, Object.freeze({ child, controller, closed, settled }));
+    const timeLimit = request.timeoutMs === undefined ? undefined : createTimeLimit(request.timeoutMs);
+    active.set(executionId, Object.freeze({ child, controller, closed, settled, timeLimit }));
     const output = { stdout: "", stderr: "" };
     let outputBytes = 0;
     let logsTruncated = false;
@@ -404,7 +452,6 @@ export function createCodeModeRuntime(options: CreateCodeModeRuntimeOptions): Co
     let ready = false;
     let terminal = false;
     let settlingResult = false;
-    let timer: NodeJS.Timeout | undefined;
     const pendingSdkCalls = new Set<Promise<void>>();
     const notify = (event: CodeExecutionEvent): void => {
       try {
@@ -725,13 +772,10 @@ export function createCodeModeRuntime(options: CreateCodeModeRuntimeOptions): Co
           () => finishFailure(new Error("Codemode execution was cancelled"), true),
           { once: true },
         );
-        if (request.timeoutMs !== undefined)
-          timer = setTimeout(() => {
-            finishFailure(new Error("Codemode execution timed out"));
-          }, request.timeoutMs);
+        timeLimit?.start(() => finishFailure(new Error("Codemode execution timed out")));
       });
     } finally {
-      if (timer) clearTimeout(timer);
+      timeLimit?.stop();
       request.signal?.removeEventListener("abort", abort);
       controller.abort();
       await waitForPendingSdkCalls(pendingSdkCalls, PENDING_SDK_ABORT_GRACE_MS);
@@ -758,5 +802,7 @@ export function createCodeModeRuntime(options: CreateCodeModeRuntimeOptions): Co
     }
     await Promise.all(executions.map(async (execution) => await execution.settled));
   };
-  return Object.freeze({ execute, terminate, shutdown });
+  const pauseTimeLimit = (executionId: string): (() => void) =>
+    active.get(executionId)?.timeLimit?.pause() ?? (() => undefined);
+  return Object.freeze({ execute, terminate, pauseTimeLimit, shutdown });
 }

@@ -22,8 +22,6 @@ import {
 } from "./runtime-composition.ts";
 
 export interface ApplicationHostOptions {
-  readonly recoverInterruptedOperations: boolean;
-  readonly enableMcp: boolean;
   /** Defaults to the models and credentials under the configured home. */
   readonly services?: PiModelServices;
   /** How long a session nobody follows stays in memory after its last use. */
@@ -37,40 +35,35 @@ export interface ApplicationHostOptions {
  */
 export async function createApplicationHost(
   config: ResolvedNoesisConfig,
-  options: ApplicationHostOptions,
+  options: ApplicationHostOptions = {},
 ): Promise<ApplicationRuntime> {
   const services = options.services ?? (await createPiModelServices(config.home));
   preparePiModelSelection(services.catalog, config.agent);
   preparePiModelSelection(services.catalog, config.agents);
   const builtInSkills = await prepareNoesisBuiltInSkills(config.home);
   const requests = createClientRequestStore();
-  const mcp = options.enableMcp
-    ? createApplicationMcp({
-        home: config.home,
-        directory: join(config.home, "workspace"),
-        sampling: createPiMcpSamplingPort({
-          models: services.models,
-          provider: config.agent.provider,
-          model: config.agent.model,
-          reasoning: config.agent.thinkingLevel,
-        }),
-        requests,
-      })
-    : undefined;
+  const mcp = createApplicationMcp({
+    home: config.home,
+    directory: join(config.home, "workspace"),
+    sampling: createPiMcpSamplingPort({
+      models: services.models,
+      provider: config.agent.provider,
+      model: config.agent.model,
+      reasoning: config.agent.thinkingLevel,
+    }),
+    requests,
+  });
   const base: ApplicationRuntimeCompositionOptions = {
     config,
-    openProject: (project, trusted) =>
-      createConditionalObject({
-        skills: createPiSkillLibrary({
-          cwd: project.root,
-          agentDirectory: join(config.home, "agent"),
-          workspaceTrusted: trusted,
-          builtInSkills,
-        }),
-      })
-        .addOptional(mcp ? { mcp: mcp.openProject(project.root, trusted) } : undefined)
-        .finish(),
-    recoverInterruptedOperations: options.recoverInterruptedOperations,
+    openProject: (project, trusted) => ({
+      skills: createPiSkillLibrary({
+        cwd: project.root,
+        agentDirectory: join(config.home, "agent"),
+        workspaceTrusted: trusted,
+        builtInSkills,
+      }),
+      mcp: mcp.openProject(project.root, trusted),
+    }),
     createAgent: (codeExecution, skills) =>
       createPiAgentRuntime(config.home, services.models, {
         codeExecution,
@@ -102,8 +95,7 @@ export async function createApplicationHost(
     },
   };
   return await createApplicationRuntimeComposition(
-    createConditionalObject(base)
-      .addOptional(mcp ? { closeSharedServices: mcp.close } : undefined)
+    createConditionalObject({ ...base, closeSharedServices: mcp.close })
       .addOptional(options.idleSessionMs === undefined ? undefined : { idleSessionMs: options.idleSessionMs })
       .finish(),
   );

@@ -326,9 +326,10 @@ export async function connectToServer(address: ServerAddress): Promise<NoesisCon
     return () => stopped.abort();
   };
 
+  /** Keeps the program alive: it still has to hear whether the server came back. Closing ends the wait. */
   const pause = async (milliseconds: number, signal: AbortSignal): Promise<void> => {
     signal.throwIfAborted();
-    await delay(milliseconds, undefined, { signal, ref: false });
+    await delay(milliseconds, undefined, { signal });
   };
 
   /**

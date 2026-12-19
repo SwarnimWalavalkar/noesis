@@ -418,11 +418,27 @@ function decisionFailure(
 ): ToolInvocationFailure {
   return failure(decision.code, decision.reason);
 }
+/** One valid call that is about to run, with the effect its tool declares. */
+export interface ToolAction {
+  readonly tool: string;
+  readonly input: JsonValue;
+  readonly effect: EffectClass;
+  readonly callId: string;
+  readonly executionId: string;
+  readonly signal: AbortSignal;
+}
+export type ToolActionDecision =
+  | { readonly allowed: true }
+  /** `message` is what the caller gets as the tool's error. */
+  | { readonly allowed: false; readonly message: string };
+export type ToolActionReview = (action: ToolAction) => Promise<ToolActionDecision>;
 export interface CreateToolBrokerOptions {
   readonly definitions: readonly ToolDefinition[];
   readonly authority: Pick<AuthorityBoundary, "runForeground">;
   readonly permission: PermissionManifest;
   readonly recorder?: ToolInvocationRecorder;
+  /** Sees every call before its effect. A completed call is only replayed, so it is not seen again. */
+  readonly review?: ToolActionReview;
   readonly now?: () => Date;
 }
 export function createToolBroker(options: CreateToolBrokerOptions): ToolBroker {
@@ -561,6 +577,36 @@ export function createToolBroker(options: CreateToolBrokerOptions): ToolBroker {
           }),
         );
       return result;
+    }
+    if (options.review && recordedStatus !== "completed") {
+      const { signal, executionId } = context;
+      let decision: ToolActionDecision;
+      try {
+        decision = await options.review({
+          tool: name,
+          input,
+          effect: effect.effect,
+          callId,
+          executionId,
+          signal,
+        });
+      } catch (error) {
+        const cause = error instanceof Error ? error.message : String(error);
+        decision = { allowed: false, message: `This action could not be reviewed: ${cause}` };
+      }
+      if (!decision.allowed) {
+        const { message } = decision;
+        if (!recordedIsTerminal)
+          await options.recorder?.record(
+            Object.freeze({
+              ...baseRecord,
+              status: signal.aborted ? ("failed" as const) : ("denied" as const),
+              completedAt: now().toISOString(),
+              error: message,
+            }),
+          );
+        return failure(signal.aborted ? "cancelled" : "denied", message);
+      }
     }
     const requestDigest = sha256(
       canonicalJson({

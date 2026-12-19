@@ -29,6 +29,12 @@ export const ReflectionConfigSchema = AgentConfigSchema.extend({
   idleMinutes: z.number().int().min(0).max(1440).optional(),
 });
 export type ReflectionConfig = Readonly<z.infer<typeof ReflectionConfigSchema>>;
+/** The model that reviews what the agent is about to do. Unset provider and model use the foreground route. */
+export const ReviewConfigSchema = AgentConfigSchema.extend({ enabled: z.boolean().optional() });
+export type ReviewConfig = Readonly<z.infer<typeof ReviewConfigSchema>>;
+/** `listen` is the `HOST:PORT` every server of this home also serves other devices on. */
+export const ServerConfigSchema = z.strictObject({ listen: z.string().min(1).optional() });
+export type ServerConfig = Readonly<z.infer<typeof ServerConfigSchema>>;
 export const NoesisConfigSchema = z.strictObject({
   schemaVersion: z.literal(NOESIS_CONFIG_SCHEMA_VERSION),
   agent: AgentConfigSchema,
@@ -37,6 +43,8 @@ export const NoesisConfigSchema = z.strictObject({
   context: ContextConfigSchema.optional(),
   titles: TitlesConfigSchema.optional(),
   reflection: ReflectionConfigSchema.optional(),
+  review: ReviewConfigSchema.optional(),
+  server: ServerConfigSchema.optional(),
 });
 /** Earlier builds accepted these sections but never applied them. Files containing them still load. */
 const StoredNoesisConfigSchema = NoesisConfigSchema.extend({
@@ -82,6 +90,15 @@ export const NoesisConfigPatchSchema = z.strictObject({
       idleMinutes: z.number().int().min(0).max(1440).nullable().optional(),
     })
     .optional(),
+  review: z
+    .strictObject({
+      enabled: z.boolean().nullable().optional(),
+      provider: z.string().min(1).nullable().optional(),
+      model: z.string().min(1).nullable().optional(),
+      thinkingLevel: ThinkingLevelSchema.nullable().optional(),
+    })
+    .optional(),
+  server: z.strictObject({ listen: z.string().min(1).nullable().optional() }).optional(),
 });
 export type NoesisConfigPatch = Readonly<z.infer<typeof NoesisConfigPatchSchema>>;
 export type NoesisConfig = Readonly<z.infer<typeof NoesisConfigSchema>>;
@@ -104,6 +121,13 @@ export interface ResolvedReflectionConfig {
   readonly thinkingLevel: ThinkingLevel;
   readonly idleMinutes: number;
 }
+/** The action reviewer. An absent provider or model means the foreground route. */
+export interface ResolvedReviewConfig {
+  readonly enabled: boolean;
+  readonly provider?: string;
+  readonly model?: string;
+  readonly thinkingLevel: ThinkingLevel;
+}
 export type ConfigSource = "cli" | "environment" | "config" | "default";
 export type AgentDefaultSource = "configured" | "foreground";
 export interface ResolvedNoesisConfig {
@@ -117,6 +141,8 @@ export interface ResolvedNoesisConfig {
   readonly context: Required<ContextConfig>;
   readonly titles: ResolvedTitlesConfig;
   readonly reflection: ResolvedReflectionConfig;
+  readonly review: ResolvedReviewConfig;
+  readonly server: ServerConfig;
   readonly sources: Readonly<Record<keyof ResolvedAgentConfig, ConfigSource>>;
 }
 export interface ConfigOverrides {
@@ -162,6 +188,11 @@ export const BUILT_IN_REFLECTION_DEFAULTS = {
   thinkingLevel: "low",
   idleMinutes: 10,
 } as const satisfies Pick<ResolvedReflectionConfig, "thinkingLevel" | "idleMinutes">;
+/** Every action that is not a read waits for this, so it runs with little reasoning unless configured. */
+export const BUILT_IN_REVIEW_DEFAULTS = {
+  enabled: true,
+  thinkingLevel: "low",
+} as const satisfies Pick<ResolvedReviewConfig, "enabled" | "thinkingLevel">;
 export const DEFAULT_NOESIS_CONFIG: NoesisConfig = {
   schemaVersion: NOESIS_CONFIG_SCHEMA_VERSION,
   agent: { ...BUILT_IN_AGENT_DEFAULTS },
@@ -283,6 +314,7 @@ export async function resolveNoesisConfig(input: ResolveConfigInput): Promise<Re
   const context = loaded.value.config?.context ?? {};
   const titles = loaded.value.config?.titles ?? {};
   const reflection = loaded.value.config?.reflection ?? {};
+  const review = loaded.value.config?.review ?? {};
   const [provider, providerSource] = pick(
     path,
     "provider",
@@ -333,6 +365,14 @@ export async function resolveNoesisConfig(input: ResolveConfigInput): Promise<Re
       .addOptional(reflection.provider !== undefined ? { provider: reflection.provider } : undefined)
       .addOptional(reflection.model !== undefined ? { model: reflection.model } : undefined)
       .finish(),
+    review: createConditionalObject({
+      enabled: review.enabled ?? BUILT_IN_REVIEW_DEFAULTS.enabled,
+      thinkingLevel: review.thinkingLevel ?? BUILT_IN_REVIEW_DEFAULTS.thinkingLevel,
+    } as const)
+      .addOptional(review.provider !== undefined ? { provider: review.provider } : undefined)
+      .addOptional(review.model !== undefined ? { model: review.model } : undefined)
+      .finish(),
+    server: loaded.value.config?.server ?? {},
     sources: {
       provider: providerSource,
       model: modelSource,
@@ -483,13 +523,13 @@ export async function updateNoesisConfig(home: string, patch: unknown): Promise<
   }
   const changes = parsed.data;
   if (
-    [changes.agent, changes.agents, changes.context, changes.titles, changes.reflection].every(
+    Object.values(changes).every(
       (section) => section === undefined || Object.values(section).every((value) => value === undefined),
     )
   )
     throw new NoesisConfigError(
       path,
-      "config update requires at least one agent, agents, context, titles, or reflection field",
+      "config update requires at least one agent, agents, context, titles, reflection, review, or server field",
     );
   return await withConfigWriter(home, async () => {
     const loaded = await readNoesisConfig(home);
@@ -520,6 +560,13 @@ export async function updateNoesisConfig(home: string, patch: unknown): Promise<
       thinkingLevel: patched(current.reflection?.thinkingLevel, changes.reflection?.thinkingLevel),
       idleMinutes: patched(current.reflection?.idleMinutes, changes.reflection?.idleMinutes),
     });
+    const review = nonEmpty({
+      enabled: patched(current.review?.enabled, changes.review?.enabled),
+      provider: patched(current.review?.provider, changes.review?.provider),
+      model: patched(current.review?.model, changes.review?.model),
+      thinkingLevel: patched(current.review?.thinkingLevel, changes.review?.thinkingLevel),
+    });
+    const server = nonEmpty({ listen: patched(current.server?.listen, changes.server?.listen) });
     // JSON rendering drops fields left undefined by the patch.
     const decoded = decodeConfig(
       path,
@@ -535,6 +582,8 @@ export async function updateNoesisConfig(home: string, patch: unknown): Promise<
         .addOptional(context ? { context } : undefined)
         .addOptional(titles ? { titles } : undefined)
         .addOptional(reflection ? { reflection } : undefined)
+        .addOptional(review ? { review } : undefined)
+        .addOptional(server ? { server } : undefined)
         .finish(),
     );
     if (!decoded.ok) throw decoded.error;

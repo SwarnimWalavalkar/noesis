@@ -2,6 +2,7 @@ import type { ModelRoute, NoesisClientPort } from "@noesis/protocol";
 import {
   BUILT_IN_AGENT_DEFAULTS,
   BUILT_IN_REFLECTION_DEFAULTS,
+  BUILT_IN_REVIEW_DEFAULTS,
   BUILT_IN_TITLES_DEFAULTS,
   type AgentConfig,
   NoesisConfigPatchSchema,
@@ -10,11 +11,12 @@ import {
   type NoesisConfigPatch,
   type ResolvedNoesisConfig,
 } from "@noesis/config";
-import { JsonValueSchema, toJsonValue } from "@noesis/domain";
+import { createConditionalObject, JsonValueSchema, toJsonValue } from "@noesis/domain";
 import { DEFAULT_CONTEXT_TOKEN_BUDGET } from "@noesis/runtime";
 import { defineTool, type ToolDefinition } from "@noesis/tools";
 import type { ClientRequestStore } from "@noesis/runtime";
 import { z } from "zod";
+import { resolveListenAddress } from "./server-address.ts";
 
 export interface ConfigurationPort {
   readonly current: () => ResolvedNoesisConfig;
@@ -31,6 +33,8 @@ const FOREGROUND_ROUTE_TIMING =
   "Applies when Noesis next starts a session without an explicit route, normally the next launch. Switch the current session with /provider, /model, or /reasoning.";
 const NEXT_TURN = "Applies from the next turn.";
 const NEXT_LAUNCH = "Applies when Noesis next starts.";
+const NEXT_ACTION = "Applies from the next action.";
+const NEXT_SERVER = "Applies when the server next starts, after `noesis server stop`.";
 const NEXT_SESSION_TITLE =
   "Applies to the next session's first message; existing titles stay. session.update renames the current session.";
 
@@ -124,6 +128,33 @@ const SETTINGS = Object.freeze([
       "Minutes a turn waits for the user's reply before Noesis reflects on it without one. The next user message starts reflection at once. Default 10.",
     appliesWhen: NEXT_LAUNCH,
   },
+  {
+    key: "review.enabled",
+    description:
+      "Whether a model reviews each of your actions that is not a read and asks the user about the dangerous ones. Default true. Changing any review setting always asks the user.",
+    appliesWhen: NEXT_ACTION,
+  },
+  {
+    key: "review.provider",
+    description: "Provider for the review model. null uses the foreground provider.",
+    appliesWhen: NEXT_ACTION,
+  },
+  {
+    key: "review.model",
+    description: "Model that reviews actions. A small, fast one fits. null uses the foreground model.",
+    appliesWhen: NEXT_ACTION,
+  },
+  {
+    key: "review.thinkingLevel",
+    description: "Reasoning level for the review model. Default low.",
+    appliesWhen: NEXT_ACTION,
+  },
+  {
+    key: "server.listen",
+    description:
+      "HOST:PORT on which the server also serves the user's other devices, such as this computer's Tailscale address. null serves this computer only.",
+    appliesWhen: NEXT_SERVER,
+  },
 ]);
 
 const AGENT_KEYS = ["provider", "model", "thinkingLevel"] as const;
@@ -152,6 +183,13 @@ const effective = (config: ResolvedNoesisConfig) => ({
     thinkingLevel: config.reflection.thinkingLevel,
     idleMinutes: config.reflection.idleMinutes,
   },
+  review: {
+    enabled: config.review.enabled,
+    provider: config.review.provider ?? null,
+    model: config.review.model ?? null,
+    thinkingLevel: config.review.thinkingLevel,
+  },
+  server: { listen: config.server.listen ?? null },
 });
 
 type Route = ResolvedNoesisConfig["agent"];
@@ -244,7 +282,32 @@ export const routesAfter = (
       BUILT_IN_REFLECTION_DEFAULTS.thinkingLevel,
     ),
   };
-  return { stored, agent, agents, agentsBefore, titles, titlesBefore, reflection, reflectionBefore };
+  const reviewBefore: Route = {
+    provider: before.review.provider ?? before.agent.provider,
+    model: before.review.model ?? before.agent.model,
+    thinkingLevel: before.review.thinkingLevel,
+  };
+  const review: Route = {
+    provider: patched(patch.review?.provider, reviewBefore.provider, agent.provider),
+    model: patched(patch.review?.model, reviewBefore.model, agent.model),
+    thinkingLevel: patched(
+      patch.review?.thinkingLevel,
+      reviewBefore.thinkingLevel,
+      BUILT_IN_REVIEW_DEFAULTS.thinkingLevel,
+    ),
+  };
+  return {
+    stored,
+    agent,
+    agents,
+    agentsBefore,
+    titles,
+    titlesBefore,
+    reflection,
+    reflectionBefore,
+    review,
+    reviewBefore,
+  };
 };
 
 const providerTarget = z.strictObject({ provider: z.string().min(1) });
@@ -272,6 +335,14 @@ const EffectiveSchema = z.strictObject({
     thinkingLevel: ThinkingLevelSchema,
     idleMinutes: z.number(),
   }),
+  /** A null provider or model uses the foreground route. */
+  review: z.strictObject({
+    enabled: z.boolean(),
+    provider: z.string().nullable(),
+    model: z.string().nullable(),
+    thinkingLevel: ThinkingLevelSchema,
+  }),
+  server: z.strictObject({ listen: z.string().nullable() }),
 });
 const ConfigSourceSchema = z.enum(["cli", "environment", "config", "default"]);
 const AgentDefaultSourceSchema = z.enum(["configured", "foreground"]);
@@ -289,6 +360,8 @@ const AppliesWhenSchema = z.strictObject({
   context: z.string(),
   titles: z.string(),
   reflection: z.string(),
+  review: z.string(),
+  server: z.string(),
 });
 
 const ConfigInspectOutputSchema = z.strictObject({
@@ -379,7 +452,7 @@ export function createConfigurationTools(port: ConfigurationPort, session: Route
 
   /** Rejects routes the model catalog does not offer. Skipped when no catalog is available. */
   const validateRoute = async (
-    section: "agent" | "agents" | "titles" | "reflection",
+    section: "agent" | "agents" | "titles" | "reflection" | "review",
     { provider, model, thinkingLevel }: Route,
     signal: AbortSignal,
   ): Promise<void> => {
@@ -438,7 +511,7 @@ export function createConfigurationTools(port: ConfigurationPort, session: Route
       name: "config.update",
       label: "Update Noesis configuration",
       description:
-        "Change Noesis's configuration with one partial patch of agent, agents, context, titles, and reflection fields. null clears a field so its default applies; for agents it inherits the foreground route, and for the title and reflection provider and model it uses the session's own. Provider and model IDs are checked against providers.list. Returns the previous and new effective values, fields still overridden by command-line or environment settings, and provider sign-in status for routes that need it.",
+        "Change Noesis's configuration with one partial patch of agent, agents, context, titles, reflection, review, and server fields. null clears a field so its default applies; for agents it inherits the foreground route, for the title provider and model it uses the session's own, and for reflection and review the foreground route. A change to review always asks the user. Provider and model IDs are checked against providers.list. Returns the previous and new effective values, fields still overridden by command-line or environment settings, and provider sign-in status for routes that need it.",
       inputSchema: NoesisConfigPatchSchema,
       outputSchema: ConfigUpdateOutputSchema,
       effect: () => ({ effect: "write", resource: "config:noesis", estimatedCost: 0 }),
@@ -456,6 +529,9 @@ export function createConfigurationTools(port: ConfigurationPort, session: Route
           await validateRoute("titles", routes.titles, context.signal);
         if (!sameRoute(routes.reflection, routes.reflectionBefore))
           await validateRoute("reflection", routes.reflection, context.signal);
+        if (!sameRoute(routes.review, routes.reviewBefore))
+          await validateRoute("review", routes.review, context.signal);
+        if (patch.server?.listen) await resolveListenAddress(patch.server.listen, false);
         context.signal.throwIfAborted();
         const after = await port.update(patch);
         const overridden = AGENT_KEYS.filter(
@@ -470,6 +546,7 @@ export function createConfigurationTools(port: ConfigurationPort, session: Route
               patch.agents?.provider !== undefined ? after.agents.provider : undefined,
               typeof patch.titles?.provider === "string" ? patch.titles.provider : undefined,
               typeof patch.reflection?.provider === "string" ? patch.reflection.provider : undefined,
+              typeof patch.review?.provider === "string" ? patch.review.provider : undefined,
             ].filter((provider): provider is string => provider !== undefined),
           ),
         ];
@@ -490,6 +567,8 @@ export function createConfigurationTools(port: ConfigurationPort, session: Route
             context: NEXT_TURN,
             titles: NEXT_SESSION_TITLE,
             reflection: NEXT_LAUNCH,
+            review: NEXT_ACTION,
+            server: NEXT_SERVER,
           },
         };
       },
@@ -562,6 +641,9 @@ export function createConfigurationTools(port: ConfigurationPort, session: Route
             reason: `Noesis asked you to sign in to ${name}. Your credentials go directly to protected storage; the agent never sees them.`,
           },
           context.signal,
+          createConditionalObject({ sessionId: context.sessionId })
+            .addOptional(context.turnId ? { turnId: context.turnId } : undefined)
+            .finish(),
         );
         context.signal.throwIfAborted();
         if (result.action === "cancel") throw new Error(`Sign-in to ${name} was cancelled`);

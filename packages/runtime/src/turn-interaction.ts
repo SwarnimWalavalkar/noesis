@@ -323,6 +323,7 @@ export function createTurnInteractionController(
         phase: state.phase,
         queuePaused: waits(state),
       } as const)
+        .addOptional(waits(state) && !state.queuePaused ? { queueHeld: true } : undefined)
         .addOptional(state.active ? { active: Object.freeze({ ...state.active }) } : undefined)
         .add({
           pending: Object.freeze(available.map(pendingIntent)),

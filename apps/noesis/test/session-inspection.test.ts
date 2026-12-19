@@ -168,14 +168,17 @@ test("Pi codemode changes the session's reasoning level and title, effective fro
     expect(JSON.stringify(program?.response)).toContain("Title must not contain control characters");
     const updates = calls.filter((call) => call.toolName === "session.update" && call.status === "completed");
     expect(updates).toHaveLength(2);
-    expect(updates[0]?.response).toMatchObject({
-      output: {
-        sessionId: trail.trailId,
-        previous: { title: "controlled/model", thinkingLevel: "high" },
-        appliesWhen:
-          "The reasoning level applies from the next turn; this turn keeps high. The title applies now.",
-      },
-    });
+    // Either may have run first.
+    expect(updates.map((call) => call.response)).toContainEqual(
+      expect.objectContaining({
+        output: expect.objectContaining({
+          sessionId: trail.trailId,
+          previous: { title: "controlled/model", thinkingLevel: "high" },
+          appliesWhen:
+            "The reasoning level applies from the next turn; this turn keeps high. The title applies now.",
+        }),
+      }),
+    );
     expect(calls.find((call) => call.toolName === "session.inspect")?.response).toMatchObject({
       output: {
         session: { title: "Session control" },

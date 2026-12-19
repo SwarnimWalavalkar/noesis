@@ -6,6 +6,7 @@ import type {
   McpServerConfig as ClientMcpServerConfig,
   McpServerDetail as ClientMcpServerDetail,
   McpServerSummary,
+  RequestOrigin,
 } from "@noesis/protocol";
 import type { ClientRequestStore, SignInCallbacks } from "@noesis/runtime";
 import {
@@ -64,7 +65,12 @@ interface McpServerManagement {
     signal: AbortSignal,
   ) => Promise<void>;
   /** Collects whatever a server still needs from a person, on behalf of the agent. */
-  readonly authenticateMcp: (scope: McpConfigScope, name: string, signal: AbortSignal) => Promise<void>;
+  readonly authenticateMcp: (
+    scope: McpConfigScope,
+    name: string,
+    signal: AbortSignal,
+    origin: RequestOrigin,
+  ) => Promise<void>;
   /** Runs the OAuth sign-in a person asked for. */
   readonly signInMcp: (
     server: { readonly scope: McpConfigScope; readonly name: string },
@@ -242,6 +248,7 @@ async function presentElicitation(
   request: McpElicitRequest,
   requests: ClientRequestStore,
   signal: AbortSignal,
+  origin: RequestOrigin | undefined,
 ): Promise<McpElicitResult> {
   if (request.params.mode === "url") {
     const result = await requests.ask.elicitUrl(
@@ -253,6 +260,7 @@ async function presentElicitation(
         elicitationId: request.params.elicitationId,
       },
       signal,
+      origin,
     );
     return { action: result.action };
   }
@@ -264,6 +272,7 @@ async function presentElicitation(
       fields: formFields(request.params),
     },
     signal,
+    origin,
   );
   const response: McpElicitResult =
     result.action === "accept"
@@ -474,8 +483,18 @@ function createScopeServers(
           }),
         );
       },
-      elicit: async (serverName, request, signal) =>
-        await presentElicitation(serverName, request, input.requests, signal),
+      elicit: async (serverName, request, signal, invocation) =>
+        await presentElicitation(
+          serverName,
+          request,
+          input.requests,
+          signal,
+          invocation &&
+            (invocation.origin ??
+              createConditionalObject({ sessionId: invocation.sessionId })
+                .addOptional(invocation.turnId === undefined ? undefined : { turnId: invocation.turnId })
+                .finish()),
+        ),
       onOAuthRedirect: async ({ serverName, authorizationUrl }) => {
         signInPages.get(serverName)?.(authorizationUrl.href);
       },
@@ -852,7 +871,7 @@ function createScopeServers(
     });
     await reload();
   };
-  const authenticate = async (name: string, signal: AbortSignal): Promise<void> => {
+  const authenticate = async (name: string, signal: AbortSignal, origin: RequestOrigin): Promise<void> => {
     signal.throwIfAborted();
     const server = await usableServer(name);
     const { config } = server;
@@ -877,6 +896,7 @@ function createScopeServers(
           fields: secretNames.map((name) => ({ name, label: name, type: "secret", required: true })),
         },
         signal,
+        origin,
       );
       signal.throwIfAborted();
       if (result.action !== "accept") throw new Error("MCP authentication was cancelled or declined");
@@ -910,7 +930,7 @@ function createScopeServers(
       const pageSignal = AbortSignal.any([signal, finished.signal]);
       try {
         await signInWithOAuth(name, signal, (url) => {
-          void input.requests.ask.openUrl({ source: name, url }, pageSignal);
+          void input.requests.ask.openUrl({ source: name, url }, pageSignal, origin);
         });
       } finally {
         finished.abort();
@@ -1035,7 +1055,8 @@ function createProjectMcp(
       return await servers.mutate(intent);
     },
     configureMcp: async (scope, name, config, signal) => await scoped(scope).configure(name, config, signal),
-    authenticateMcp: async (scope, name, signal) => await usable(scope, name).authenticate(name, signal),
+    authenticateMcp: async (scope, name, signal, origin) =>
+      await usable(scope, name).authenticate(name, signal, origin),
     signInMcp: async ({ scope, name }, { signal, notify }) =>
       await usable(scope, name).signIn(name, signal, (url) => notify({ type: "auth_url", url })),
     readMcpConfiguration: async (scope, name) => await scoped(scope).readConfiguration(name),

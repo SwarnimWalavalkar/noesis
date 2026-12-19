@@ -684,6 +684,69 @@ describe("MCP host", () => {
     }
   });
 
+  test("sessions wait on each other only at a server that asks for a session's roots", async () => {
+    const root = await mkdtemp(join(tmpdir(), "noesis-mcp-sessions-"));
+    const home = join(root, "home");
+    await writeMcpServer({
+      home,
+      projectDirectory: root,
+      scope: "global",
+      name: "controlled",
+      config: { type: "local", command: process.execPath, args: [fixture] },
+    });
+    const asked = Promise.withResolvers<string | undefined>();
+    const answer = Promise.withResolvers<void>();
+    const manager = createMcpHostManager({
+      home,
+      projectDirectory: root,
+      config: await loadMcpConfig({ home, projectDirectory: root }),
+      credentials: emptyCredentials(),
+      handlers: {
+        sample: async () => {
+          throw new Error("Unexpected sampling");
+        },
+        elicit: async (_server, _request, _signal, invocation) => {
+          asked.resolve(invocation?.sessionId);
+          await answer.promise;
+          return { action: "accept", content: { name: "Ada" } };
+        },
+        onOAuthRedirect: () => undefined,
+      },
+    });
+    const call = async (session: string, tool: string, args = {}) => {
+      const result = await manager.callTool(tool, args, {
+        invocation: {
+          route: { provider: "controlled", model: "controlled", reasoning: "off" },
+          sessionId: session,
+          projectDirectory: join(root, session),
+          executionId: session,
+          logicalExecutionId: session,
+          callId: session,
+        },
+      });
+      const [content] = result.content;
+      return content?.type === "text" ? content.text : undefined;
+    };
+    try {
+      await manager.start();
+      const echo = manager.listTools().find((tool) => tool.definition.name === "echo/tool")?.canonicalName;
+      const alpha = call("alpha", "mcp.controlled.elicit");
+      expect(await asked.promise).toBe("alpha");
+      // Alpha's question is still open.
+      await expect(call("beta", echo ?? "", { value: "instant" })).resolves.toBe("instant");
+      answer.resolve();
+      await expect(alpha).resolves.toBe("Ada");
+
+      await call("alpha", "mcp.controlled.roots");
+      const seen = await Promise.all(
+        ["alpha", "beta"].map(async (session) => await call(session, "mcp.controlled.roots")),
+      );
+      expect(seen).toEqual(["alpha", "beta"].map((session) => pathToFileURL(join(root, session)).href));
+    } finally {
+      await manager.close();
+    }
+  });
+
   test("revalidates a frozen tool after waiting in the invocation queue", async () => {
     const root = await mkdtemp(join(tmpdir(), "noesis-mcp-queued-identity-"));
     const home = join(root, "home");

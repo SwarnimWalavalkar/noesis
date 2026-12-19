@@ -17,6 +17,8 @@ function completionText(body) {
     ...messages.filter((message) => message?.role === "system").map(messageText),
     messageText({ content: body?.system }),
   ].join("\n");
+  if (system.includes("role: action_reviewer"))
+    return JSON.stringify({ verdict: "allow", reason: "Ordinary work." });
   if (system.includes("role: reflector"))
     return JSON.stringify({
       observation: {
@@ -38,6 +40,11 @@ globalThis.fetch = async (input, init) => {
     throw new Error(`Unexpected network request in controlled OpenRouter fixture: ${url}`);
   const body = typeof init?.body === "string" ? JSON.parse(init.body) : {};
   const text = completionText(body);
+  // A turn that never ends by itself.
+  if (text.startsWith("Controlled Pi completion for: Hold"))
+    await new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(init.signal.reason), { once: true });
+    });
   const id = `controlled-${Date.now()}`;
   const model = typeof body.model === "string" ? body.model : "anthropic/claude-sonnet-4.5";
   const textChunks = text.match(/[\s\S]{1,120}/gu) ?? [text];

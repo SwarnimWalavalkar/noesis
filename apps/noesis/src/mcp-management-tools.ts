@@ -1,4 +1,10 @@
-import { isJsonObject, JsonValueSchema, toJsonValue, type JsonValue } from "@noesis/domain";
+import {
+  createConditionalObject,
+  isJsonObject,
+  JsonValueSchema,
+  toJsonValue,
+  type JsonValue,
+} from "@noesis/domain";
 import { createMcpToolDefinitions, McpServerConfigSchema, type McpInvocationContext } from "@noesis/mcp";
 import { defineTool, type ToolDefinition, type ToolExecutionContext } from "@noesis/tools";
 import { z } from "zod";
@@ -111,7 +117,14 @@ export function createMcpManagementTools(
         estimatedCost: 0,
       }),
       execute: async ({ scope, name }, context) => {
-        await port.authenticateMcp(scope, name, context.signal);
+        await port.authenticateMcp(
+          scope,
+          name,
+          context.signal,
+          createConditionalObject({ sessionId: context.sessionId })
+            .addOptional(context.turnId ? { turnId: context.turnId } : undefined)
+            .finish(),
+        );
         return await status(scope, name);
       },
     }),

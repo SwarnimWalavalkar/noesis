@@ -139,7 +139,7 @@ export async function startServer(home: string, defaults: readonly string[]): Pr
 }
 
 export interface ServeOptions {
-  /** `HOST:PORT` to serve clients on other devices too. */
+  /** `HOST:PORT` to serve clients on other devices too. Defaults to the `server.listen` setting. */
   readonly listen?: string;
   readonly allowAnyAddress: boolean;
 }
@@ -148,10 +148,9 @@ export interface ServeOptions {
 export async function serve(config: ResolvedNoesisConfig, options: ServeOptions): Promise<void> {
   if (!serversAreSupported) throw new Error("noesis serve needs Unix sockets and can't run on Windows.");
   const { home } = config;
+  const listen = options.listen ?? config.server.listen;
   const network =
-    options.listen === undefined
-      ? undefined
-      : await resolveListenAddress(options.listen, options.allowAnyAddress);
+    listen === undefined ? undefined : await resolveListenAddress(listen, options.allowAnyAddress);
   if (await serverStatus(home)) {
     process.exitCode = HOME_IN_USE_EXIT_CODE;
     console.error(
@@ -168,7 +167,7 @@ export async function serve(config: ResolvedNoesisConfig, options: ServeOptions)
   let host: Awaited<ReturnType<typeof createApplicationHost>>;
   try {
     // The host takes ownership of the home first, so from here on no other server can be live.
-    host = await createApplicationHost(config, { recoverInterruptedOperations: true, enableMcp: true });
+    host = await createApplicationHost(config);
   } catch (cause) {
     if (!(cause instanceof Error && "code" in cause && cause.code === "home-in-use")) throw cause;
     process.exitCode = HOME_IN_USE_EXIT_CODE;

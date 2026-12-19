@@ -1,4 +1,6 @@
-import type { NoesisClientPort } from "@noesis/protocol";
+import { realpath } from "node:fs/promises";
+import { resolve } from "node:path";
+import type { ClientRequest, NoesisClientPort } from "@noesis/protocol";
 
 /**
  * The port as clients on other devices get it. The token already lets them run anything a turn can
@@ -6,8 +8,33 @@ import type { NoesisClientPort } from "@noesis/protocol";
  * files from its disk without a turn that shows it, and sign-ins whose browser has to be there.
  */
 export function remotePort(port: NoesisClientPort): NoesisClientPort {
+  /** A page to open ends in a browser on the server's computer, so no client elsewhere can take it. */
+  const answerable = (requests: readonly ClientRequest[]): readonly ClientRequest[] =>
+    requests.filter(({ kind }) => kind !== "open-url");
+  const assertKnownProject = async (directory: string): Promise<void> => {
+    const root = await realpath(directory).catch(() => resolve(directory));
+    if (!(await port.listProjects()).includes(root))
+      throw new Error(
+        `${directory} is not a project of this server. Open a session there first on the computer that runs Noesis.`,
+      );
+  };
   return Object.freeze({
     ...port,
+    startTrail: async (input) => {
+      if (input.directory !== undefined) await assertKnownProject(input.directory);
+      return await port.startTrail(input);
+    },
+    moveTrail: async (trailId, directory) => {
+      await assertKnownProject(directory);
+      return await port.moveTrail(trailId, directory);
+    },
+    listRequests: async () => answerable(await port.listRequests()),
+    followRequests: (listener, clientId) =>
+      port.followRequests((pending) => listener(answerable(pending)), clientId),
+    answerRequest: async (requestId, answer, clientId) =>
+      answer.kind === "open-url"
+        ? { status: "invalid", message: "Open this page on the computer that runs Noesis." }
+        : await port.answerRequest(requestId, answer, clientId),
     trustProject: async () => {
       throw new Error("A directory can be trusted only on the computer that runs Noesis.");
     },

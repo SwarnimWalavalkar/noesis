@@ -1,6 +1,7 @@
 export { restoreWorkspaceBackup } from "./backup.ts";
 export { createWorkspaceStore, type WorkspaceStoreOptions } from "./store.ts";
 export type {
+  ActionReviewRecord,
   BackupReport,
   CanonicalSearchSource,
   CapabilityLifecycleStore,

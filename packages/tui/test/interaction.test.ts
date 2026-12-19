@@ -344,6 +344,72 @@ describe("TUI elicitation requests", () => {
     expect(await requests.listRequests()).toHaveLength(0);
   });
 
+  test("shows an action that waits exactly as it will run, and decides nothing by accident", async () => {
+    const agent: NoesisAgentRuntime = {
+      name: "approval-scripted",
+      run: async () => await Promise.reject(new Error("No turn runs here")),
+      steer: async () => await Promise.reject(new Error("No turn runs here")),
+      async abort() {},
+    };
+    const requests = createClientRequestStore();
+    const terminal = createTestTerminal();
+    const running = startNoesisTui(
+      createInMemoryTestRuntime(agent, requests),
+      { onShutdown: async () => requests.shutdown() },
+      terminal,
+    );
+    await vi.waitFor(() => expect(terminal.output).toContain("● IDLE"));
+    const shows = async (text: string, from = 0) =>
+      await vi.waitFor(() => expect(terminal.output.slice(from)).toContain(text));
+    const ask = (command: string) =>
+      requests.ask.approveAction(
+        {
+          tool: "shell.run",
+          arguments: { command, cwd: "app" },
+          workingDirectory: "/work/app",
+          project: "/work",
+          flaggedBy: "reviewer",
+          reason: "It deletes a directory.",
+        },
+        new AbortController().signal,
+        { sessionId: "trail_elsewhere", turnId: "turn" },
+      );
+    const filler = Array.from({ length: 80 }, (_, index) => `echo ${String(index)}`);
+    const denied = ask(["echo a\u202eb\u200b", ...filler, "rm -rf ./data"].join("\n"));
+    for (const shown of [
+      "An action waits for your approval",
+      "Tool: shell.run",
+      "Working directory: /work/app",
+      "Project: /work",
+      "Session: another session, trail_elsewhere",
+      "The reviewer model's opinion: It deletes a directory.",
+      // Characters that could disguise the command are written out.
+      "echo a\\u{202e}b\\u{200b}",
+      "more lines below",
+    ])
+      await shows(shown);
+    expect(terminal.output).not.toContain("rm -rf ./data");
+    terminal.send(ENTER);
+    for (let page = 0; page < 10; page += 1) terminal.send(" ");
+    await shows("rm -rf ./data");
+    expect(await requests.listRequests()).toHaveLength(1);
+    terminal.send(DOWN);
+    terminal.send(ENTER);
+    await shows("Deny. Why?");
+    terminal.type("Not the data.");
+    terminal.send(ENTER);
+    await expect(denied).resolves.toEqual({ action: "deny", reason: "Not the data." });
+
+    const before = terminal.output.length;
+    const approved = ask("make clean");
+    await shows("make clean", before);
+    terminal.send("\u001b[A");
+    terminal.send(ENTER);
+    await expect(approved).resolves.toEqual({ action: "approve" });
+    terminal.type("/quit\n");
+    await running;
+  });
+
   test("closes a request another client answered and shows the next one", async () => {
     const requests = createClientRequestStore();
     const shown: string[] = [];

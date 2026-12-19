@@ -30,6 +30,7 @@ export type AgentRole =
   | "foreground"
   | "session_compactor"
   | "session_titler"
+  | "action_reviewer"
   | "reflector"
   | "session_reviewer";
 export interface AgentMessage {

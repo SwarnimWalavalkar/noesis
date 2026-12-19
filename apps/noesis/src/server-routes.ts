@@ -88,6 +88,13 @@ const requestAnswer = z.discriminatedUnion("kind", [
     kind: z.literal("open-url"),
     result: z.strictObject({ action: z.literal("accept") }),
   }),
+  z.strictObject({
+    kind: z.literal("action"),
+    result: z.union([
+      z.strictObject({ action: z.literal("approve") }),
+      z.strictObject({ action: z.literal("deny"), reason: z.string().max(2_000).exactOptional() }),
+    ]),
+  }),
   z.strictObject({ kind: z.literal("unpresentable"), message: z.string() }),
 ]);
 
