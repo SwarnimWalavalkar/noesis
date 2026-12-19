@@ -1,8 +1,12 @@
 import { readFile, readdir } from "node:fs/promises";
 import { DatabaseSync, type SQLOutputValue } from "node:sqlite";
+import { setTimeout as delay } from "node:timers/promises";
 import { type JsonValue, JsonValueSchema } from "@noesis/domain";
 import { z } from "zod";
 import type { WorkspacePaths } from "./types.ts";
+
+const LOCK_WAIT_MS = 10_000;
+const SQLITE_BUSY = 5;
 
 export type DatabaseRow = Readonly<Record<string, SQLOutputValue>>;
 
@@ -16,9 +20,16 @@ export async function openWorkspaceDatabase(
   paths: WorkspacePaths,
   now: () => string,
 ): Promise<WorkspaceDatabase> {
-  const connection = new DatabaseSync(paths.database);
-  connection.exec("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;");
-  await applyMigrations(connection, now);
+  // Another process may be opening the same home, so every statement waits for its turn.
+  const connection = new DatabaseSync(paths.database, { timeout: LOCK_WAIT_MS });
+  try {
+    await enableWriteAheadLog(connection);
+    connection.exec("PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL;");
+    await applyMigrations(connection, now);
+  } catch (error) {
+    connection.close();
+    throw error;
+  }
 
   const transaction = <T>(operation: () => T): T => {
     connection.exec("BEGIN IMMEDIATE");
@@ -39,19 +50,40 @@ export async function openWorkspaceDatabase(
   });
 }
 
+/**
+ * SQLite refuses this switch at once, without the usual wait, while another process is making it on
+ * a new database. The setting lives in the file, so afterwards this only reads it.
+ */
+async function enableWriteAheadLog(connection: DatabaseSync): Promise<void> {
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  for (;;) {
+    try {
+      connection.exec("PRAGMA journal_mode = WAL");
+      return;
+    } catch (error) {
+      const busy = error instanceof Error && "errcode" in error && error.errcode === SQLITE_BUSY;
+      if (!busy || Date.now() > deadline) throw error;
+      await delay(20);
+    }
+  }
+}
+
 async function applyMigrations(connection: DatabaseSync, now: () => string): Promise<void> {
   const migrationDirectory = new URL("../migrations/", import.meta.url);
   const files = (await readdir(migrationDirectory)).filter((file) => file.endsWith(".sql")).sort();
-  const existingTable = connection
-    .prepare("SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'")
-    .get();
-  const applied = new Set<number>();
-  if (existingTable !== undefined) {
-    for (const row of connection.prepare("SELECT version FROM schema_migrations").all()) {
-      const version = z.number().int().safeParse(row["version"]);
-      if (version.success) applied.add(version.data);
-    }
-  }
+  const readApplied = (): ReadonlySet<number> => {
+    const existingTable = connection
+      .prepare("SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'")
+      .get();
+    if (existingTable === undefined) return new Set();
+    return new Set(
+      connection
+        .prepare("SELECT version FROM schema_migrations")
+        .all()
+        .map((row) => z.number().int().parse(row["version"])),
+    );
+  };
+  const applied = readApplied();
 
   // SQLite cannot rebuild a table that other tables reference while foreign keys are enforced, and
   // the setting cannot change inside a transaction. Each migration therefore runs with foreign keys
@@ -66,6 +98,11 @@ async function applyMigrations(connection: DatabaseSync, now: () => string): Pro
       const sql = await readFile(new URL(file, migrationDirectory), "utf8");
       connection.exec("BEGIN IMMEDIATE");
       try {
+        // Another process may have applied it while this one waited for the lock.
+        if (readApplied().has(version)) {
+          connection.exec("COMMIT");
+          continue;
+        }
         connection.exec(sql);
         const violation = connection.prepare("PRAGMA foreign_key_check").get();
         if (violation !== undefined)

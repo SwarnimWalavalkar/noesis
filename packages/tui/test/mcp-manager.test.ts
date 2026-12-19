@@ -86,13 +86,14 @@ function createHarness(
       runtime: {
         listMcpServers: options.list ?? (async () => options.servers ?? Object.freeze([summary])),
         inspectMcpServer: async () => options.detail ?? detail,
-        mutateMcp: async (intent: McpMutationIntent) => {
+        mutateMcp: async (_sessionId: string, intent: McpMutationIntent) => {
           mutations.push(intent);
           return options.mutate?.(intent) ?? { message: `${intent.type} complete` };
         },
         signIn: signIns.signIn,
         cancelSignIn: signIns.cancelSignIn,
       },
+      sessionId: "trail_test",
       colorEnabled: false,
       height: () => 32,
       mutationsEnabled: options.mutationsEnabled ?? (() => true),
@@ -155,7 +156,9 @@ describe("MCP manager overlay", () => {
       ...base,
       listMcpServers: async () => Object.freeze([summary]),
       inspectMcpServer: async () => detail,
-      mutateMcp: async (intent: McpMutationIntent) => ({ message: `${intent.type} complete` }),
+      mutateMcp: async (_sessionId: string, intent: McpMutationIntent) => ({
+        message: `${intent.type} complete`,
+      }),
     });
     const terminal = createTestTerminal();
     const running = startNoesisTui(runtime, {}, terminal);
@@ -199,7 +202,9 @@ describe("MCP manager overlay", () => {
     await vi.waitFor(() => expect(harness.output()).toContain("MCP · github"));
     harness.component.handleInput?.("a");
     await vi.waitFor(() => expect(harness.output()).toContain("https://auth.example.test/authorize"));
-    expect(harness.signInTargets).toEqual([{ kind: "mcp", scope: "global", name: "github" }]);
+    expect(harness.signInTargets).toEqual([
+      { kind: "mcp", sessionId: "trail_test", scope: "global", name: "github" },
+    ]);
     await vi.waitFor(() => expect(harness.output()).toContain("Authenticated github."));
     expect(harness.output()).toContain("https://auth.example.test/authorize");
   });

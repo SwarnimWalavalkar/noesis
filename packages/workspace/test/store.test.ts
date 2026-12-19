@@ -1956,7 +1956,7 @@ describe("WorkspaceStore", () => {
     const inspection = new DatabaseSync(databasePath, { readOnly: true });
     expect(
       inspection.prepare("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get(),
-    ).toEqual({ version: 62 });
+    ).toEqual({ version: 63 });
     inspection.close();
   });
   test("aborts migration 33 when an older workspace contains a malformed workflow dependency digest", async () => {
@@ -2586,7 +2586,7 @@ describe("WorkspaceStore", () => {
     store.close();
     const upgraded = new DatabaseSync(join(root, "database", "noesis.sqlite"), { readOnly: true });
     expect(upgraded.prepare("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
-      version: 62,
+      version: 63,
     });
     expect(upgraded.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(
@@ -2620,6 +2620,93 @@ describe("WorkspaceStore", () => {
         .all(),
     ).toEqual([]);
     upgraded.close();
+  });
+  test("migration 63 gives each session the project its turns ran in, and lists sessions by it", async () => {
+    const root = await temporary("session-projects");
+    const { database } = await seedWorkspaceThroughMigration(root, 62);
+    const session = database.prepare(`INSERT INTO sessions(
+        session_id, parent_session_id, title, status, provider, model, runtime,
+        created_at, updated_at, metadata_json
+      ) VALUES (?, ?, 'Session', 'idle', 'controlled', 'controlled', 'pi', ?, ?, ?)`);
+    const message = database.prepare(`INSERT INTO messages(
+        message_id, session_id, role, content, sensitivity, created_at, metadata_json
+      ) VALUES (?, ?, 'user', 'hello', 'normal', '2026-07-26T00:00:00.000Z', '{}')`);
+    const seed = (id: string, parent: string | null, minute: number, metadata = "{}"): void => {
+      const at = `2026-07-26T00:${String(minute).padStart(2, "0")}:00.000Z`;
+      session.run(id, parent, at, at, metadata);
+      message.run(`message-${id}`, id);
+    };
+    seed("moved", null, 1);
+    seed("fork", "moved", 2);
+    seed("fork-of-fork", "fork", 3);
+    seed("other", null, 4);
+    seed("unknown", null, 5);
+    seed("child", "moved", 6, '{"kind":"subagent"}');
+    const plan = database.prepare(`INSERT INTO frozen_turn_plans(
+        plan_id, session_id, turn_id, schema_version, plan_json, canonical_digest, created_at
+      ) VALUES (?, ?, ?, 1, ?, ?, ?)`);
+    const planned = (
+      id: string,
+      sessionId: string,
+      projectRoot: string | undefined,
+      minute: number,
+    ): void => {
+      const project = projectRoot ? { project: { projectId: "project", root: projectRoot } } : {};
+      const at = `2026-07-26T01:0${String(minute)}:00.000Z`;
+      plan.run(id, sessionId, id, JSON.stringify(project), digest(id.slice(0, 1)), at);
+    };
+    planned("a", "moved", "/work/old", 1);
+    planned("b", "moved", "/work/one", 2);
+    planned("c", "moved", undefined, 3);
+    planned("d", "other", "/work/two", 4);
+    database.close();
+
+    const store = await createWorkspaceStore(root);
+    const recorded = Object.fromEntries(
+      (await store.operational.sessions.list()).map(({ sessionId, projectRoot }) => [sessionId, projectRoot]),
+    );
+    // With two projects in one home, nothing says which of them an untold session belonged to.
+    expect(recorded).toEqual({
+      moved: "/work/one",
+      fork: "/work/one",
+      "fork-of-fork": "/work/one",
+      other: "/work/two",
+      unknown: undefined,
+      child: "/work/one",
+    });
+    const recent = async (options: { readonly projectRoot?: string; readonly limit: number }) =>
+      (await store.operational.sessions.listRecent(options)).map(({ sessionId }) => sessionId);
+    await expect(recent({ projectRoot: "/work/one", limit: 2 })).resolves.toEqual(["fork-of-fork", "fork"]);
+    await expect(recent({ limit: 10 })).resolves.toEqual([
+      "unknown",
+      "other",
+      "fork-of-fork",
+      "fork",
+      "moved",
+    ]);
+    store.close();
+    const upgraded = new DatabaseSync(join(root, "database", "noesis.sqlite"));
+    expect(() => upgraded.exec("UPDATE sessions SET project_root = '/work/three'")).toThrow("immutable");
+    upgraded.close();
+
+    const single = await temporary("session-projects-single");
+    const { database: one } = await seedWorkspaceThroughMigration(single, 62);
+    const at = "2026-07-26T00:00:00.000Z";
+    for (const id of ["planned", "unplanned"])
+      one
+        .prepare(`INSERT INTO sessions(
+            session_id, title, status, provider, model, runtime, created_at, updated_at, metadata_json
+          ) VALUES (?, 'Session', 'idle', 'controlled', 'controlled', 'pi', ?, ?, '{}')`)
+        .run(id, at, at);
+    one
+      .prepare(`INSERT INTO frozen_turn_plans(
+          plan_id, session_id, turn_id, schema_version, plan_json, canonical_digest, created_at
+        ) VALUES ('plan', 'planned', 'turn', 1, '{"project":{"root":"/work/only"}}', ?, ?)`)
+      .run(digest("e"), at);
+    one.close();
+    const reopened = await createWorkspaceStore(single);
+    expect((await reopened.operational.sessions.get("unplanned"))?.projectRoot).toBe("/work/only");
+    reopened.close();
   });
   test("migration 55 removes research state and strips retired reflection payload fields", async () => {
     const root = await temporary("remove-research");
@@ -2691,7 +2778,7 @@ describe("WorkspaceStore", () => {
     store.close();
     const upgraded = new DatabaseSync(join(root, "database", "noesis.sqlite"), { readOnly: true });
     expect(upgraded.prepare("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
-      version: 62,
+      version: 63,
     });
     expect(upgraded.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(
@@ -2842,7 +2929,7 @@ describe("WorkspaceStore", () => {
     store.close();
     const upgraded = new DatabaseSync(join(root, "database", "noesis.sqlite"));
     expect(upgraded.prepare("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
-      version: 62,
+      version: 63,
     });
     expect(upgraded.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     for (const table of [
@@ -2914,7 +3001,7 @@ describe("WorkspaceStore", () => {
     store.close();
     const upgraded = new DatabaseSync(join(root, "database", "noesis.sqlite"), { readOnly: true });
     expect(upgraded.prepare("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
-      version: 62,
+      version: 63,
     });
     expect(upgraded.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(
@@ -3083,7 +3170,7 @@ describe("WorkspaceStore", () => {
         ),
     ).toThrow(/action sequence is required/iu);
     database.close();
-    expect(versions.at(-1)).toBe(62);
+    expect(versions.at(-1)).toBe(63);
     expect(ownerTable).toBeDefined();
     expect(lineageTrigger).toMatchObject({
       name: "codemode_execution_lineage_immutable",

@@ -676,6 +676,7 @@ describe("learning audit overlay", () => {
       },
       {
         type: "set-scope",
+        sessionId: "session-1",
         capabilityId: "concise-research",
         scope: "project",
         expectedBindingRevision: 3,

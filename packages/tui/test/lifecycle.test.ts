@@ -1688,11 +1688,11 @@ describe("Noesis TUI lifecycle", () => {
       ["agent-a", "Map the capability lifecycle."],
       ["agent-b", "Inspect the capability runtime."],
     ]);
-    let listener: Parameters<NoesisClientPort["followSubAgents"]>[0] | undefined;
+    let listener: Parameters<NoesisClientPort["followSubAgents"]>[1] | undefined;
     const runtime: NoesisClientPort = Object.freeze({
       ...base,
       readSubAgents: async () => ({ sequence: 0, agents }),
-      inspectSubAgent: async (agentId: string) => {
+      inspectSubAgent: async (_sessionId: string, agentId: string) => {
         const found = agents.find((agent) => agent.agentId === agentId);
         if (!found) throw new Error(`Subagent not found: ${agentId}`);
         return Object.freeze({
@@ -1703,7 +1703,10 @@ describe("Noesis TUI lifecycle", () => {
           recentMessages: Object.freeze([]),
         });
       },
-      getSubAgentTranscript: async (agentId: string): Promise<readonly RuntimeTranscriptEntry[]> => [
+      getSubAgentTranscript: async (
+        _sessionId: string,
+        agentId: string,
+      ): Promise<readonly RuntimeTranscriptEntry[]> => [
         {
           kind: "message",
           messageId: `task-message-${agentId}`,
@@ -1712,7 +1715,7 @@ describe("Noesis TUI lifecycle", () => {
           createdAt: "2026-08-31T00:00:00.000Z",
         },
       ],
-      followSubAgents: (next: Parameters<NoesisClientPort["followSubAgents"]>[0]) => {
+      followSubAgents: (_sessionId: string, next: Parameters<NoesisClientPort["followSubAgents"]>[1]) => {
         listener = next;
         return () => {
           listener = undefined;
@@ -1844,7 +1847,7 @@ describe("Noesis TUI lifecycle", () => {
     const runtime: NoesisClientPort = Object.freeze({
       ...base,
       readSubAgents: async () => ({ sequence: 0, agents }),
-      inspectSubAgent: async (agentId: string) => {
+      inspectSubAgent: async (_sessionId: string, agentId: string) => {
         const found = agents.find((agent) => agent.agentId === agentId);
         if (!found) throw new Error(`Subagent not found: ${agentId}`);
         return Object.freeze({
@@ -1855,7 +1858,7 @@ describe("Noesis TUI lifecycle", () => {
           recentMessages: Object.freeze([]),
         });
       },
-      getSubAgentTranscript: async (agentId: string) => transcripts.get(agentId) ?? [],
+      getSubAgentTranscript: async (_sessionId: string, agentId: string) => transcripts.get(agentId) ?? [],
       followSubAgents: () => () => undefined,
     });
     const terminal = createTestTerminal();

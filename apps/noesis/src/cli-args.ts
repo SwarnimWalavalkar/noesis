@@ -179,8 +179,8 @@ export function parseArgs(argv: readonly string[]): CliInput {
   if (command === "tui") {
     allowedOptions.add("--resume");
     allowedOptions.add("--continue");
+    allowedOptions.add("--trust-workspace");
   }
-  if (command === "tui" || command === "serve") allowedOptions.add("--trust-workspace");
   if (command === "learning") allowedOptions.add("--days");
   if (command === "skills") {
     allowedOptions.add("--workspace");
@@ -189,7 +189,7 @@ export function parseArgs(argv: readonly string[]): CliInput {
   if (workspaceIndexes[0] !== undefined && !allowedOptions.has("--workspace"))
     throw new Error("--workspace is valid only for skills commands");
   if (trustWorkspaceIndexes[0] !== undefined && !allowedOptions.has("--trust-workspace"))
-    throw new Error("--trust-workspace is valid only for the tui, serve, or skills command");
+    throw new Error("--trust-workspace is valid only for the tui or skills command");
   const startupOption =
     startup.session.mode === "new" ? [] : startup.session.mode === "continue" ? ["--continue"] : ["--resume"];
   for (const name of [...optionValues.keys(), ...startupOption]) {

@@ -81,7 +81,6 @@ async function fixture() {
     const project = await resolveActiveProject(root);
     const runtime = await createApplicationRuntimeComposition({
       config,
-      project,
       createAgent: (codeExecution) => createPiAgentRuntime(root, controlled.models, { codeExecution }),
       createRoleRunner: (configurations) =>
         createScriptedAgentRoleRunner({
@@ -89,7 +88,7 @@ async function fixture() {
           respond: () => ({ text: '{"decision":"no_change","reason":"disabled in acceptance"}' }),
         }),
     });
-    const trail = await runtime.startTrail({ title: projectName });
+    const trail = await runtime.startTrail({ title: projectName, directory: root });
     try {
       return await work({
         runtime,
@@ -154,7 +153,7 @@ test("a global Program saved in one project runs by name in another, and the pro
       revision: 1,
       definitionRevisionId: globalRevisionId,
     });
-    expect(await runtime.listPrograms?.()).toMatchObject([
+    expect(await runtime.listPrograms(sessionId)).toMatchObject([
       {
         name: "say-origin",
         scope: "global",
@@ -209,19 +208,23 @@ test("a global Program saved in one project runs by name in another, and the pro
         { name: "say-origin", scope: "global", shadowed: true },
       ],
     });
-    expect(await runtime.listPrograms?.()).toMatchObject([
+    expect(await runtime.listPrograms(sessionId)).toMatchObject([
       { name: "say-origin", scope: "project" },
       { name: "say-origin", scope: "global", shadowed: true },
     ]);
-    expect(await runtime.inspectProgram?.("script", "say-origin")).toMatchObject({ scope: "project" });
+    expect(await runtime.inspectProgram(sessionId, "script", "say-origin")).toMatchObject({
+      scope: "project",
+    });
     const runs = z
       .looseObject({ value: z.array(z.looseObject({ scope: z.string(), definitionRevisionId: z.string() })) })
       .parse(await turn("return await tools.programs.runs({});"));
     expect(runs.value.map((item) => item.scope)).toEqual(["global", "project", "global", "global"]);
   });
 
-  await within("project-c", async ({ runtime }) => {
-    expect(await runtime.inspectProgram?.("script", "say-origin")).toMatchObject({ scope: "global" });
+  await within("project-c", async ({ runtime, sessionId }) => {
+    expect(await runtime.inspectProgram(sessionId, "script", "say-origin")).toMatchObject({
+      scope: "global",
+    });
   });
 });
 
@@ -270,7 +273,7 @@ test("a global workflow runs by name from another project and pins its exact rev
 
 test("promotion creates a global revision that cites its source and leaves the project Program alone", async () => {
   const { home, within } = await fixture();
-  const projectRevision = await within("project-a", async ({ turn, runtime, projectId }) => {
+  const projectRevision = await within("project-a", async ({ turn, runtime, projectId, sessionId }) => {
     await turn(`return ${saveScript("promote-me", "project-a")};`);
     const namespace = `program:${projectId}:script`;
     const before = await runtime.debug.workspace.definitionMetadata.listRevisions(namespace, "promote-me");
@@ -303,7 +306,7 @@ test("promotion creates a global revision that cites its source and leaves the p
     expect(
       new TextDecoder().decode(await runtime.debug.workspace.reads.readRevision(global.definitionRevision)),
     ).toContain(source.revisionId);
-    expect(await runtime.listPrograms?.()).toMatchObject([
+    expect(await runtime.listPrograms(sessionId)).toMatchObject([
       { name: "promote-me", scope: "project" },
       { name: "promote-me", scope: "global", shadowed: true, promotedFrom: `${projectId} r1` },
     ]);
@@ -345,7 +348,7 @@ test("a global Program with a missing required tool fails closed, and a bad edit
   const manifestPath = join(home, "definitions/programs/global/script/needs-tool/program.json");
   const manifest = z.looseObject({}).parse(JSON.parse(await readFile(manifestPath, "utf8")));
   await writeFile(manifestPath, JSON.stringify({ ...manifest, requiredTools: ["missing.tool"] }), "utf8");
-  await within("project-b", async ({ turn, runtime }) => {
+  await within("project-b", async ({ turn, runtime, sessionId }) => {
     const refused = await turn(
       'try { await tools.programs.run({ mode: "script", name: "needs-tool", input: { value: 1 } }); return "ran"; } catch (error) { return String(error); }',
     );
@@ -354,7 +357,7 @@ test("a global Program with a missing required tool fails closed, and a bad edit
     });
     await writeFile(manifestPath, "not json", "utf8");
     expect(await turn('return "still working";')).toMatchObject({ value: "still working" });
-    expect(await runtime.listPrograms?.()).toMatchObject([
+    expect(await runtime.listPrograms(sessionId)).toMatchObject([
       { name: "needs-tool", scope: "global", revision: 2, editProblem: expect.any(String) },
     ]);
   });
@@ -512,9 +515,9 @@ test("a subagent may read and run Programs but cannot publish them globally", as
     const trail = await runtime.startTrail({ title: "Subagent global publication" });
     await runtime.debug.runTurn(trail.trailId, "Save the parent's Program.");
     await runtime.debug.runTurn(trail.trailId, "Spawn a child to try publishing.");
-    const [agent] = (await runtime.readSubAgents()).agents;
+    const [agent] = (await runtime.readSubAgents(trail.trailId)).agents;
     if (!agent) throw new Error("Expected the spawned subagent");
-    const transcript = JSON.stringify(await runtime.getSubAgentTranscript(agent.agentId));
+    const transcript = JSON.stringify(await runtime.getSubAgentTranscript(trail.trailId, agent.agentId));
     expect(transcript).toContain("cannot save a global Program");
     expect(transcript).toContain("cannot promote a Program");
     expect(await runtime.debug.workspace.definitionMetadata.listCurrent("program:global:script")).toEqual([]);

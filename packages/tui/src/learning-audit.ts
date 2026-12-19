@@ -402,22 +402,13 @@ export function createLearningAuditOverlay(options: CreateLearningAuditOverlayOp
               ? "session"
               : "global";
         const sessionId = snapshot?.sessionId;
-        if (nextScope === "session") {
-          if (!sessionId) return;
-          void mutateCapability({
-            type: "set-scope",
-            capabilityId: record.capabilityId,
-            scope: nextScope,
-            sessionId,
-            expectedBindingRevision: record.capabilityBindingRevision,
-          });
-        } else
-          void mutateCapability({
-            type: "set-scope",
-            capabilityId: record.capabilityId,
-            scope: nextScope,
-            expectedBindingRevision: record.capabilityBindingRevision,
-          });
+        if (!sessionId) return;
+        void mutateCapability({
+          type: "set-scope",
+          capabilityId: record.capabilityId,
+          ...(nextScope === "global" ? { scope: nextScope } : { scope: nextScope, sessionId }),
+          expectedBindingRevision: record.capabilityBindingRevision,
+        });
         return;
       }
     }

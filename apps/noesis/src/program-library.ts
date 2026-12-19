@@ -788,17 +788,9 @@ function executableWorkflowFields(manifest: WorkflowManifest) {
  * The Capability view of the library. A name resolves nearest scope first unless the caller names a
  * scope, and the list includes a global Program a project one shadows so it can still be chosen.
  */
-export function createCapabilityProgramLibrary(
-  workspace: NoesisWorkspaceStore,
-  activeProject: ProjectRef,
-): CapabilityProgramLibrary {
-  const assertActiveProject = (project: ProjectRef): void => {
-    if (project.projectId !== activeProject.projectId || project.root !== activeProject.root)
-      throw new Error(`Capability program library cannot cross project ${activeProject.projectId}`);
-  };
+export function createCapabilityProgramLibrary(workspace: NoesisWorkspaceStore): CapabilityProgramLibrary {
   return Object.freeze({
     list: async (project: ProjectRef) => {
-      assertActiveProject(project);
       const [scripts, workflows] = await Promise.all([
         listVisibleScripts(workspace, project),
         listVisibleWorkflows(workspace, project),
@@ -830,7 +822,6 @@ export function createCapabilityProgramLibrary(
       ]);
     },
     resolve: async (mode: ProgramMode, name: string, project: ProjectRef, scope?: ProgramScopeName) => {
-      assertActiveProject(project);
       // A named scope selects that owner even when a project Program shadows the global one.
       for (const owner of ownersNearestFirst(project).filter((owner) => !scope || owner.kind === scope)) {
         const stored =
@@ -843,10 +834,8 @@ export function createCapabilityProgramLibrary(
       }
       return undefined;
     },
-    promote: async (project: ProjectRef, input: PromoteProgramInput) => {
-      assertActiveProject(project);
-      return await promoteProgram(workspace, project, input);
-    },
+    promote: async (project: ProjectRef, input: PromoteProgramInput) =>
+      await promoteProgram(workspace, project, input),
     compileFolderPrograms: async (input: {
       readonly capabilityId: string;
       readonly sessionId: string;

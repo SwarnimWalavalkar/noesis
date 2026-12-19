@@ -8,7 +8,13 @@ export type SignInTarget =
       /** The `provider-sign-in` request this is for. The runtime settles it with the outcome. */
       readonly requestId?: string;
     }
-  | { readonly kind: "mcp"; readonly scope: McpScope; readonly name: string };
+  | {
+      readonly kind: "mcp";
+      /** A server is one of those this session's project has. */
+      readonly sessionId: string;
+      readonly scope: McpScope;
+      readonly name: string;
+    };
 
 /** One question of a sign-in. It arrives as a `sign-in-prompt` request and is answered like any other. */
 export type SignInPrompt =

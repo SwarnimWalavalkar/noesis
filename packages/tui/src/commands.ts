@@ -5,6 +5,7 @@ import type {
   NoesisClientPort,
   TrailState,
 } from "@noesis/protocol";
+import { createConditionalObject } from "@noesis/domain";
 import { routeSubmission } from "./submission-routing.ts";
 import { paginateInspectorText } from "./lifecycle-utils.ts";
 import type { AgentThinkingLevel } from "@noesis/agent-types";
@@ -135,12 +136,16 @@ async function selectFreshRoute(
     return;
   }
   const thinkingLevel = requestedThinkingLevel ?? routeThinkingLevel(route, current.thinkingLevel);
-  const trail = await context.runtime.startTrail({
-    title: `${route.provider}/${route.model}`,
-    provider: route.provider,
-    model: route.model,
-    thinkingLevel,
-  });
+  const trail = await context.runtime.startTrail(
+    createConditionalObject({
+      title: `${route.provider}/${route.model}`,
+      provider: route.provider,
+      model: route.model,
+      thinkingLevel,
+    })
+      .addOptional(current.projectRoot ? { directory: current.projectRoot } : undefined)
+      .finish(),
+  );
   await context.prepareTrailSelection?.(trail.trailId);
   context.dispatch({ type: "trail-selected", trail });
   context.dispatch({
@@ -338,7 +343,7 @@ export async function runSlashCommand(text: string, context: SlashCommandContext
   }
 
   if (command === "/skills") {
-    const skills = await runtime.listSkills();
+    const skills = await runtime.listSkills(trailId);
     publishInspector(
       skills.length === 0
         ? "No skills installed."
@@ -362,7 +367,7 @@ export async function runSlashCommand(text: string, context: SlashCommandContext
       publishInspector("Usage: /skill <name> · /skills lists them");
       return true;
     }
-    const skill = await runtime.inspectSkill(name);
+    const skill = await runtime.inspectSkill(trailId, name);
     publishInspector(
       skill
         ? [
@@ -379,7 +384,7 @@ export async function runSlashCommand(text: string, context: SlashCommandContext
   }
 
   if (command === "/programs") {
-    const programs = await runtime.listPrograms();
+    const programs = await runtime.listPrograms(trailId);
     publishInspector(
       programs.length === 0
         ? "No saved Programs yet."
@@ -403,7 +408,7 @@ export async function runSlashCommand(text: string, context: SlashCommandContext
       publishInspector("Usage: /program <script|workflow> <name>");
       return true;
     }
-    const program = await runtime.inspectProgram(mode, name);
+    const program = await runtime.inspectProgram(trailId, mode, name);
     publishInspector(
       program
         ? [

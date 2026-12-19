@@ -9,9 +9,9 @@ export const PROTOCOL_VERSION = 1;
  */
 export interface ProtocolHandshake {
   readonly protocolVersion: number;
+  /** New each time a runtime starts, so a client can tell a restart from a lost connection. */
+  readonly instanceId: string;
   readonly home: string;
-  /** The project the runtime works in. */
-  readonly projectRoot: string;
   readonly agentName: string;
   readonly agentDefaults: RuntimeAgentDefaults;
 }

@@ -400,7 +400,7 @@ export interface PiAgentRuntime extends NoesisAgentRuntime {
 }
 export interface CreatePiAgentRuntimeOptions {
   readonly codeExecution?: PiCodeExecutionAdapter;
-  readonly skills?: PiSkillLibrary;
+  readonly skills?: Pick<PiSkillLibrary, "claimPinnedSnapshot"> & Partial<Pick<PiSkillLibrary, "snapshot">>;
   readonly requirePinnedSkillSnapshot?: boolean;
   readonly now?: () => string;
 }
@@ -540,7 +540,7 @@ export function createPiAgentRuntime(
         throw new Error(`Frozen turn plan ${plan.planId} has no skill snapshot pinned at admission`);
       const discoveredSkillSnapshot =
         pinnedSkillSnapshot ??
-        (options.skills
+        (options.skills?.snapshot
           ? await options.skills.snapshot(execution.controller.signal)
           : Object.freeze({ skills: Object.freeze([]), diagnostics: Object.freeze([]) }));
       const skillSnapshot = Object.freeze({

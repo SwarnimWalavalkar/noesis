@@ -1,11 +1,13 @@
 import { once } from "node:events";
-import { chmod, mkdir, rm } from "node:fs/promises";
+import { chmod, lstat, mkdir, rm } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { connect } from "node:net";
 import { dirname, join } from "node:path";
 import {
   type ClientPortFrame,
   type ClientPortResult,
+  hasErrorCode,
+  INSTANCE_HEADER,
   isLastFrame,
   type NoesisClientPort,
   type ProtocolHandshake,
@@ -35,6 +37,11 @@ const errorMessage = (cause: unknown): string => (cause instanceof Error ? cause
 
 /** Whether a program answers on this socket. A file left behind by a dead one refuses. */
 async function isListening(socketPath: string): Promise<boolean> {
+  const isSocket = await lstat(socketPath).then(
+    (entry) => entry.isSocket(),
+    () => false,
+  );
+  if (!isSocket) return false;
   return await new Promise((resolve, reject) => {
     const socket = connect(socketPath, () => {
       socket.destroy();
@@ -63,7 +70,7 @@ async function readInput(incoming: IncomingMessage): Promise<unknown> {
 
 /**
  * Serves a client port on a Unix socket only this user can open. The caller holds the home's runtime
- * ownership, so a socket file nobody answers on is a leftover and is replaced.
+ * ownership, so whatever is at this path without a program answering on it is replaced.
  *
  * `log` gets the names of members that failed and never what was sent: an answer can be a secret.
  */
@@ -123,7 +130,12 @@ export async function listenForClients(
       return refuse(response, 404, "unknown-route", `No route ${String(incoming.method)} /${name}.`);
     let call: ServerCall;
     try {
-      call = route(await readInput(incoming));
+      const input = await readInput(incoming);
+      // Checked before the call runs, so a client may repeat a refused one.
+      const instance = incoming.headers[INSTANCE_HEADER];
+      if (instance !== undefined && instance !== port.handshake.instanceId)
+        return refuse(response, 409, "server-restarted", "The Noesis server was restarted.");
+      call = route(input);
     } catch (cause) {
       const problem = cause instanceof z.ZodError ? z.prettifyError(cause) : errorMessage(cause);
       return refuse(response, 400, "invalid-request", `${name}: ${problem}`);
@@ -136,6 +148,7 @@ export async function listenForClients(
     try {
       reply(response, 200, { result: await call.run() });
     } catch (cause) {
+      if (hasErrorCode(cause, "not-found")) return refuse(response, 404, "not-found", errorMessage(cause));
       log(`${name} failed`);
       refuse(response, 500, "failed", errorMessage(cause));
     }

@@ -89,23 +89,20 @@ async function fixture() {
     const skillLibrary = skills?.(root);
     const runtime = await createApplicationRuntimeComposition({
       config,
-      project,
-      skills: skillLibrary ?? skillLibraryFor(home, false)(root),
-      createAgent: (codeExecution, library) => {
-        if (!library) throw new Error("Expected the skill library");
-        return createPiAgentRuntime(root, controlled.models, {
+      openProject: () => ({ skills: skillLibrary ?? skillLibraryFor(home, false)(root) }),
+      createAgent: (codeExecution, library) =>
+        createPiAgentRuntime(root, controlled.models, {
           codeExecution,
           skills: library,
           requirePinnedSkillSnapshot: true,
-        });
-      },
+        }),
       createRoleRunner: (configurations) =>
         createScriptedAgentRoleRunner({
           variants: configurations,
           respond: () => ({ text: '{"decision":"no_change","reason":"disabled in acceptance"}' }),
         }),
     });
-    const trail = await runtime.startTrail({ title: projectName });
+    const trail = await runtime.startTrail({ title: projectName, directory: root });
     try {
       return await work({
         runtime,
@@ -156,72 +153,75 @@ const createDecision = (name: string) => ({
 
 test("a Capability folder's Program is found only after the folder loads, and its revision travels", async () => {
   const { home, within, toolLists } = await fixture();
-  const { capabilityId, folder, skillName } = await within("project-a", async ({ turn, runtime }) => {
-    const created = z
-      .looseObject({ value: z.looseObject({ capabilityId: z.string() }) })
-      .parse(
-        await turn(
-          `return await tools.capabilities.refine(${JSON.stringify(createDecision("Review migrations"))});`,
-        ),
-      );
-    const detail = z
-      .looseObject({
-        value: z.looseObject({
-          capability: z.looseObject({
-            folder: z.looseObject({ path: z.string(), files: z.array(z.string()) }),
+  const { capabilityId, folder, skillName } = await within(
+    "project-a",
+    async ({ turn, runtime, sessionId }) => {
+      const created = z
+        .looseObject({ value: z.looseObject({ capabilityId: z.string() }) })
+        .parse(
+          await turn(
+            `return await tools.capabilities.refine(${JSON.stringify(createDecision("Review migrations"))});`,
+          ),
+        );
+      const detail = z
+        .looseObject({
+          value: z.looseObject({
+            capability: z.looseObject({
+              folder: z.looseObject({ path: z.string(), files: z.array(z.string()) }),
+            }),
           }),
-        }),
-      })
-      .parse(
-        await turn(
-          `return await tools.capabilities.inspect({ view: "detail", capabilityId: ${JSON.stringify(created.value.capabilityId)} });`,
-        ),
+        })
+        .parse(
+          await turn(
+            `return await tools.capabilities.inspect({ view: "detail", capabilityId: ${JSON.stringify(created.value.capabilityId)} });`,
+          ),
+        );
+      expect(detail.value.capability.folder.files).toEqual(["SKILL.md"]);
+      const path = detail.value.capability.folder.path;
+      expect(path.startsWith(join(home, "definitions/capabilities/"))).toBe(true);
+      expect(await readFile(join(path, "SKILL.md"), "utf8")).toContain("metadata:");
+      // A direct edit: a Program and a reference appear in the folder.
+      await mkdir(join(path, "programs/check-rollback"), { recursive: true });
+      await writeFile(join(path, "programs/check-rollback/program.json"), FOLDER_SCRIPT);
+      await writeFile(join(path, "programs/check-rollback/index.mjs"), 'return { checked: "v1" };');
+      await mkdir(join(path, "references"));
+      await writeFile(join(path, "references/checklist.md"), "- Rollback exists\n");
+      const skill = learnedCapabilitySkillName(created.value.capabilityId, "Review migrations");
+
+      // Nothing is reachable until the folder loads, even after the next turn records the edit.
+      const before = await turn(
+        attempt('tools.programs.run({ mode: "script", name: "check-rollback", input: {} })'),
       );
-    expect(detail.value.capability.folder.files).toEqual(["SKILL.md"]);
-    const path = detail.value.capability.folder.path;
-    expect(path.startsWith(join(home, "definitions/capabilities/"))).toBe(true);
-    expect(await readFile(join(path, "SKILL.md"), "utf8")).toContain("metadata:");
-    // A direct edit: a Program and a reference appear in the folder.
-    await mkdir(join(path, "programs/check-rollback"), { recursive: true });
-    await writeFile(join(path, "programs/check-rollback/program.json"), FOLDER_SCRIPT);
-    await writeFile(join(path, "programs/check-rollback/index.mjs"), 'return { checked: "v1" };');
-    await mkdir(join(path, "references"));
-    await writeFile(join(path, "references/checklist.md"), "- Rollback exists\n");
-    const skill = learnedCapabilitySkillName(created.value.capabilityId, "Review migrations");
+      expect(before).toMatchObject({
+        value: { ok: false, error: expect.stringContaining("Unknown script-mode Program") },
+      });
+      expect(z.array(z.looseObject({})).parse(await runtime.listPrograms(sessionId))).toEqual([]);
 
-    // Nothing is reachable until the folder loads, even after the next turn records the edit.
-    const before = await turn(
-      attempt('tools.programs.run({ mode: "script", name: "check-rollback", input: {} })'),
-    );
-    expect(before).toMatchObject({
-      value: { ok: false, error: expect.stringContaining("Unknown script-mode Program") },
-    });
-    expect(z.array(z.looseObject({})).parse(await runtime.listPrograms?.())).toEqual([]);
-
-    const loaded = await turn(
-      [
-        `const skill = await tools.skills.load({ name: ${JSON.stringify(skill)} });`,
-        'const run = await tools.programs.run({ mode: "script", name: "check-rollback", input: {} });',
-        'const file = await tools.capabilities.inspect({ view: "file", capabilityId: ' +
-          JSON.stringify(created.value.capabilityId) +
-          ', capabilityRevisionId: (await tools.capabilities.inspect({ view: "detail", capabilityId: ' +
-          JSON.stringify(created.value.capabilityId) +
-          ' })).capability.currentRevision.reference.capabilityRevisionId, path: "references/checklist.md" });',
-        "const listed = await tools.programs.list({});",
-        "return { content: skill.content, programs: skill.programs, run, file: file.file.content, listed };",
-      ].join("\n"),
-    );
-    expect(loaded).toMatchObject({
-      value: {
-        content: expect.stringContaining("references/checklist.md"),
-        programs: [{ mode: "script", name: "check-rollback" }],
-        run: { scope: "folder", value: { checked: "v1" } },
-        file: "- Rollback exists\n",
-        listed: [{ name: "check-rollback", scope: "folder", skill }],
-      },
-    });
-    return { capabilityId: created.value.capabilityId, folder: path, skillName: skill };
-  });
+      const loaded = await turn(
+        [
+          `const skill = await tools.skills.load({ name: ${JSON.stringify(skill)} });`,
+          'const run = await tools.programs.run({ mode: "script", name: "check-rollback", input: {} });',
+          'const file = await tools.capabilities.inspect({ view: "file", capabilityId: ' +
+            JSON.stringify(created.value.capabilityId) +
+            ', capabilityRevisionId: (await tools.capabilities.inspect({ view: "detail", capabilityId: ' +
+            JSON.stringify(created.value.capabilityId) +
+            ' })).capability.currentRevision.reference.capabilityRevisionId, path: "references/checklist.md" });',
+          "const listed = await tools.programs.list({});",
+          "return { content: skill.content, programs: skill.programs, run, file: file.file.content, listed };",
+        ].join("\n"),
+      );
+      expect(loaded).toMatchObject({
+        value: {
+          content: expect.stringContaining("references/checklist.md"),
+          programs: [{ mode: "script", name: "check-rollback" }],
+          run: { scope: "folder", value: { checked: "v1" } },
+          file: "- Rollback exists\n",
+          listed: [{ name: "check-rollback", scope: "folder", skill }],
+        },
+      });
+      return { capabilityId: created.value.capabilityId, folder: path, skillName: skill };
+    },
+  );
 
   // Every model request in this journey saw exactly the fixed provider tools.
   for (const tools of toolLists) expect(tools).toEqual(["execute", "file_read", "file_write", "shell"]);

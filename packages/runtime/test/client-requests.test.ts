@@ -1,5 +1,5 @@
 import type { ClientRequest, SignInFrame } from "@noesis/protocol";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import { createClientRequestStore, createSignIns } from "../src/index.ts";
 
 const form = {
@@ -81,5 +81,43 @@ describe("client request store", () => {
     });
     expect(JSON.stringify(sent)).toContain("Which account has [redacted]?");
     expect(JSON.stringify(sent)).not.toContain(key);
+  });
+
+  test("a client that just dropped off still counts as one that can show a request", async () => {
+    vi.useFakeTimers();
+    try {
+      const store = createClientRequestStore();
+      store.followRequests(() => undefined, "one");
+      const ask = () =>
+        store.ask.authenticateProvider({ providerId: "other", providerName: "Other", reason: "Needed." });
+      const cannot = async (clientId: string) => {
+        const [request] = await store.listRequests();
+        await store.answerRequest(
+          request?.requestId ?? "",
+          { kind: "unpresentable", message: "No." },
+          clientId,
+        );
+      };
+      const kept = ask();
+      store.followRequests(() => undefined, "two")();
+      await cannot("one");
+      const leave = store.followRequests(() => undefined, "two");
+      await vi.advanceTimersByTimeAsync(60_000);
+      const [request] = await store.listRequests();
+      await store.answerRequest(
+        request?.requestId ?? "",
+        { kind: "provider-sign-in", result: { action: "cancel" } },
+        "two",
+      );
+      await expect(kept).resolves.toEqual({ action: "cancel" });
+
+      const dropped = ask();
+      await cannot("one");
+      leave();
+      await vi.advanceTimersByTimeAsync(60_000);
+      await expect(dropped).resolves.toMatchObject({ action: "error" });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
