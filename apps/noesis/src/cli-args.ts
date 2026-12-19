@@ -28,6 +28,9 @@ export interface CliInput {
   readonly prompt?: string;
   /** `learning report --days N` limits the report to the last N days. */
   readonly sinceDays?: number;
+  /** `reflect --dry-run` shows what a pass would do, over the turns since this time if one is given. */
+  readonly dryRun: boolean;
+  readonly since?: string;
   readonly overrides: ConfigOverrides;
   readonly session:
     | {
@@ -51,6 +54,7 @@ const COMMANDS = new Set([
   "serve",
   "server",
   "triggers",
+  "reflect",
   "pause",
   "resume",
   "onboard",
@@ -70,7 +74,15 @@ const SKILL_COMMANDS = new Set(["list", "install", "update", "remove"]);
 // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
 const AGENT_OPTIONS = ["--provider", "--model", "--thinking-level"] as const;
 // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
-const VALUE_OPTIONS = ["--home", "--days", "--listen", "--server", "--session", ...AGENT_OPTIONS] as const;
+const VALUE_OPTIONS = [
+  "--home",
+  "--days",
+  "--since",
+  "--listen",
+  "--server",
+  "--session",
+  ...AGENT_OPTIONS,
+] as const;
 // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
 const FLAG_OPTIONS = [
   "--help",
@@ -80,6 +92,7 @@ const FLAG_OPTIONS = [
   "--standalone",
   "--allow-any-address",
   "--new",
+  "--dry-run",
 ] as const;
 function parseSessionStartup(
   args: readonly string[],
@@ -130,12 +143,20 @@ function parseSessionStartup(
     consumed,
   };
 }
+/** A day without a time begins at this computer's midnight. */
+function parseSince(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  const time = new Date(/^\d{4}-\d{2}-\d{2}$/u.test(value) ? `${value}T00:00:00` : value);
+  if (Number.isNaN(time.getTime()))
+    throw new Error("--since must be an ISO date such as 2026-01-31 or 2026-01-31T09:00:00Z");
+  return time.toISOString();
+}
 export function parseArgs(argv: readonly string[]): CliInput {
   const args = argv[0] === "--" ? argv.slice(1) : argv;
   const command = args[0] === undefined || args[0].startsWith("--") ? "tui" : args[0];
   if (!COMMANDS.has(command))
     throw new Error(
-      `Unknown command ${command}. Use tui, run, serve, server, triggers, pause, resume, onboard, inspect, rebuild, config, auth, skills, learning, update, or help.`,
+      `Unknown command ${command}. Use tui, run, serve, server, triggers, reflect, pause, resume, onboard, inspect, rebuild, config, auth, skills, learning, update, or help.`,
     );
   const commandIndex = command === "tui" && args[0]?.startsWith("--") ? -1 : 0;
   const consumed = new Set<number>();
@@ -221,7 +242,8 @@ export function parseArgs(argv: readonly string[]): CliInput {
   if (command === "tui" || command === "run")
     for (const name of ["--continue", "--trust-workspace", "--server", "--standalone"])
       allowedOptions.add(name);
-  if (["triggers", "pause", "resume"].includes(command)) allowedOptions.add("--server");
+  if (["triggers", "reflect", "pause", "resume"].includes(command)) allowedOptions.add("--server");
+  if (command === "reflect") for (const name of ["--dry-run", "--since"]) allowedOptions.add(name);
   if (command === "tui") allowedOptions.add("--resume");
   if (command === "run") allowedOptions.add("--session");
   if (command === "serve") for (const name of ["--listen", "--allow-any-address"]) allowedOptions.add(name);
@@ -261,6 +283,9 @@ export function parseArgs(argv: readonly string[]): CliInput {
   const sinceDays = daysValue === undefined ? undefined : Number(daysValue);
   if (sinceDays !== undefined && (!Number.isInteger(sinceDays) || sinceDays < 1))
     throw new Error("--days must be a whole number of days, at least 1");
+  const since = parseSince(optionValues.get("--since"));
+  if (since !== undefined && !flags.has("--dry-run"))
+    throw new Error("--since needs --dry-run. A real pass goes on where the last one ended.");
   const provider = optionValues.get("--provider");
   const model = optionValues.get("--model");
   const thinkingLevel = optionValues.get("--thinking-level");
@@ -273,6 +298,7 @@ export function parseArgs(argv: readonly string[]): CliInput {
     .addOptional(authProvider ? { authProvider } : undefined)
     .addOptional(skillSource ? { skillSource } : undefined)
     .addOptional(sinceDays === undefined ? undefined : { sinceDays })
+    .addOptional(since === undefined ? undefined : { since })
     .addOptional(
       command === "skills"
         ? {
@@ -288,6 +314,7 @@ export function parseArgs(argv: readonly string[]): CliInput {
       allowAnyAddress: flags.has("--allow-any-address"),
       standalone: flags.has("--standalone"),
       newToken: flags.has("--new"),
+      dryRun: flags.has("--dry-run"),
       home,
       session,
       overrides: createConditionalObject({} as const)

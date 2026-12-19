@@ -746,7 +746,7 @@ describe("Noesis slash commands", () => {
     expect(published[0]).toContain("capability research-brief@research-brief-v2");
     expect(published[0]).toContain("decision evidence · 1");
     expect(published[0]).toContain("messages:message-learning-decision");
-    expect(published[0]).toContain("most turns change nothing");
+    expect(published[0]).toContain("Most reflections change nothing");
     expect(published[0]).not.toContain("approve");
   });
 
@@ -788,7 +788,7 @@ describe("Noesis slash commands", () => {
       activity.every((entry) => completeOutput.includes(entry.jobId)),
       "every learning entry should remain inspectable across pages",
     ).toBe(true);
-    expect(completeOutput).toContain("most turns change nothing");
+    expect(completeOutput).toContain("Most reflections change nothing");
     expect(completeOutput).not.toContain("inspector preview truncated");
     expect(published.every((page) => page.length <= INSPECTOR_PREVIEW_CHARACTERS)).toBe(true);
   });

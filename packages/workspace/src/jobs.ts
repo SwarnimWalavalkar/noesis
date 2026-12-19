@@ -360,6 +360,12 @@ export function createDurableJobStore(
       }
       return read(jobId);
     });
+  const cancelUnfinished = async (kind: string, now: string): Promise<void> => {
+    const unfinished = db
+      .prepare("SELECT job_id FROM jobs WHERE kind = ? AND status IN ('scheduled', 'running')")
+      .all(kind);
+    for (const row of unfinished) await cancel(requiredString(row, "job_id"), now);
+  };
   const release = async (jobId: string, now: string): Promise<DurableJobRecord | undefined> =>
     database.transaction(() => {
       const current = read(jobId);
@@ -405,6 +411,7 @@ export function createDurableJobStore(
     complete,
     fail,
     cancel,
+    cancelUnfinished,
     release,
     retry,
   });

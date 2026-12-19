@@ -14,6 +14,7 @@ import type {
   LearningActivitySummary,
   LearningAuditSnapshot,
   LearningInspection,
+  ReflectResult,
 } from "./learning.ts";
 import type {
   ExecutionDetail,
@@ -85,7 +86,10 @@ export interface NoesisClientPort {
   readonly startTrail: (input: StartTrailInput) => Promise<TrailState>;
   /** The directories the saved sessions work in that still exist, most recently used first. */
   readonly listProjects: () => Promise<readonly string[]>;
-  /** Sessions of one project, or of every project when no directory is given. Newest activity first. */
+  /**
+   * Sessions of one project, or of every project when no directory is given. Newest activity first.
+   * Those that triggers started are a list of their own.
+   */
   readonly listTrailSummaries: (input?: ListTrailsInput) => Promise<readonly TrailSummary[]>;
   readonly getTrail: (trailId: string) => Promise<TrailState>;
   /** Loads the SQLite-authoritative conversation and action projection for this session. */
@@ -184,7 +188,10 @@ export interface NoesisClientPort {
   readonly pauseUnattended: () => Promise<void>;
   /** Lets triggers fire again. What was due in between is not made up for. */
   readonly resumeUnattended: () => Promise<void>;
-  /** Sends the whole state now and again after every change. Reading a session marks its result read. */
+  /**
+   * Sends the whole state now and again after every change. Reading a session marks what it has for
+   * the user as read, and so does a turn the user starts there.
+   */
   readonly followUnattended: (listener: (state: UnattendedState) => void) => () => void;
 
   readonly listSkills: (sessionId: string) => Promise<readonly SkillSummary[]>;
@@ -214,6 +221,16 @@ export interface NoesisClientPort {
   readonly listLearningActivity: (sessionId: string) => Promise<readonly LearningActivitySummary[]>;
   readonly inspectLearning: (sessionId: string) => Promise<LearningInspection>;
   readonly inspectLearningAudit: (sessionId: string) => Promise<LearningAuditSnapshot>;
+  /**
+   * Starts a reflection pass over the turns since the last one, in a session of its own. A dry run
+   * carries out none of its decisions and can read from an earlier time on.
+   */
+  readonly reflect: (request?: { readonly dryRun?: { readonly since?: string } }) => Promise<ReflectResult>;
+  /**
+   * What a dry run decided, next to what per-turn reflection recorded for the same turns. Undefined
+   * while the dry run still works.
+   */
+  readonly compareReflection: (sessionId: string) => Promise<string | undefined>;
   readonly manageCapability: (intent: CapabilityManagementIntent) => Promise<CapabilityManagementResult>;
   readonly waitForLearningActivity: (
     sessionId: string,

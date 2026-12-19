@@ -174,6 +174,7 @@ export function createServerRoutes(port: NoesisClientPort) {
         z
           .strictObject({
             directory: id.exactOptional(),
+            startedBy: z.literal("trigger").exactOptional(),
             limit: z.number().int().positive().exactOptional(),
           })
           .optional(),
@@ -234,6 +235,17 @@ export function createServerRoutes(port: NoesisClientPort) {
     listLearningActivity: request(port.listLearningActivity, oneId),
     inspectLearning: request(port.inspectLearning, oneId),
     inspectLearningAudit: request(port.inspectLearningAudit, oneId),
+    reflect: request(
+      port.reflect,
+      z.tuple([
+        z
+          .strictObject({
+            dryRun: z.strictObject({ since: z.iso.datetime().exactOptional() }).exactOptional(),
+          })
+          .optional(),
+      ]),
+    ),
+    compareReflection: request(port.compareReflection, oneId),
     manageCapability: request(port.manageCapability, z.tuple([capabilityIntent])),
     waitForLearningActivity: request(port.waitForLearningActivity, z.tuple([id, id])),
     listMcpServers: request(port.listMcpServers, oneId),

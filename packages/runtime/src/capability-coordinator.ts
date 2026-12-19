@@ -14,7 +14,7 @@ import {
   type SessionReviewResult,
 } from "@noesis/learning";
 import type { AuthorityBoundary } from "@noesis/policy";
-import type { NoesisWorkspaceStore } from "@noesis/workspace";
+import { type NoesisWorkspaceStore, PER_TURN_REFLECTION_KEY } from "@noesis/workspace";
 import { z } from "zod";
 import { authorizeScheduledJob, runScheduledJob } from "./scheduled-execution.ts";
 
@@ -178,8 +178,8 @@ export function createCapabilityCoordinator(
         kind: CAPABILITY_REFLECTION_JOB_KIND,
         payload,
         payloadRefs: input.turn.evidenceRefs,
-        operationId: `capability-reflection:${input.turn.sessionId}:${input.turn.turnId}`,
-        idempotencyKey: `capability-reflection:${input.turn.sessionId}:${input.turn.turnId}`,
+        operationId: `${PER_TURN_REFLECTION_KEY}:${input.turn.sessionId}:${input.turn.turnId}`,
+        idempotencyKey: `${PER_TURN_REFLECTION_KEY}:${input.turn.sessionId}:${input.turn.turnId}`,
         notBefore: iso(new Date(now().getTime() + exchangeIdleMs)),
         maxAttempts: 3,
         estimatedCost: 1,

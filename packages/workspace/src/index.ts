@@ -1,5 +1,6 @@
 export { restoreWorkspaceBackup } from "./backup.ts";
 export { createWorkspaceStore, type WorkspaceStoreOptions } from "./store.ts";
+export { PER_TURN_REFLECTION_KEY, REFLECTION_TRIGGER, turnStartedBy } from "./types.ts";
 export type {
   ActionReviewRecord,
   BackupReport,
@@ -26,6 +27,7 @@ export type {
   RecentSessionRecord,
   SessionRecord,
   SessionStatus,
+  SettledTurnRecord,
   AgentMailboxMessageRecord,
   SubAgentModelCallRecord,
   SubAgentRecord,

@@ -4,6 +4,7 @@ import {
   type DurableJobRecord,
 } from "@noesis/domain";
 import { CAPABILITY_REFLECTION_JOB_KIND, SESSION_REVIEW_JOB_KIND } from "@noesis/runtime";
+import type { ReflectionStatus } from "@noesis/protocol";
 import type { NoesisWorkspaceStore } from "@noesis/workspace";
 import { z } from "zod";
 
@@ -66,7 +67,7 @@ const within = (timestamp: string, since: string | undefined): boolean =>
   since === undefined || timestamp >= since;
 
 /** Every job of a kind in the window, newest first, read page by page. */
-async function listJobs(
+export async function listJobs(
   workspace: NoesisWorkspaceStore,
   kind: string,
   since: string | undefined,
@@ -207,7 +208,29 @@ const percent = (part: number, whole: number): string =>
 const perUnit = (amount: number, count: number, digits: number): string =>
   count === 0 ? "n/a" : (amount / count).toFixed(digits);
 
-export function formatLearningReport(report: LearningReport, now: Date = new Date()): string {
+const minute = (timestamp: string): string => `${timestamp.slice(0, 16).replace("T", " ")} UTC`;
+function formatReflectionStatus({ mode, lastPass, nextRun, newTurns }: ReflectionStatus): readonly string[] {
+  if (mode === "per-turn") return ["Reflection runs after each turn (reflection.mode is per-turn)"];
+  return [
+    "Reflection",
+    ...(lastPass
+      ? [
+          `  Last pass: ${minute(lastPass.finishedAt)}, over ${String(lastPass.turns)} turns, in session ${lastPass.sessionId}`,
+          ...(lastPass.report ?? "It changed nothing.").split("\n").map((line) => `    ${line}`),
+        ]
+      : ["  No pass has completed yet"]),
+    `  Turns it has not read yet: ${String(newTurns)}`,
+    nextRun
+      ? `  Next pass: ${minute(nextRun)}, while the server runs`
+      : "  No pass is scheduled: triggers are paused, or triggers/reflect.md is off, broken, or gone",
+  ];
+}
+
+export function formatLearningReport(
+  report: LearningReport,
+  reflection: ReflectionStatus,
+  now: Date = new Date(),
+): string {
   const completed = Object.values(report.reflections.results).reduce((total, count) => total + count, 0);
   const noChange = report.reflections.results["no_change"] ?? 0;
   const created = report.reflections.results["activated"] ?? 0;
@@ -225,14 +248,20 @@ export function formatLearningReport(report: LearningReport, now: Date = new Dat
   const lines = [
     `Noesis learning report · ${report.since ? `since ${report.since.slice(0, 10)}` : "all recorded history"}`,
     "",
-    "Reflections",
-    `  ${String(report.reflections.total)} recorded, ${String(report.reflections.waitingForReply)} waiting for a reply, ${String(report.reflections.failed)} failed`,
-    `  ${String(noChange)} no change (${percent(noChange, completed)}), ${String(created)} created, ${String(revised)} revised`,
-    `  Capabilities created per 100 completed reflections: ${perUnit(created * 100, completed, 1)}`,
-    `  Tokens per reflection: ${perUnit(report.reflections.tokens, completed, 0)} · per creation: ${perUnit(report.reflections.tokens, created, 0)}`,
-    `  Estimated cost: ${report.reflections.estimatedCost.toFixed(4)} total · ${perUnit(report.reflections.estimatedCost, completed, 4)} per reflection · ${perUnit(report.reflections.estimatedCost, created, 4)} per creation`,
-    `  Session reviews: ${String(report.sessionReviews.completed)} completed, ${String(report.sessionReviews.publications)} changes, ${String(report.sessionReviews.tokens)} tokens, estimated cost ${report.sessionReviews.estimatedCost.toFixed(4)}`,
+    ...formatReflectionStatus(reflection),
     "",
+    ...(report.reflections.total + report.sessionReviews.completed === 0
+      ? []
+      : [
+          "Reflections after single turns",
+          `  ${String(report.reflections.total)} recorded, ${String(report.reflections.waitingForReply)} waiting for a reply, ${String(report.reflections.failed)} failed`,
+          `  ${String(noChange)} no change (${percent(noChange, completed)}), ${String(created)} created, ${String(revised)} revised`,
+          `  Capabilities created per 100 completed reflections: ${perUnit(created * 100, completed, 1)}`,
+          `  Tokens per reflection: ${perUnit(report.reflections.tokens, completed, 0)} · per creation: ${perUnit(report.reflections.tokens, created, 0)}`,
+          `  Estimated cost: ${report.reflections.estimatedCost.toFixed(4)} total · ${perUnit(report.reflections.estimatedCost, completed, 4)} per reflection · ${perUnit(report.reflections.estimatedCost, created, 4)} per creation`,
+          `  Session reviews: ${String(report.sessionReviews.completed)} completed, ${String(report.sessionReviews.publications)} changes, ${String(report.sessionReviews.tokens)} tokens, estimated cost ${report.sessionReviews.estimatedCost.toFixed(4)}`,
+          "",
+        ]),
     "Evidence for Capabilities created in this period",
     ...Object.entries(report.evidenceKinds).map(([kind, count]) => `  ${kind}: ${String(count)}`),
     "",

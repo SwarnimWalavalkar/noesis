@@ -1,4 +1,9 @@
-import type { LearningEvidencePreview, LearningPrimitive, LearningPrimitiveGroup } from "@noesis/protocol";
+import type {
+  LearningEvidencePreview,
+  LearningPrimitive,
+  LearningPrimitiveGroup,
+  ReflectionStatus,
+} from "@noesis/protocol";
 import { visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { highlightCode } from "./syntax.ts";
 import { ANSI, elideText, safeTerminalText, styled } from "./theme.ts";
@@ -195,6 +200,22 @@ export function formatExactTime(value: string | undefined): string | undefined {
     : `${parsed.toISOString().replace("T", " ").slice(0, 19)} UTC`;
 }
 
+/** When reflection runs next, and what its last pass did. */
+export function reflectionLine(reflection: ReflectionStatus, now: Date): string {
+  if (reflection.mode === "per-turn") return "Noesis reflects after each turn. Most turns change nothing.";
+  const { lastPass, newTurns, nextRun } = reflection;
+  const turns = (count: number): string => `${String(count)} ${count === 1 ? "turn" : "turns"}`;
+  return [
+    nextRun ? `Next reflection ${formatRelativeTime(nextRun, now) ?? ""}` : "No reflection is scheduled",
+    `${turns(newTurns)} waiting`,
+    lastPass
+      ? `last one ${formatRelativeTime(lastPass.finishedAt, now) ?? ""} read ${turns(lastPass.turns)} and ${
+          lastPass.report === undefined ? "changed nothing" : `said: ${safeScalar(lastPass.report)}`
+        }`
+      : "none has run yet",
+  ].join(" · ");
+}
+
 export function citedCountSentence(considered: number, cited: number): string {
   const reviewed = considered === 1 ? "1 input was reviewed" : `${String(considered)} inputs were reviewed`;
   const citedPart = cited === 1 ? "1 was cited" : `${String(cited)} were cited`;
@@ -267,9 +288,9 @@ export function emptyListMessage(
   if (visibleCount > 0 || failedCount > 0) return undefined;
   if (scopedCount === 0) return "No learning activity recorded for this project yet.";
   if (filter === "capabilities" && routineCount > 0)
-    return "No Capabilities yet. Ambient reflection is still running.";
+    return "No Capabilities yet. Most reflections change nothing.";
   if (filter === "noteworthy" && routineCount > 0)
-    return "No lasting changes yet. Ambient reflection is running.";
+    return "No lasting changes yet. Most reflections change nothing.";
   return "Nothing in this view.";
 }
 

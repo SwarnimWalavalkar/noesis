@@ -8,6 +8,7 @@ import {
   type TrailSummary,
 } from "@noesis/protocol";
 import {
+  matchesKey,
   SelectList,
   type Component,
   type Focusable,
@@ -92,7 +93,7 @@ export function createSessionPickerItems(summaries: readonly TrailSummary[]): re
       (summary.titled ? summary.title : undefined) || summary.preview || summary.title || "Untitled session",
     );
     const preview = [
-      ...(summary.unread ? ["new result"] : []),
+      ...(summary.unread ? ["unread"] : []),
       ...(summary.trigger === undefined ? [] : [`trigger ${singleLine(summary.trigger)}`]),
       // The session of a trigger is called after it, so what it did says more.
       summary.trigger === undefined ? title : singleLine(summary.preview) || title,
@@ -131,8 +132,11 @@ export function createTuiSessionPickerOrchestration(input: {
   readonly currentTrailId?: () => string | undefined;
   readonly directory?: string | undefined;
 }): TuiSessionPickerOrchestration {
-  const listSessions = async (): Promise<readonly TrailSummary[]> =>
-    await input.runtime.listTrailSummaries(inDirectory(input.directory));
+  const listSessions = async (startedBy?: "trigger"): Promise<readonly TrailSummary[]> =>
+    await input.runtime.listTrailSummaries({
+      ...inDirectory(input.directory),
+      ...(startedBy && { startedBy }),
+    });
   let handle: OverlayHandle | undefined;
   let finish: ((trailId: string | undefined) => void) | undefined;
   let active: Promise<string | undefined> | undefined;
@@ -156,6 +160,8 @@ export function createTuiSessionPickerOrchestration(input: {
     let confirmation: SessionPickerItem | undefined;
     let notice: string | undefined;
     let deleting = false;
+    /** The sessions of triggers are a list of their own, so they never push the user's away. */
+    let startedBy: "trigger" | undefined;
     const createPicker = (): ResponsiveSessionPicker => {
       const next = createResponsiveSessionPicker(
         items,
@@ -167,6 +173,21 @@ export function createTuiSessionPickerOrchestration(input: {
       return next;
     };
     let picker = createPicker();
+    const switchList = (): void => {
+      const next = startedBy ? undefined : "trigger";
+      void listSessions(next).then(
+        (summaries) => {
+          startedBy = next;
+          items = createSessionPickerItems(summaries);
+          picker = createPicker();
+          input.tui.requestRender();
+        },
+        (cause: unknown) => {
+          notice = safeTerminalText(cause instanceof Error ? cause.message : String(cause));
+          input.tui.requestRender();
+        },
+      );
+    };
     const confirmDeletion = (): void => {
       const selected = picker.selectedItem();
       if (!selected) return;
@@ -184,13 +205,15 @@ export function createTuiSessionPickerOrchestration(input: {
       if (!selected || deleting) return;
       deleting = true;
       input.tui.requestRender();
-      const deletion = input.runtime.deleteTrail(selected.value).then(listSessions);
+      const deletion = input.runtime
+        .deleteTrail(selected.value)
+        .then(async () => await listSessions(startedBy));
       void deletion.then(
         (summaries) => {
           deleting = false;
           confirmation = undefined;
           items = createSessionPickerItems(summaries);
-          if (items.length === 0) {
+          if (items.length === 0 && !startedBy) {
             settle(undefined);
             return;
           }
@@ -221,11 +244,14 @@ export function createTuiSessionPickerOrchestration(input: {
               "Delete this session? Learning and audit records are kept.",
               deleting ? "Deleting…" : "d again to delete · esc keep",
             ]
-          : ["↑/↓ move · enter resume · d delete · esc cancel", ...(notice ? [notice] : [])];
+          : [
+              `↑/↓ move · enter resume · d delete · tab ${startedBy ? "yours" : "triggers"} · esc cancel`,
+              ...(notice ? [notice] : []),
+            ];
         return [
-          `${styled(input.colorEnabled, `${ANSI.bold}${ANSI.cyan}`, "NOESIS")}  ${styled(input.colorEnabled, ANSI.dim, "resume a session")}`,
+          `${styled(input.colorEnabled, `${ANSI.bold}${ANSI.cyan}`, "NOESIS")}  ${styled(input.colorEnabled, ANSI.dim, startedBy ? "sessions that triggers started" : "resume a session")}`,
           ...guidance.map((line) => styled(input.colorEnabled, ANSI.dim, elideText(line, width))),
-          ...picker.render(width),
+          ...(items.length === 0 ? ["Triggers have not started any session."] : picker.render(width)),
         ];
       },
       handleInput(data) {
@@ -238,6 +264,10 @@ export function createTuiSessionPickerOrchestration(input: {
         }
         if (data === "d" || data === "D") {
           confirmDeletion();
+          return;
+        }
+        if (matchesKey(data, "tab")) {
+          switchList();
           return;
         }
         notice = undefined;

@@ -4,7 +4,7 @@ import type { ActionApprovalRequest, ActionApprovalResult } from "@noesis/protoc
 import { ANSI, elideText, safeTerminalText, styled } from "./theme.ts";
 
 /** Characters that are invisible or reorder the text around them, which could hide what an action does. */
-const DECEPTIVE_CHARACTERS = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
+const DECEPTIVE_CHARACTERS = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u2800]/gu;
 
 /** Shows every character of the text. The ones a terminal would hide appear by their code. */
 function exactText(text: string): string {

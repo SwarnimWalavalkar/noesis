@@ -1,6 +1,6 @@
 # How a Noesis turn works
 
-This reference describes a foreground turn, its durable trace, the reflection that follows, and the Capability revisions that later turns can select.
+This reference describes a foreground turn, its durable trace, the reflection that later reads it, and the Capability revisions that later turns can select.
 
 ## System prompt
 
@@ -21,7 +21,7 @@ Active Capability revisions contribute exact effects frozen at turn start. Each 
 
 The built-in `noesis` skill holds the operational guidance for inspecting and deliberately refining these systems. Its compact name and description appear with other skill metadata; its body loads only when relevant or when the user invokes `/noesis` or its `/refine` alias. The stable core prompt does not duplicate the publication contract.
 
-A Program effect pins the same immutable definition revision used by the ordinary runner and records its script or workflow mode. Capability storage never copies the Program into a second format. A Capability that binds a global Program keeps whatever scope it has, and one that binds a project Program stays in that project. The model creates and revises Programs through the foreground `execute` path. Ambient reflection may attach an existing saved Program to a Capability.
+A Program effect pins the same immutable definition revision used by the ordinary runner and records its script or workflow mode. Capability storage never copies the Program into a second format. A Capability that binds a global Program keeps whatever scope it has, and one that binds a project Program stays in that project. The model creates and revises Programs through the foreground `execute` path. Reflection may attach an existing saved Program to a Capability.
 
 An `always` Capability puts its instructions in the system prompt of every eligible turn. Every eligible `relevant` Capability is listed with the other skills by name and "when" text. Its instructions form one learned skill that the foreground model loads with `skills.load` when the Capability applies. Planning makes no separate routing model call, and the turn trace records which Capabilities the model loaded.
 
@@ -81,22 +81,21 @@ Use a capable model when a decision depends on meaning. Do not use keywords or r
 
 Code may record facts such as a failed tool, cancellation, latency, or direct tool call. It must not treat words such as "always," "never," or "actually" as proof of meaning.
 
-Reflection reviews an exchange: a settled turn and the user's reaction to it. The reaction is the user's next message in the session. When the user does not reply, reflection runs after the session has been idle for `reflection.idleMinutes`, 10 by default. Settlement records how the turn ended as a runtime fact. A turn that failed before the model produced any output is not reflected on.
+Reflection is one pass over every turn that settled since the last pass, in all projects. It is an ordinary turn with the full tool set, which the trigger file `triggers/reflect.md` starts once a day in a session of its own. Action review, the spending limit, and the pause apply to it like to any triggered turn. Its method is in the built-in `noesis` skill. A pass with nothing new to read makes no model call.
 
-The reflector receives the turn's trace, its reaction, runtime facts, the Capabilities the turn used with their track records, and the other current Capabilities. It does not search earlier sessions; the session review does that. It must name the evidence for any new lesson: an explicit request, a user correction, the same need in several sessions, or a method that worked and was accepted. It also judges each Capability the turn used as helped, hurt, or unclear. Noesis pauses a revision on its own after two hurt results and no helped result. The reflector chooses one outcome:
+The pass reads `reflection.digest`, page by page. For each turn the digest has what was said and by whom (the user, a trigger's prompt, or another agent), how the turn ended, the reply, the Capabilities whose guidance it had, the calls that failed, and the start of the others. The first page also has the Capability library with track records and load counts, and the triggers with what became of their results. Every text and list has a fixed limit, and the digest reports facts only. It does not point out patterns. The pass opens turns in full with the history tools, and may hand whole sessions to subagents, which advise and do not publish.
 
-- `no_change`
-- create or revise one Capability
-- pause or restore a Capability
-- change a Capability's global, project, or session scope and its relevant or always selection mode.
+The pass then decides. With hindsight it judges each use of a Capability as helped, hurt, or unclear, and `capabilities.record_outcomes` stores many judgments at once. A revision keeps its first judgment for a turn. Noesis pauses a revision on its own after two hurt results and no helped result. It may create, revise, pause, restore, or retarget Capabilities with `capabilities.refine`, and must cite the turns each decision rests on. It may save a Program and attach it, and it may change trigger files. Changing nothing is the normal result.
 
-A turn with many tool calls receives a structural projection before reflection. The projection counts repeated calls and cites the first and last call. It gives priority to user messages, assistant messages, outcomes, and failed calls. The projection does not decide what Noesis should learn. The reflector makes that decision and may attach an exact saved program produced by the turn.
+`reflection_state` holds one row: how far the last completed pass read. A pass that failed or was stopped does not move it, so the next pass reads the same turns again. The turns of reflection itself are never part of the input.
+
+A dry run (`noesis reflect --dry-run`) is the same pass with its decisions checked and recorded instead of carried out. It prints them next to what reflection after each turn recorded for the same turns.
 
 The foreground agent is an equally capable semantic author. When the task or user calls for deliberate refinement, it may inspect all current Capability definitions, bindings, revisions, feedback, and exact effect material through progressively disclosed catalog tools. It gathers evidence through ordinary work and submits one complete structured decision. The host adds only the non-forgeable admitted-turn envelope and evidence references; it does not call a second model to revise the decision.
 
-Ambient reflection and foreground authoring share one protected Capability publisher. That publisher records the Capability's file as an exact revision, resolves exact saved-program revisions, validates scope and consequence, compares the expected binding revision, preserves predecessor lineage, and either activates or creates the same small protected gate. A foreground publication changes later frozen turn plans, never the already-admitted current plan. Subagents may inspect and advise but cannot publish.
+Reflection and foreground authoring share one protected Capability publisher. That publisher records the Capability's file as an exact revision, resolves exact saved-program revisions, validates scope and consequence, compares the expected binding revision, preserves predecessor lineage, and either activates or creates the same small protected gate. A foreground publication changes later frozen turn plans, never the already-admitted current plan. Subagents may inspect and advise but cannot publish.
 
-Reflection also receives an exact foreground Capability surface. It distinguishes material injected into the initial system prompt, learned skills exposed only as name-and-description metadata, completed `skills.load` calls that later exposed a Capability's full frozen guidance, and exact saved-program adapters. Complete predecessor materials remain available separately for revision authoring; their presence in reflector context is not evidence that the foreground model saw them.
+`capability_loads` records which turns had a Capability's guidance in full: from the start, when it was always active, or once the turn loaded it. A Capability that a turn only saw by name is not counted.
 
 An ordinary exact revision becomes active after SQLite validates its evidence and compare-and-swap binding. User feedback may produce a successor immediately.
 
@@ -106,13 +105,17 @@ A Capability states when an ability should help, why the evidence supports it, w
 
 New Capabilities are globally eligible and relevant by default. The foreground model sees each one's name and "when" text with the other skills and loads it when it applies. The user may narrow the scope or make one always active.
 
-Direct deliberate learning and ambient reflection both publish versioned Capabilities through the same protected publisher. A lasting user fact, preference, or criterion that should alter future behavior is represented as a Capability whose file holds its guidance, not as a second model-facing memory primitive.
-
-A session review runs once a session has been quiet for 30 minutes after its last turn. It runs in two steps and has no tools. First the model reads a bounded packet of the session's requests and current Capabilities with their track records, and writes up to five keyword searches for the same needs in earlier sessions. Then the runtime runs those searches against a fresh index, and the model decides with the matches in front of it. It may create, revise, pause, or rescope at most three Capabilities through the same publisher. It cannot author or edit Programs; it may only promote an existing project Program to global, as described below.
+Direct deliberate learning and reflection both publish versioned Capabilities through the same protected publisher. A lasting user fact, preference, or criterion that should alter future behavior is represented as a Capability whose file holds its guidance, not as a second model-facing memory primitive.
 
 Inside `execute`, `capabilities.inspect` progressively exposes the Capability list, one complete lifecycle, or one exact effect material. `capabilities.refine` accepts the complete decision schema and returns the authoritative publication result. These schemas come from the frozen Tool Catalog and remain discoverable through `noesis.describe`; they are not handwritten into the system prompt or skill body. Completed normal-sensitivity calls earlier in the same foreground execution, plus the current user message, form the bounded publication evidence set.
 
 No speculative evaluation pipeline blocks ordinary learning. A future evaluation system must run real candidate behavior before it makes comparative claims.
+
+### Reflection after each turn
+
+`reflection.mode: "per-turn"` selects the older design. It stays until a comparison has shown that the scheduled pass finds at least as much. The two modes never run together: in `scheduled` mode Noesis queues none of the jobs below, and drops those still waiting when it starts.
+
+In this mode reflection reviews an exchange: a settled turn and the user's next message, or an idle time of `reflection.idleMinutes`. A turn that failed before the model produced any output is skipped. The reflector gets a bounded projection of that one turn, with the Capabilities it used, has no tools, and returns one decision. A session review runs once a session has been quiet for 30 minutes after its last turn. It reads the user's requests of that session, searches earlier sessions by keyword, and may change at most three Capabilities or promote a project Program to global.
 
 ## Capability records
 
@@ -198,4 +201,4 @@ When a Capability includes a Program effect, it references the exact immutable s
 4. Keep atomic file and shell tools one call away; compose broader work through codemode.
 5. Keep the provider-facing tool surface fixed; discover everything else progressively.
 6. Keep self-improvement guidance and exact mutation schemas progressively disclosed.
-7. Let foreground collaboration and ambient reflection author through the same protected Capability publisher.
+7. Let foreground collaboration and reflection author through the same protected Capability publisher.

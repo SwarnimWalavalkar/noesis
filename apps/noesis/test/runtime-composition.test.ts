@@ -72,7 +72,7 @@ function frozenHistoryForRequest(request: AgentRuntimeRequest): NonNullable<Agen
 }
 /** These tests check reflection itself, so they skip the wait for the user's reply. */
 function reflectImmediately(config: ResolvedNoesisConfig): ResolvedNoesisConfig {
-  return { ...config, reflection: { ...config.reflection, idleMinutes: 0 } };
+  return { ...config, reflection: { ...config.reflection, mode: "per-turn" as const, idleMinutes: 0 } };
 }
 const recoveryTurnPlan = (sessionId: string, turnId: string): FrozenTurnPlan => {
   const body: Omit<FrozenTurnPlan, "canonicalDigest"> = {

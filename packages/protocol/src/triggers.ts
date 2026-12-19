@@ -26,17 +26,23 @@ export interface TriggerSummary {
   readonly skipped?: { readonly at: string; readonly reason: string };
 }
 
-/** The last result of work nobody was attached to, in a session nobody has opened since. */
+/**
+ * What a session has for a user who was not looking: how work that no person started ended, an action
+ * of it that needs their decision, or a message that another session sent to it.
+ */
 export interface UnreadResult {
-  readonly sessionId: string;
-  readonly trigger: string;
-  readonly outcome: "completed" | "failed";
-  /** The start of what it said, or why it failed. */
+  /** Missing when a trigger could not even open its session. Listing the triggers marks that as read. */
+  readonly sessionId?: string;
+  readonly sessionTitle?: string;
+  /** The trigger behind it. Missing when the work goes back to another agent's message only. */
+  readonly trigger?: string;
+  readonly outcome: "completed" | "failed" | "message" | "approval";
+  /** The start of what it said, why it failed, or which action needs the user. */
   readonly preview: string;
   readonly finishedAt: string;
 }
 
-/** The turns that triggers start, and what they left for the user. */
+/** The turns that no person starts, and what they left for the user. */
 export interface UnattendedState {
   /** Set while nothing starts on its own. */
   readonly paused?: { readonly reason: string; readonly at: string };

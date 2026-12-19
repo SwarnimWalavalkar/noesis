@@ -1069,6 +1069,7 @@ describe("Noesis TUI lifecycle", () => {
               projectId: "project-test",
               sessionId,
               generatedAt: "2026-08-01T00:00:00.000Z",
+              reflection: { mode: "per-turn" as const, newTurns: 0 },
               primitives: Object.freeze([
                 Object.freeze({
                   id: `capability:${jobId}`,

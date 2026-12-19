@@ -55,6 +55,8 @@ export interface TurnPlanningRequest {
   readonly requestTokenBudget?: number;
   readonly subAgentDefaults?: FrozenTurnPlan["subAgentDefaults"];
   readonly retrievalCitations?: readonly EvidenceRef[];
+  /** Leaves out the Capabilities made since, for work that looks back at the time before. */
+  readonly capabilitiesMadeBefore?: string;
 }
 async function freezeContextCheckpoint(
   workspace: NoesisWorkspaceStore,
@@ -563,7 +565,7 @@ export function createTurnIntelligencePlanner(
   const now = options.now ?? (() => new Date().toISOString());
   const createPlanId = options.createPlanId ?? ((turnId) => `turn_plan_${turnId}`);
   const planAndAdmitOnce = async (request: TurnPlanningRequest): Promise<FrozenTurnPlan> => {
-    const bindings = await options.workspace.capabilities.listEligibleBindings({
+    const eligible = await options.workspace.capabilities.listEligibleBindings({
       project: options.project,
       sessionId: request.sessionId,
     });
@@ -579,9 +581,16 @@ export function createTurnIntelligencePlanner(
     ]);
     const definitions = new Map(
       (
-        await options.workspace.capabilities.getDefinitions(bindings.map((binding) => binding.capabilityId))
+        await options.workspace.capabilities.getDefinitions(eligible.map((binding) => binding.capabilityId))
       ).map((definition) => [definition.capabilityId, definition] as const),
     );
+    const { capabilitiesMadeBefore } = request;
+    const bindings =
+      capabilitiesMadeBefore === undefined
+        ? eligible
+        : eligible.filter(
+            ({ capabilityId }) => (definitions.get(capabilityId)?.createdAt ?? "") < capabilitiesMadeBefore,
+          );
     const resolved = await Promise.all(
       bindings.map(async (binding) => {
         const definition = definitions.get(binding.capabilityId);

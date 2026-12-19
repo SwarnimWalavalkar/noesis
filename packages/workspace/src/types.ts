@@ -77,6 +77,13 @@ export interface MessageRecord {
   readonly timelineSequence?: number;
 }
 
+/**
+ * Who said a message in the user role. Only `user` was typed by a person: the prompt of a trigger and
+ * the message of another agent stand in the same place of a conversation.
+ */
+export const turnStartedBy = ({ metadata }: Pick<MessageRecord, "metadata">): "user" | "trigger" | "agent" =>
+  metadata["origin"] === "trigger" ? "trigger" : metadata["origin"] === "collaboration" ? "agent" : "user";
+
 /** One reviewed action. Only a flagged one has a decision, once the user made it or its turn ended. */
 export interface ActionReviewRecord {
   readonly reviewId: string;
@@ -118,11 +125,28 @@ export interface TriggerRunRecord {
   readonly skipped?: { readonly at: string; readonly reason: string };
 }
 
-/** A result of unattended work in a session that nobody has opened since. */
-export interface UnreadResultRecord {
+/** The name of the trigger that runs reflection. The turns it starts are never part of what it reads. */
+export const REFLECTION_TRIGGER = "reflect";
+/** Starts the idempotency key of the job that reflects on one turn, before its session and turn. */
+export const PER_TURN_REFLECTION_KEY = "capability-reflection";
+
+/** A turn that ended, in the order reflection reads them. */
+export interface SettledTurnRecord {
+  readonly turnId: string;
   readonly sessionId: string;
-  readonly trigger: string;
-  readonly outcome: "completed" | "failed";
+  /** Its place in the order in which turns settled. SQLite counts it, so no clock can change it. */
+  readonly sequence: number;
+  readonly settledAt: string;
+  readonly status: "completed" | "aborted" | "failed";
+  readonly outcomeId?: string;
+}
+
+/** What a session has for a user who has not opened it since. It names a session, a trigger, or both. */
+export interface UnreadResultRecord {
+  readonly sessionId?: string;
+  readonly sessionTitle?: string;
+  readonly trigger?: string;
+  readonly outcome: "completed" | "failed" | "message" | "approval";
   readonly preview: string;
   readonly finishedAt: string;
 }
@@ -482,9 +506,13 @@ export interface OperationalRepositories {
     readonly sensitivity: (sessionId: string) => Promise<Sensitivity | undefined>;
     readonly put: (record: SessionRecord) => Promise<DatabaseRowRef>;
     readonly list: () => Promise<readonly SessionRecord[]>;
-    /** Sessions a person could pick up again, most recently active first. Leaves empty ones out. */
+    /**
+     * Sessions a person could pick up again, most recently active first. Leaves empty ones out.
+     * `startedBy` keeps those that people started, or those that triggers did.
+     */
     readonly listRecent: (options: {
       readonly projectRoot?: string;
+      readonly startedBy?: "person" | "trigger";
       readonly limit: number;
     }) => Promise<readonly RecentSessionRecord[]>;
     /** The directories those sessions work in, most recently active first. */
@@ -495,6 +523,15 @@ export interface OperationalRepositories {
     readonly deleteIfEmpty: (sessionId: string, deletedAt: string) => Promise<boolean>;
     /** Does the same for every session that is not running, and returns how many there were. */
     readonly deleteEmpty: (deletedAt: string) => Promise<number>;
+    /**
+     * Does what `delete` does for every session of a single trigger run that was last active before
+     * `before`, ended with exactly `silence`, and that no person wrote in, forked, or has yet to read.
+     */
+    readonly deleteSilentRuns: (request: {
+      readonly before: string;
+      readonly silence: string;
+      readonly deletedAt: string;
+    }) => Promise<number>;
     /** Records that the session goes on in another directory. Its past turns keep the one they ran in. */
     readonly moveToProject: (
       sessionId: string,
@@ -660,7 +697,8 @@ export interface OperationalRepositories {
     readonly listForSession: (sessionId: string) => Promise<readonly ActionReviewRecord[]>;
     /** What the user denied last in a session, newest first, with the reasons they gave. */
     readonly listDenied: (sessionId: string, limit: number) => Promise<readonly ActionReviewRecord[]>;
-    readonly deleteOlderThan: (reviewedAt: string) => Promise<void>;
+    /** Deletes the reviews that are past their time. */
+    readonly deleteExpired: (now: string) => Promise<void>;
     /** Cancels every flagged action that still waits. Its turn ended with the process that ran it. */
     readonly cancelWaiting: (cancelledAt: string) => Promise<void>;
   };
@@ -699,9 +737,15 @@ export interface OperationalRepositories {
       readonly projectRoot?: string;
     }) => Promise<string | undefined>;
     readonly listUnread: () => Promise<readonly UnreadResultRecord[]>;
-    readonly putUnread: (result: UnreadResultRecord) => Promise<void>;
-    /** Resolves to whether there was something to clear. */
-    readonly clearUnread: (sessionId: string) => Promise<boolean>;
+    readonly putUnread: (result: Omit<UnreadResultRecord, "sessionTitle">) => Promise<void>;
+    /**
+     * Clears what one session has, or without one, what triggers that could not open a session left:
+     * the named one, or all of them. Resolves to whether there was something to clear.
+     */
+    readonly clearUnread: (of: {
+      readonly sessionId?: string;
+      readonly trigger?: string;
+    }) => Promise<boolean>;
     readonly getPause: () => Promise<{ readonly reason: string; readonly at: string } | undefined>;
     readonly pause: (pause: { readonly reason: string; readonly at: string }) => Promise<void>;
     /** Ends the pause and starts counting what is spent from zero. */
@@ -713,6 +757,55 @@ export interface OperationalRepositories {
       readonly at: string;
       readonly since: string;
     }) => Promise<{ readonly dollars: number; readonly unpricedTokens: number }>;
+  };
+  readonly reflection: {
+    /** Nothing before the home got its reflection trigger. */
+    readonly get: () => Promise<
+      | {
+          readonly seededAt: string;
+          /** The sequence of the last turn that a completed pass covered. 0 is before every turn. */
+          readonly covered: number;
+          readonly lastPass?: {
+            readonly turnId: string;
+            readonly turns: number;
+            readonly finishedAt: string;
+          };
+        }
+      | undefined
+    >;
+    /**
+     * Marks the trigger as written. Reflection starts after the turns that had settled by then, and
+     * before the first one that reflection after each turn was still to learn from.
+     */
+    readonly seed: (seededAt: string) => Promise<void>;
+    /**
+     * Settled turns in the order they settled, without those that a pass started. Without `since`,
+     * also without those that reflection after each turn already learned from.
+     */
+    readonly listTurns: (window: {
+      readonly after?: number | undefined;
+      readonly since?: string | undefined;
+      readonly limit: number;
+    }) => Promise<readonly SettledTurnRecord[]>;
+    readonly countTurns: (window: {
+      readonly after?: number | undefined;
+      readonly since?: string | undefined;
+    }) => Promise<number>;
+    readonly turnAt: (sequence: number) => Promise<SettledTurnRecord | undefined>;
+    readonly sequenceOf: (turnId: string) => Promise<number | undefined>;
+    /** The turn before this one in its session. */
+    readonly previousTurn: (turn: SettledTurnRecord) => Promise<SettledTurnRecord | undefined>;
+    /** The completed calls of one tool in the turns of passes that settled after a turn. No dry runs. */
+    readonly listPassCalls: (query: {
+      readonly tool: string;
+      readonly after?: number;
+    }) => Promise<readonly ToolCallRecord[]>;
+    readonly completePass: (pass: {
+      readonly turnId: string;
+      readonly covered: number;
+      readonly turns: number;
+      readonly finishedAt: string;
+    }) => Promise<void>;
   };
   readonly codeExecutions: {
     readonly get: (executionId: string) => Promise<CodeExecutionRecord | undefined>;
@@ -763,17 +856,17 @@ export interface OperationalRepositories {
     ) => Promise<readonly AgentMailboxMessageRecord[]>;
     readonly putMessage: (record: AgentMailboxMessageRecord) => Promise<void>;
     /**
-     * Atomically record claimed foreground mailbox messages as one reminder consumed by a running
-     * foreground turn: the session message, its timeline position, and every mailbox delivery.
+     * Atomically record claimed foreground mailbox messages as one message of the session, with every
+     * mailbox delivery. A running turn that consumed them has it at that place in its timeline.
+     * Without a turn, it stands in the conversation by itself and the next turn reads it there.
      */
     readonly recordForegroundReminder: (request: {
       readonly sessionId: string;
-      readonly turnId: string;
+      readonly consumedBy?: { readonly turnId: string; readonly timelineSequence: number };
       readonly messageIds: readonly string[];
       readonly content: string;
-      readonly timelineSequence: number;
       readonly deliveredAt: string;
-    }) => Promise<MessageRecord>;
+    }) => Promise<void>;
     readonly appendTimeline: (record: SubAgentTimelineRecord) => Promise<void>;
     readonly listTimeline: (taskId: string) => Promise<readonly SubAgentTimelineRecord[]>;
     readonly putModelCall: (record: SubAgentModelCallRecord) => Promise<void>;
@@ -933,6 +1026,24 @@ export interface CapabilityLifecycleStore {
   /** Records judged outcomes. A revision keeps only its first judgment for each turn. */
   readonly recordOutcomes: (
     outcomes: readonly import("@noesis/domain").CapabilityOutcome[],
+  ) => Promise<readonly import("@noesis/domain").CapabilityOutcome[]>;
+  /** Records that a turn's model was given these revisions in full. A second time changes nothing. */
+  readonly recordLoads: (loads: {
+    readonly turnId: string;
+    readonly capabilityRevisionIds: readonly string[];
+    readonly loadedAt: string;
+  }) => Promise<void>;
+  /** In how many turns each Capability was loaded, over all its revisions, and when last. Without the turns of passes. */
+  readonly loadCounts: () => Promise<
+    ReadonlyMap<string, { readonly turns: number; readonly lastAt: string }>
+  >;
+  /** The revisions that were loaded into one turn. */
+  readonly listTurnLoads: (
+    turnId: string,
+  ) => Promise<readonly { readonly capabilityId: string; readonly capabilityRevisionId: string }[]>;
+  /** The outcomes that were judged for one turn. */
+  readonly listTurnOutcomes: (
+    turnId: string,
   ) => Promise<readonly import("@noesis/domain").CapabilityOutcome[]>;
   /** Helped, hurt, and unclear counts for each requested revision. */
   readonly trackRecords: (

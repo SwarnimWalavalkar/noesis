@@ -63,7 +63,12 @@ export interface TrailState {
   /** Set once the title was generated or chosen, rather than left at its default. */
   readonly titled?: boolean;
   /** The trigger that started the session, and the name it keeps the session under. */
-  readonly trigger?: { readonly name: string; readonly session?: string };
+  readonly trigger?: {
+    readonly name: string;
+    readonly session?: string;
+    /** A reflection that only shows what it would do, over the turns since a time if it was given one. */
+    readonly dryRun?: { readonly since?: string };
+  };
 }
 
 export interface TrailSummary {
@@ -100,6 +105,8 @@ export function compareTrailRecency(left: TrailRecency, right: TrailRecency): nu
 export interface ListTrailsInput {
   /** Only the sessions of the project in this directory on the runtime's machine. */
   readonly directory?: string;
+  /** Only the sessions that triggers started. Without it, only those that people started. */
+  readonly startedBy?: "trigger";
   /** At most this many, up to SESSION_PICKER_LIMIT. */
   readonly limit?: number;
 }

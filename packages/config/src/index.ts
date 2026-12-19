@@ -22,10 +22,17 @@ export type ContextConfig = Readonly<z.infer<typeof ContextConfigSchema>>;
 export const TitlesConfigSchema = AgentConfigSchema.extend({ enabled: z.boolean().optional() });
 export type TitlesConfig = Readonly<z.infer<typeof TitlesConfigSchema>>;
 /**
- * The model that reflects on each exchange after the user reacts. Unset provider and model use the
- * foreground route. `idleMinutes` is how long a turn waits for the user's reply before reflection.
+ * `scheduled` reflects on all turns since the last time in one pass, which a trigger file starts.
+ * `per-turn` reflects on each exchange after the user reacts.
+ */
+export const ReflectionModeSchema = z.enum(["scheduled", "per-turn"]);
+export type ReflectionMode = z.infer<typeof ReflectionModeSchema>;
+/**
+ * How Noesis learns from past turns. The other fields are for `per-turn` only: its model, where an unset
+ * provider and model use the foreground route, and how long a turn waits for the user's reply.
  */
 export const ReflectionConfigSchema = AgentConfigSchema.extend({
+  mode: ReflectionModeSchema.optional(),
   idleMinutes: z.number().int().min(0).max(1440).optional(),
 });
 export type ReflectionConfig = Readonly<z.infer<typeof ReflectionConfigSchema>>;
@@ -98,6 +105,7 @@ export const NoesisConfigPatchSchema = z.strictObject({
     .optional(),
   reflection: z
     .strictObject({
+      mode: ReflectionModeSchema.nullable().optional(),
       provider: z.string().min(1).nullable().optional(),
       model: z.string().min(1).nullable().optional(),
       thinkingLevel: ThinkingLevelSchema.nullable().optional(),
@@ -136,6 +144,7 @@ export interface ResolvedTitlesConfig {
 }
 /** The exchange reflector. An absent provider or model means the foreground route. */
 export interface ResolvedReflectionConfig {
+  readonly mode: ReflectionMode;
   readonly provider?: string;
   readonly model?: string;
   readonly thinkingLevel: ThinkingLevel;
@@ -210,9 +219,10 @@ export const BUILT_IN_TITLES_DEFAULTS = {
 } as const satisfies Pick<ResolvedTitlesConfig, "enabled" | "thinkingLevel">;
 /** Most exchanges teach nothing, so reflection runs with little reasoning unless configured. */
 export const BUILT_IN_REFLECTION_DEFAULTS = {
+  mode: "scheduled",
   thinkingLevel: "low",
   idleMinutes: 10,
-} as const satisfies Pick<ResolvedReflectionConfig, "thinkingLevel" | "idleMinutes">;
+} as const satisfies Pick<ResolvedReflectionConfig, "mode" | "thinkingLevel" | "idleMinutes">;
 /** Every action that is not a read waits for this, so it runs with little reasoning unless configured. */
 export const BUILT_IN_REVIEW_DEFAULTS = {
   enabled: true,
@@ -390,6 +400,7 @@ export async function resolveNoesisConfig(input: ResolveConfigInput): Promise<Re
       .addOptional(titles.model !== undefined ? { model: titles.model } : undefined)
       .finish(),
     reflection: createConditionalObject({
+      mode: reflection.mode ?? BUILT_IN_REFLECTION_DEFAULTS.mode,
       thinkingLevel: reflection.thinkingLevel ?? BUILT_IN_REFLECTION_DEFAULTS.thinkingLevel,
       idleMinutes: reflection.idleMinutes ?? BUILT_IN_REFLECTION_DEFAULTS.idleMinutes,
     } as const)
@@ -590,6 +601,7 @@ export async function updateNoesisConfig(home: string, patch: unknown): Promise<
       thinkingLevel: patched(current.titles?.thinkingLevel, changes.titles?.thinkingLevel),
     });
     const reflection = nonEmpty({
+      mode: patched(current.reflection?.mode, changes.reflection?.mode),
       provider: patched(current.reflection?.provider, changes.reflection?.provider),
       model: patched(current.reflection?.model, changes.reflection?.model),
       thinkingLevel: patched(current.reflection?.thinkingLevel, changes.reflection?.thinkingLevel),

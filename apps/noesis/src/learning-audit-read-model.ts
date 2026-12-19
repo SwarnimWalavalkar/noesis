@@ -481,7 +481,7 @@ function sortPrimitives(primitives: readonly LearningPrimitive[]): readonly Lear
 export async function loadLearningAuditSnapshot(
   source: LearningAuditSource,
   sessionId: string,
-): Promise<LearningAuditSnapshot> {
+): Promise<Omit<LearningAuditSnapshot, "reflection">> {
   const jobs = await listProjectReflectionJobs(source.workspace, source.project.projectId);
   const reflectionByCapabilityId = new Map<string, DurableJobRecord>();
   for (const job of jobs) {

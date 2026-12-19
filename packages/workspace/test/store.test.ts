@@ -3,7 +3,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { type FrozenTurnPlan, frozenTurnPlanDigest } from "@noesis/agent-types";
-import { createConditionalObject, canonicalJson, type JsonValue, sha256 } from "@noesis/domain";
+import {
+  createConditionalObject,
+  canonicalJson,
+  type JsonObject,
+  type JsonValue,
+  sha256,
+} from "@noesis/domain";
 import type { AuthorityReceipt } from "@noesis/policy";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { createWorkspaceStore, type NoesisWorkspaceStore, restoreWorkspaceBackup } from "../src/index.ts";
@@ -1956,7 +1962,7 @@ describe("WorkspaceStore", () => {
     const inspection = new DatabaseSync(databasePath, { readOnly: true });
     expect(
       inspection.prepare("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get(),
-    ).toEqual({ version: 66 });
+    ).toEqual({ version: 68 });
     inspection.close();
   });
   test("aborts migration 33 when an older workspace contains a malformed workflow dependency digest", async () => {
@@ -2586,7 +2592,7 @@ describe("WorkspaceStore", () => {
     store.close();
     const upgraded = new DatabaseSync(join(root, "database", "noesis.sqlite"), { readOnly: true });
     expect(upgraded.prepare("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
-      version: 66,
+      version: 68,
     });
     expect(upgraded.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(
@@ -2712,6 +2718,122 @@ describe("WorkspaceStore", () => {
     expect((await reopened.operational.sessions.get("unplanned"))?.projectRoot).toBe("/work/only");
     reopened.close();
   });
+  test("migrations 67 and 68 keep unread results, past Capability loads, and turns nothing was learned from yet", async () => {
+    const root = await temporary("reflection-state");
+    const { database } = await seedWorkspaceThroughMigration(root, 66);
+    const at = "2026-07-26T00:00:00.000Z";
+    database
+      .prepare(`INSERT INTO sessions(
+          session_id, title, status, provider, model, runtime, created_at, updated_at, metadata_json, project_root
+        ) VALUES ('session', 'Session', 'idle', 'controlled', 'controlled', 'pi', ?, ?, '{}', '/work')`)
+      .run(at, at);
+    database
+      .prepare("INSERT INTO unread_results VALUES ('session', 'build', 'completed', 'It is broken.', ?)")
+      .run(at);
+    const selections = ["always", "loaded", "offered"].map((name) => {
+      database.prepare("INSERT INTO capabilities VALUES (?, '{}', ?)").run(name, at);
+      database
+        .prepare(`INSERT INTO capability_revisions(
+            capability_revision_id, capability_id, predecessor_revision_id, revision_json, created_at
+          ) VALUES (?, ?, NULL, '{}', ?)`)
+        .run(`${name}-1`, name, at);
+      return {
+        delivery: name === "always" ? "prompt" : "progressive",
+        revision: { capabilityRevisionId: `${name}-1` },
+        effects: [{ kind: "instruction", material: { revision: { revisionId: `file-${name}` } } }],
+      };
+    });
+    database
+      .prepare(`INSERT INTO frozen_turn_plans(
+          plan_id, session_id, turn_id, schema_version, plan_json, canonical_digest, created_at
+        ) VALUES ('plan', 'session', 'turn', 1, ?, ?, ?)`)
+      .run(JSON.stringify({ project: { root: "/work" }, selectedCapabilities: selections }), digest("f"), at);
+    database
+      .prepare(`INSERT INTO foreground_turns(
+          turn_id, session_id, plan_id, status, outcome_id, admitted_at, settled_at
+        ) VALUES ('turn', 'session', 'plan', 'running', NULL, ?, NULL)`)
+      .run(at);
+    database
+      .prepare(`INSERT INTO tool_calls(
+          tool_call_id, session_id, turn_id, tool_name, request_json, response_json, status, created_at,
+          action_sequence
+        ) VALUES ('call', 'session', 'turn', 'skills.load', '{}', ?, 'completed', ?, 1)`)
+      .run(JSON.stringify({ output: { revision: { revisionId: "file-loaded" } } }), at);
+    // Reflection after each turn read the first and the third of these, and was stopped before the second.
+    for (const [index, status] of ["completed", "scheduled", "completed"].entries()) {
+      const turnId = `settled-${String(index + 1)}`;
+      database
+        .prepare(`INSERT INTO frozen_turn_plans(
+            plan_id, session_id, turn_id, schema_version, plan_json, canonical_digest, created_at
+          ) VALUES (?, 'session', ?, 1, '{}', ?, ?)`)
+        .run(`plan-${turnId}`, turnId, digest("f"), at);
+      database
+        .prepare(`INSERT INTO foreground_turns(
+            turn_id, session_id, plan_id, status, outcome_id, admitted_at, settled_at
+          ) VALUES (?, 'session', ?, 'failed', NULL, ?, ?)`)
+        .run(turnId, `plan-${turnId}`, at, at);
+      database
+        .prepare(`INSERT INTO jobs(
+            job_id, kind, payload_json, status, attempt, budget_remaining, created_at, updated_at,
+            operation_id, idempotency_key, not_before
+          ) VALUES (?, 'runtime.reflect_capability', '{}', ?, 0, 0, ?, ?, ?, ?, ?)`)
+        .run(turnId, status, at, at, turnId, `capability-reflection:session:${turnId}`, at);
+    }
+    database.close();
+
+    const store = await createWorkspaceStore(root);
+    expect(await store.operational.triggers.listUnread()).toMatchObject([
+      { sessionId: "session", trigger: "build", outcome: "completed", preview: "It is broken." },
+    ]);
+    expect(await store.capabilities.loadCounts()).toEqual(
+      new Map(["always", "loaded"].map((name) => [name, { turns: 1, lastAt: at }])),
+    );
+    const { reflection } = store.operational;
+    expect(await reflection.get()).toBeUndefined();
+    await reflection.seed(at);
+    expect(await reflection.listTurns({ limit: 10 })).toMatchObject([{ turnId: "settled-2" }]);
+    expect(await reflection.countTurns({})).toBe(1);
+    store.close();
+  });
+  test("removes old trigger runs that had nothing to say, and keeps every other session", async () => {
+    const store = await createWorkspaceStore(await temporary("silent-runs"));
+    const at = "2026-01-01T00:00:00.000Z";
+    const put = async (id: string, trigger: JsonObject | undefined, said: string, updatedAt = at) => {
+      await store.operational.sessions.put({
+        ...session(id),
+        updatedAt,
+        metadata: trigger ? { trigger } : {},
+      });
+      await store.operational.messages.put({
+        messageId: `${id}:assistant`,
+        sessionId: id,
+        role: "assistant",
+        content: said,
+        sensitivity: "normal",
+        createdAt: at,
+        metadata: {},
+      });
+    };
+    await put("silent", { name: "build" }, "[silent]");
+    await put("reported", { name: "build" }, "It is broken.");
+    await put("shared", { name: "build", session: "kept" }, "[silent]");
+    await put("recent", { name: "build" }, "[silent]", "2026-01-09T00:00:00.000Z");
+    await put("mine", undefined, "[silent]");
+    const request = {
+      before: "2026-01-08T00:00:00.000Z",
+      silence: "[silent]",
+      deletedAt: "2026-01-15T00:00:00.000Z",
+    };
+    expect(await store.operational.sessions.deleteSilentRuns(request)).toBe(1);
+    const left = await store.operational.sessions.listRecent({ startedBy: "trigger", limit: 10 });
+    expect(left.map(({ session: { sessionId } }) => sessionId).sort()).toEqual([
+      "recent",
+      "reported",
+      "shared",
+    ]);
+    expect(await store.operational.sessions.deleteSilentRuns(request)).toBe(0);
+    store.close();
+  });
   test("migration 55 removes research state and strips retired reflection payload fields", async () => {
     const root = await temporary("remove-research");
     const { database } = await seedWorkspaceThroughMigration(root, 54);
@@ -2782,7 +2904,7 @@ describe("WorkspaceStore", () => {
     store.close();
     const upgraded = new DatabaseSync(join(root, "database", "noesis.sqlite"), { readOnly: true });
     expect(upgraded.prepare("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
-      version: 66,
+      version: 68,
     });
     expect(upgraded.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(
@@ -2933,7 +3055,7 @@ describe("WorkspaceStore", () => {
     store.close();
     const upgraded = new DatabaseSync(join(root, "database", "noesis.sqlite"));
     expect(upgraded.prepare("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
-      version: 66,
+      version: 68,
     });
     expect(upgraded.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     for (const table of [
@@ -3005,7 +3127,7 @@ describe("WorkspaceStore", () => {
     store.close();
     const upgraded = new DatabaseSync(join(root, "database", "noesis.sqlite"), { readOnly: true });
     expect(upgraded.prepare("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
-      version: 66,
+      version: 68,
     });
     expect(upgraded.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(
@@ -3174,7 +3296,7 @@ describe("WorkspaceStore", () => {
         ),
     ).toThrow(/action sequence is required/iu);
     database.close();
-    expect(versions.at(-1)).toBe(66);
+    expect(versions.at(-1)).toBe(68);
     expect(ownerTable).toBeDefined();
     expect(lineageTrigger).toMatchObject({
       name: "codemode_execution_lineage_immutable",
@@ -3286,6 +3408,8 @@ describe("WorkspaceStore", () => {
     );
     expect(older.records.map(({ jobId }) => jobId)).toEqual(["job-a"]);
     expect(older.exhausted).toBe(true);
+    await store.jobs.cancelUnfinished("fixture.job", "2026-07-26T00:01:00.000Z");
+    expect(await store.jobs.list({ kind: "fixture.job", status: "scheduled", limit: 2 })).toEqual([]);
     store.close();
   });
   test("uses the project expression index for newest reflection scans", async () => {
@@ -3636,10 +3760,9 @@ describe("WorkspaceStore", () => {
     await expect(append("message-notice", "completion")).resolves.toMatchObject({ kind: "completion" });
     const request = {
       sessionId: "session-reminder",
-      turnId: "turn-reminder",
+      consumedBy: { turnId: "turn-reminder", timelineSequence: 3 },
       messageIds: ["message-report", "message-notice"],
       content: "<system-reminder>\nreport\n</system-reminder>",
-      timelineSequence: 3,
       deliveredAt: "2026-01-01T00:00:03.000Z",
     } as const;
     await claim("message-report");
@@ -3649,18 +3772,20 @@ describe("WorkspaceStore", () => {
     );
     expect(await store.operational.messages.listForSession("session-reminder")).toEqual([]);
     await claim("message-notice");
-    await expect(store.operational.subAgents.recordForegroundReminder(request)).resolves.toMatchObject({
-      messageId: "turn-reminder:collaboration:message-report",
-      role: "user",
-      metadata: {
-        turnId: "turn-reminder",
-        deliveryMode: "steer",
-        origin: "collaboration",
-        mailboxMessageIds: ["message-report", "message-notice"],
-      },
-    });
+    await store.operational.subAgents.recordForegroundReminder(request);
     expect(await store.operational.messages.listForSession("session-reminder")).toMatchObject([
-      { content: request.content, timelineSequence: 3 },
+      {
+        messageId: "turn-reminder:collaboration:message-report",
+        role: "user",
+        content: request.content,
+        timelineSequence: 3,
+        metadata: {
+          turnId: "turn-reminder",
+          deliveryMode: "steer",
+          origin: "collaboration",
+          mailboxMessageIds: ["message-report", "message-notice"],
+        },
+      },
     ]);
     for (const messageId of request.messageIds)
       expect(await store.operational.subAgents.getMessage(messageId)).toMatchObject({
@@ -3675,7 +3800,10 @@ describe("WorkspaceStore", () => {
       settledAt: "2026-01-01T00:00:04.000Z",
     });
     await expect(
-      store.operational.subAgents.recordForegroundReminder({ ...request, turnId: "turn-settled" }),
+      store.operational.subAgents.recordForegroundReminder({
+        ...request,
+        consumedBy: { ...request.consumedBy, turnId: "turn-settled" },
+      }),
     ).rejects.toThrow(/is not running/u);
   });
 

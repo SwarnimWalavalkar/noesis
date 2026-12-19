@@ -20,7 +20,7 @@ import {
   sha256,
 } from "@noesis/domain";
 import type { ExactCitation } from "@noesis/intelligence";
-import type { CapabilityLifecycleStore, NoesisWorkspaceStore } from "@noesis/workspace";
+import { type CapabilityLifecycleStore, type NoesisWorkspaceStore, turnStartedBy } from "@noesis/workspace";
 import { z } from "zod";
 import {
   CapabilityConsequenceSchema,
@@ -36,6 +36,7 @@ import {
   capabilityScopeDecision,
   createCapabilityPublisher,
 } from "./capability-publisher.ts";
+import { recordCapabilityOutcomes } from "./capability-outcomes.ts";
 import type { LearningRoleConfiguration, LearningTurnInput } from "./schemas.ts";
 export const CapabilityReflectionProposalSchema = z.strictObject({
   name: z.string().min(1).max(160),
@@ -112,8 +113,6 @@ export const CapabilityReflectionOutputSchema = z.discriminatedUnion("decision",
     ...OutcomeFields,
   }),
 ]);
-/** A revision with this many harmful uses and no helpful use is paused without waiting for the user. */
-const AUTOMATIC_PAUSE_HURT_COUNT = 2;
 export type CapabilityReflectionOutput = Readonly<z.infer<typeof CapabilityReflectionOutputSchema>>;
 export type { CapabilityProgramLibrary } from "./capability-publisher.ts";
 export interface CapabilityLearningTurn {
@@ -368,8 +367,7 @@ async function exchangeReaction(
         message.role === "user" &&
         message.sensitivity === "normal" &&
         message.metadata["turnId"] !== turn.turnId &&
-        message.metadata["origin"] !== "collaboration" &&
-        message.metadata["origin"] !== "trigger" &&
+        turnStartedBy(message) === "user" &&
         message.createdAt > turn.occurredAt,
     )
     .sort(
@@ -391,6 +389,11 @@ function settledTurnMessage(input: CapabilityLearningTurn, reaction: ExchangeRea
         scope: input.turn.scope,
         userMessage: boundedText(input.turn.userMessage, 3000),
       } as const)
+      .addOptional(
+        input.turn.startedBy
+          ? { userMessageIsFrom: `${input.turn.startedBy}, not typed by the user` }
+          : undefined,
+      )
       .addOptional(
         input.turn.assistantMessage
           ? {
@@ -837,8 +840,6 @@ export function createCapabilityLearningModule(
     readonly decision: CapabilityReflectionOutput;
     readonly inUse: readonly { readonly reference: CapabilityRevisionRef }[];
     readonly reaction: ExchangeReaction | undefined;
-    readonly bindingById: ReadonlyMap<string, import("@noesis/domain").CapabilityBinding>;
-    readonly definitionNames: ReadonlyMap<string, string>;
   }): Promise<CapabilityReflectionResult | undefined> => {
     const usedRevisions = new Map(
       request.inUse.map((used) => [used.reference.capabilityId, used.reference] as const),
@@ -859,70 +860,23 @@ export function createCapabilityLearningModule(
           ]
         : []),
     ]);
-    await options.store.recordOutcomes(
-      judged.flatMap((outcome) => {
-        const revision = usedRevisions.get(outcome.capabilityId);
-        if (!revision) return [];
-        return [
-          Object.freeze({
-            outcomeId: nextId("capability_outcome"),
-            capabilityId: outcome.capabilityId,
-            capabilityRevisionId: revision.capabilityRevisionId,
-            sessionId: request.input.turn.sessionId,
-            turnId: request.input.turn.turnId,
-            result: outcome.result,
-            reason: outcome.reason,
-            evidenceRefs,
-            createdAt: now(),
-          }),
-        ];
-      }),
-    );
     // The model is already deciding about this Capability, so leave its lifecycle to that decision.
     const decidedCapabilityId =
       request.decision.decision === "no_change" || request.decision.decision === "create"
         ? undefined
         : request.decision.capabilityId;
-    const hurt = judged.filter(
-      (outcome) => outcome.result === "hurt" && outcome.capabilityId !== decidedCapabilityId,
-    );
-    const records = await options.store.trackRecords(
-      hurt.flatMap((outcome) => {
-        const revision = usedRevisions.get(outcome.capabilityId);
-        return revision ? [revision.capabilityRevisionId] : [];
+    const { paused } = await recordCapabilityOutcomes(
+      { store: options.store, nextId, now },
+      judged.flatMap(({ capabilityId, result, reason }) => {
+        const revision = usedRevisions.get(capabilityId);
+        if (!revision) return [];
+        const { sessionId, turnId } = request.input.turn;
+        const { capabilityRevisionId } = revision;
+        return [{ capabilityId, capabilityRevisionId, sessionId, turnId, result, reason, evidenceRefs }];
       }),
+      decidedCapabilityId,
     );
-    let paused: CapabilityReflectionResult | undefined;
-    for (const outcome of hurt) {
-      const binding = request.bindingById.get(outcome.capabilityId);
-      const revision = usedRevisions.get(outcome.capabilityId);
-      if (!binding || !revision || binding.state !== "active") continue;
-      if (binding.revision.capabilityRevisionId !== revision.capabilityRevisionId) continue;
-      const record = records.get(revision.capabilityRevisionId);
-      if (!record || record.hurt < AUTOMATIC_PAUSE_HURT_COUNT || record.helped > 0) continue;
-      const name = request.definitionNames.get(outcome.capabilityId) ?? outcome.capabilityId;
-      const updated = await options.store.updateBindingWithFeedback({
-        capabilityId: outcome.capabilityId,
-        expectedRevisionNumber: binding.revisionNumber,
-        state: "paused",
-        feedback: Object.freeze({
-          feedbackId: nextId("capability_feedback"),
-          capabilityId: outcome.capabilityId,
-          revision: binding.revision,
-          evidenceRefs,
-          interpretation: `Paused automatically after ${String(record.hurt)} uses that caused problems and none that helped. Latest: ${outcome.reason}`,
-          disposition: "regression" as const,
-          createdAt: now(),
-        }),
-      });
-      if (updated.status === "updated")
-        paused ??= Object.freeze({
-          status: "paused" as const,
-          capabilityId: outcome.capabilityId,
-          message: `Paused "${name}" after ${String(record.hurt)} uses that caused problems`,
-        });
-    }
-    return paused;
+    return paused[0] && Object.freeze({ status: "paused" as const, ...paused[0] });
   };
   const reflect = async (
     input: CapabilityLearningTurn,
@@ -1171,8 +1125,6 @@ export function createCapabilityLearningModule(
       decision,
       inUse,
       reaction,
-      bindingById,
-      definitionNames,
     });
     const proposal =
       decision.decision === "create" || decision.decision === "revise" ? decision.proposal : undefined;

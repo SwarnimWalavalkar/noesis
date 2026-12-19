@@ -38,6 +38,17 @@ const snapshot: LearningAuditSnapshot = Object.freeze({
   projectId: "project-1",
   sessionId: "session-1",
   generatedAt: "2026-08-14T00:00:00.000Z",
+  reflection: Object.freeze({
+    mode: "scheduled",
+    newTurns: 3,
+    nextRun: "2026-08-14T04:00:00.000Z",
+    lastPass: Object.freeze({
+      finishedAt: "2026-08-13T04:00:00.000Z",
+      turns: 12,
+      sessionId: "session-reflect",
+      report: "Merged two Capabilities.",
+    }),
+  }),
   primitives: Object.freeze([
     record({
       id: "capability:adaptation-path",
@@ -321,7 +332,7 @@ function createHarness(focusRecordId?: string) {
       runtime: { inspectLearningAudit: async () => snapshot, manageCapability: unexpectedManagement },
       sessionId: "session-1",
       colorEnabled: false,
-      height: () => 32,
+      height: () => 33,
       requestRender: () => undefined,
       close: () => {
         closes += 1;
@@ -612,7 +623,7 @@ describe("learning audit overlay", () => {
       now: () => NOW,
     });
     await vi.waitFor(() => expect(component.render(110).join("\n")).toContain("No Capabilities yet"));
-    expect(component.render(110).join("\n")).toContain("Ambient reflection is still running.");
+    expect(component.render(110).join("\n")).toContain("Most reflections change nothing.");
   });
   test("manages the live Capability binding from the detail pane", async () => {
     const capability = record({

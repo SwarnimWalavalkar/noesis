@@ -44,6 +44,7 @@ import {
 } from "@noesis/domain";
 import { z } from "zod";
 import { createWorkspaceAuthorityBoundary } from "./authority-state.ts";
+import { createReflectionStateStore } from "./reflection-state.ts";
 import { createTriggerStateStore } from "./trigger-state.ts";
 import { createBackup, inspectWorkspaceIntegrity } from "./backup.ts";
 import { createCapabilityLifecycleStore } from "./capability-lifecycle.ts";
@@ -139,6 +140,7 @@ const SearchSourceScopeSchema = z.enum([
 const VISIBLE_SESSION = `(json_type(sessions.metadata_json, '$.deletedAt') IS NULL
   AND json_extract(sessions.metadata_json, '$.kind') IS NOT 'subagent'
   AND json_extract(sessions.metadata_json, '$.hidden') IS NOT 1)`;
+const TRIGGER_SESSION = `(json_type(sessions.metadata_json, '$.trigger') IS NOT NULL)`;
 const SESSION_HAS_ACTIVITY = `(
   EXISTS(SELECT 1 FROM messages WHERE messages.session_id = sessions.session_id)
   OR EXISTS(SELECT 1 FROM foreground_turns WHERE foreground_turns.session_id = sessions.session_id)
@@ -1299,9 +1301,7 @@ export async function createWorkspaceStore(
       await operational.codeExecutions.interruptRunning(interruptedAt);
       await operational.workflows.interruptRunning(interruptedAt);
       await operational.actionReviews.cancelWaiting(interruptedAt);
-      await operational.actionReviews.deleteOlderThan(
-        new Date(Date.parse(interruptedAt) - ACTION_REVIEW_RETENTION_MS).toISOString(),
-      );
+      await operational.actionReviews.deleteExpired(interruptedAt);
     }
     registerWorkspaceRuntimeInternals(
       workspace,
@@ -2002,6 +2002,31 @@ function createOperationalRepositories(
       const cited = sessionsCitedAsEvidence(empty);
       for (const sessionId of empty) deleteSessionRecord(sessionId, deletedAt, cited);
       return empty.length;
+    });
+  const deleteSilentRuns: OperationalRepositories["sessions"]["deleteSilentRuns"] = async ({
+    before,
+    silence,
+    deletedAt,
+  }) =>
+    database.transaction(() => {
+      const silent = db
+        .prepare(`SELECT session_id FROM sessions
+           WHERE ${VISIBLE_SESSION} AND ${TRIGGER_SESSION}
+             AND json_type(metadata_json, '$.trigger.session') IS NULL
+             AND status != 'running' AND updated_at < ?
+             AND NOT EXISTS(SELECT 1 FROM sessions AS fork WHERE fork.parent_session_id = sessions.session_id
+               AND json_extract(fork.metadata_json, '$.kind') IS NOT 'subagent')
+             AND NOT EXISTS(SELECT 1 FROM unread_results WHERE unread_results.session_id = sessions.session_id)
+             AND NOT EXISTS(SELECT 1 FROM user_intents WHERE user_intents.session_id = sessions.session_id
+               AND (user_intents.source = 'client' OR user_intents.status IN ('pending', 'dispatching')))
+             AND ? = (SELECT trim(messages.content) FROM messages
+               WHERE messages.session_id = sessions.session_id AND messages.role = 'assistant'
+               ORDER BY messages.created_at DESC, messages.rowid DESC LIMIT 1)`)
+        .all(before, silence)
+        .map((row) => requiredString(row, "session_id"));
+      const cited = sessionsCitedAsEvidence(silent);
+      for (const sessionId of silent) deleteSessionRecord(sessionId, deletedAt, cited);
+      return silent.length;
     });
   const moveSessionToProject = async (
     sessionId: string,
@@ -3997,11 +4022,16 @@ function createOperationalRepositories(
       put: putSession,
       list: async () =>
         db.prepare("SELECT * FROM sessions ORDER BY created_at, session_id").all().map(decodeSession),
-      listRecent: async ({ projectRoot, limit }: { readonly projectRoot?: string; readonly limit: number }) =>
+      listRecent: async ({
+        projectRoot,
+        startedBy,
+        limit,
+      }: Parameters<OperationalRepositories["sessions"]["listRecent"]>[0]) =>
         db
           .prepare(`WITH recent AS (
                SELECT * FROM sessions
                WHERE ${projectRoot === undefined ? "? IS NULL" : "project_root = ?"}
+                 ${startedBy === undefined ? "" : `AND ${startedBy === "person" ? "NOT" : ""} ${TRIGGER_SESSION}`}
                  AND ${VISIBLE_SESSION} AND ${SESSION_HAS_ACTIVITY}
                ORDER BY updated_at DESC, session_id
                LIMIT ?
@@ -4040,6 +4070,7 @@ function createOperationalRepositories(
       delete: deleteSession,
       deleteIfEmpty: deleteEmptySession,
       deleteEmpty: deleteEmptySessions,
+      deleteSilentRuns,
       moveToProject: moveSessionToProject,
     }),
     messages: Object.freeze({
@@ -4219,8 +4250,10 @@ function createOperationalRepositories(
              ORDER BY user_decided_at DESC, rowid DESC LIMIT ?`)
           .all(sessionId, limit)
           .map(decodeActionReview),
-      deleteOlderThan: async (reviewedAt: string) => {
-        db.prepare("DELETE FROM action_reviews WHERE reviewed_at < ?").run(reviewedAt);
+      deleteExpired: async (now: string) => {
+        db.prepare("DELETE FROM action_reviews WHERE reviewed_at < ?").run(
+          new Date(Date.parse(now) - ACTION_REVIEW_RETENTION_MS).toISOString(),
+        );
       },
       cancelWaiting: async (cancelledAt: string) => {
         db.prepare(`UPDATE action_reviews SET user_decision = 'cancelled', user_decided_at = ?
@@ -4228,6 +4261,7 @@ function createOperationalRepositories(
       },
     }),
     triggers: createTriggerStateStore(database),
+    reflection: createReflectionStateStore(database),
     codeExecutions: Object.freeze({
       get: async (executionId: string) =>
         decodeOptional(
@@ -4499,15 +4533,18 @@ function createOperationalRepositories(
           const [firstMessageId] = request.messageIds;
           if (firstMessageId === undefined) throw new Error("A foreground reminder needs mailbox messages");
           if (!request.content.trim()) throw new Error("A foreground reminder must not be empty");
-          const target = db
-            .prepare("SELECT session_id, status FROM foreground_turns WHERE turn_id = ?")
-            .get(request.turnId);
-          if (target === undefined || requiredString(target, "session_id") !== request.sessionId)
-            throw new Error(
-              `Foreground turn ${request.turnId} does not belong to session ${request.sessionId}`,
-            );
-          if (requiredString(target, "status") !== "running")
-            throw new Error(`Foreground turn ${request.turnId} is not running`);
+          const { consumedBy } = request;
+          if (consumedBy) {
+            const target = db
+              .prepare("SELECT session_id, status FROM foreground_turns WHERE turn_id = ?")
+              .get(consumedBy.turnId);
+            if (target === undefined || requiredString(target, "session_id") !== request.sessionId)
+              throw new Error(
+                `Foreground turn ${consumedBy.turnId} does not belong to session ${request.sessionId}`,
+              );
+            if (requiredString(target, "status") !== "running")
+              throw new Error(`Foreground turn ${consumedBy.turnId} is not running`);
+          }
           for (const messageId of request.messageIds) {
             const current = decodeOptional(
               db.prepare("SELECT * FROM agent_messages WHERE message_id = ?").get(messageId),
@@ -4521,9 +4558,9 @@ function createOperationalRepositories(
             )
               throw new Error(`Agent message ${messageId} is not claimed for session ${request.sessionId}`);
           }
-          const messageId = `${request.turnId}:collaboration:${firstMessageId}`;
+          const messageId = `${consumedBy?.turnId ?? "session"}:collaboration:${firstMessageId}`;
           const metadata = Object.freeze({
-            turnId: request.turnId,
+            ...(consumedBy && { turnId: consumedBy.turnId }),
             deliveryMode: "steer",
             origin: "collaboration",
             mailboxMessageIds: [...request.messageIds],
@@ -4536,7 +4573,8 @@ function createOperationalRepositories(
             request.deliveredAt,
             JSON.stringify(metadata),
           );
-          registerTurnTimelineEntry(request.turnId, request.timelineSequence, "message", messageId);
+          if (consumedBy)
+            registerTurnTimelineEntry(consumedBy.turnId, consumedBy.timelineSequence, "message", messageId);
           recordActivity(systemActor, "message.append", "message", messageId);
           for (const mailboxMessageId of request.messageIds) {
             const updated = db
@@ -4547,16 +4585,6 @@ function createOperationalRepositories(
               throw new Error(`Agent message ${mailboxMessageId} changed during reminder delivery`);
             recordActivity(systemActor, "agent_message.delivered", "agent_message", mailboxMessageId);
           }
-          return Object.freeze({
-            messageId,
-            sessionId: request.sessionId,
-            role: "user" as const,
-            content: request.content,
-            sensitivity: "normal" as const,
-            createdAt: request.deliveredAt,
-            metadata,
-            timelineSequence: request.timelineSequence,
-          });
         }),
       listMessages: async (agentId: string) =>
         db

@@ -43,6 +43,7 @@ import { findServer, serve, serversAreSupported, serverStatus, startServer, stop
 import { resolveListenAddress, serverUrl } from "./server-address.ts";
 import { createServerTokens } from "./server-tokens.ts";
 import { prepareNoesisBuiltInSkills } from "./noesis-skill.ts";
+import { readReflectionStatus } from "./reflection.ts";
 import { checkForUpdate, NOESIS_VERSION, updateNoesis } from "./update.ts";
 import { type CliInput, parseArgs } from "./cli-args.ts";
 import { computeLearningReport, formatLearningReport } from "./learning-report.ts";
@@ -58,6 +59,7 @@ Usage:
   noesis server token [--new] [--home PATH]
   noesis server login URL [--home PATH]
   noesis triggers|pause|resume [--server URL] [--home PATH]
+  noesis reflect [--dry-run [--since DATE]] [--server URL] [--home PATH]
   noesis onboard [--home PATH]
   noesis inspect|rebuild [--home PATH] [agent options]
   noesis config init [--home PATH]
@@ -102,6 +104,12 @@ Triggers:
   noesis pause                 Stop everything triggers started, and start nothing more
   noesis resume                Let triggers run again
   Triggers run while the server does.
+
+Reflection:
+  noesis reflect               Look for lessons in the turns since the last reflection, now. It also
+                               runs once a day, as its file triggers/reflect.md in the home says
+  noesis reflect --dry-run     Carry out none of its decisions. Print them next to what reflection after
+                               each turn recorded for the same turns. --since DATE chooses the turns
 
 Other devices:
   noesis config set --listen HOST:PORT   Also serve your other devices, from the next server start on.
@@ -522,6 +530,39 @@ async function runTriggers(input: CliInput, notes: ClientNotes): Promise<void> {
     await close();
   }
 }
+const DRY_RUN_POLL_MS = 1_000;
+/** Runs `noesis reflect`. Only a dry run is waited for, because its result is what it prints. */
+async function runReflect(input: CliInput, notes: ClientNotes): Promise<void> {
+  const { port, close, attached } = await openPort(input, notes);
+  try {
+    if (!input.dryRun && !attached)
+      throw new Error("A pass needs a server to run in. Start noesis and use /reflect there.");
+    const started = await port.reflect(
+      input.dryRun ? { dryRun: input.since === undefined ? {} : { since: input.since } } : {},
+    );
+    if (started.status === "nothing_new") {
+      console.log("There is nothing new to reflect on.");
+      return;
+    }
+    const { sessionId, turns } = started;
+    console.error(
+      `Reflecting on ${String(turns)} ${turns === 1 ? "turn" : "turns"}. Watch it with \`noesis --resume ${sessionId}\`.`,
+    );
+    if (!input.dryRun) return;
+    // An agent of the pass may have ended just now, and its result starts another turn. So it counts
+    // as over when it is twice in a row.
+    let over = 0;
+    let comparison: string | undefined;
+    while (over < 2) {
+      await delay(DRY_RUN_POLL_MS);
+      comparison = await port.compareReflection(sessionId);
+      over = comparison === undefined ? 0 : over + 1;
+    }
+    console.log(comparison);
+  } finally {
+    await close();
+  }
+}
 /** The exit code a shell gives a program that lost the reader of its output. */
 const BROKEN_PIPE_EXIT_CODE = 141;
 const INTERRUPTING_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
@@ -661,14 +702,17 @@ async function main(): Promise<void> {
     return;
   }
   if (input.command === "learning") {
+    const { reflection } = await resolveNoesisConfig({ home: input.home, cli: {} });
     const workspace = await createWorkspaceStore(input.home);
     try {
+      const status = await readReflectionStatus(workspace, input.home, reflection.mode, new Date());
       console.log(
         formatLearningReport(
           await computeLearningReport(
             workspace,
             input.sinceDays === undefined ? {} : { sinceDays: input.sinceDays },
           ),
+          status,
         ),
       );
     } finally {
@@ -690,6 +734,10 @@ async function main(): Promise<void> {
   }
   if (["triggers", "pause", "resume"].includes(input.command)) {
     await runTriggers(input, { startupNote, updateNotice });
+    return;
+  }
+  if (input.command === "reflect") {
+    await runReflect(input, { startupNote, updateNotice });
     return;
   }
   const configExists = await hasConfig(input.home);

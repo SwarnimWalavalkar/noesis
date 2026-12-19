@@ -1,6 +1,6 @@
 # Learning system audit and redesign
 
-Status: in progress on branch `learning-redesign`. See "Implementation status" at the end.
+Status: replaced for the default `scheduled` mode on 2026-12-20 by section 7 of [Noesis as a persistent agent](noesis-persistent-agent-server.md#7-scheduled-reflection). The reflection after each turn and the session review described here remain behind `reflection.mode: "per-turn"` until a comparison has shown that the scheduled pass replaces them. Capability folders, track records, and delivery as skills are unchanged. See "Implementation status" at the end.
 
 ## Summary
 

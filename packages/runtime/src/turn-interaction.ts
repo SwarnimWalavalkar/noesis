@@ -189,9 +189,10 @@ export interface TurnInteractionController {
   readonly withdraw: (sessionId: string, intentId: string) => Promise<void>;
   /**
    * Ask an idle session to drain pending collaboration reminders. A queue paused by interrupt,
-   * failure, or recovery stays paused; its reminders join the next turn the user starts.
+   * failure, or recovery stays paused and returns false; its reminders join the next turn the user
+   * starts.
    */
-  readonly wake: (sessionId: string) => void;
+  readonly wake: (sessionId: string) => boolean;
   /**
    * Keeps the queue from starting a turn until every hold on it is released. A hold belongs to an
    * operation and is never recorded as a pause, so it cannot outlive what it was taken for.
@@ -1211,10 +1212,11 @@ export function createTurnInteractionController(
       throw error;
     }
   };
-  const wake = (sessionId: string): void => {
-    if (closed) return;
+  const wake = (sessionId: string): boolean => {
     const state = stateFor(sessionId);
+    if (closed || state.queuePaused) return false;
     scheduleDrain(sessionId, state, state.thinkingLevel);
+    return true;
   };
   return Object.freeze({ inspect, dispatch, withdraw, hold, wake, close });
 }

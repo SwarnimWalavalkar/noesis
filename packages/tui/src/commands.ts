@@ -64,6 +64,7 @@ export const HELP_LINES = [
   "/refine [REQUEST] improves a lasting Noesis behavior · /mcp manages MCP servers",
   "/skill NAME inspects a skill · /skill:NAME [instructions] runs one that shares a command's name",
   "/program MODE NAME · /run ID",
+  "/reflect looks for lessons in the turns since the last reflection",
   "/triggers lists what runs on a schedule · /pause stops all of it · /unpause lets it go on",
   "/resume · /fork · /compact [FOCUS] · /steer [MESSAGE] · /queue resume",
   "enter queues while busy · alt+↑ edits the newest queued · esc esc interrupts",
@@ -520,10 +521,7 @@ export async function runSlashCommand(text: string, context: SlashCommandContext
     }
     const pages = paginateInspectorText(
       `Learning activity · ${String(inspection.activity.length)}`,
-      [
-        ...inspection.activity.map(learningActivityLine),
-        "Noesis reflects after each turn; most turns change nothing.",
-      ].join("\n\n"),
+      [...inspection.activity.map(learningActivityLine), "Most reflections change nothing."].join("\n\n"),
     );
     for (const page of pages) publishInspector(page);
     return true;
@@ -546,6 +544,20 @@ export async function runSlashCommand(text: string, context: SlashCommandContext
     await context.prepareTrailSelection?.(trail.trailId);
     dispatch({ type: "trail-selected", trail });
     dispatch({ type: "transcript-hydrated", trailId: trail.trailId, transcript });
+    requestRender();
+    return true;
+  }
+
+  if (command === "/reflect") {
+    const started = await runtime.reflect();
+    dispatch({
+      type: "notification-shown",
+      text:
+        started.status === "nothing_new"
+          ? "There is nothing new to reflect on"
+          : `Reflecting on ${String(started.turns)} ${started.turns === 1 ? "turn" : "turns"} · /triggers opens its session`,
+      tone: "success",
+    });
     requestRender();
     return true;
   }

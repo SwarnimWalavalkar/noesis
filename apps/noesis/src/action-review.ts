@@ -5,7 +5,12 @@ import type { AgentMessage } from "@noesis/agent-types";
 import { createConditionalObject, isJsonObject, type JsonObject } from "@noesis/domain";
 import type { ActionApprovalRequest, RequestOrigin } from "@noesis/protocol";
 import { createRedactor, type ClientRequestStore } from "@noesis/runtime";
-import type { ToolAction, ToolActionDecision, ToolActionReview } from "@noesis/tools";
+import {
+  type ToolAction,
+  type ToolActionDecision,
+  type ToolActionReview,
+  writtenFileContent,
+} from "@noesis/tools";
 import type { ActionReviewRecord, NoesisWorkspaceStore } from "@noesis/workspace";
 import { z } from "zod";
 
@@ -62,6 +67,16 @@ export interface ReviewedAgent {
   readonly origin: Required<RequestOrigin>;
   readonly subAgentId?: string;
   readonly project: string;
+  /** Set when a flagged action is turned down at once, with this message, instead of asking the user. */
+  readonly refuseFlagged?: string;
+  /** Set when the built-in trigger started this work as a reflection pass, as its inbox item says. */
+  readonly reflectionPass?: boolean;
+}
+
+/** A trigger's prompt is text of a file that the agent may have written, so it is not the user's word. */
+export interface Instruction {
+  readonly from: "user" | "trigger_file";
+  readonly text: string;
 }
 
 export interface ActionReviewOptions {
@@ -73,9 +88,18 @@ export interface ActionReviewOptions {
     messages: readonly AgentMessage[],
     signal: AbortSignal,
   ) => Promise<{ readonly model: string; readonly verdict: Promise<ReviewVerdict> }>;
-  /** The user's own words behind the turn. */
-  readonly instruction: (origin: Required<RequestOrigin>) => Promise<string>;
+  /** What the turn works on, with who said it. */
+  readonly instruction: (origin: Required<RequestOrigin>) => Promise<readonly Instruction[]>;
   readonly approve: ClientRequestStore["ask"]["approveAction"];
+  /** Told about each flagged action, and again once an action that waited does not wait any more. */
+  readonly onFlagged: (
+    agent: ReviewedAgent,
+    action: {
+      readonly tool: string;
+      readonly reason: string;
+      readonly state: "refused" | "waiting" | "over";
+    },
+  ) => Promise<void>;
   readonly records: NoesisWorkspaceStore["operational"]["actionReviews"];
   /** Takes known secrets out of text before it is recorded. */
   readonly redact: (text: string) => Promise<string>;
@@ -186,6 +210,19 @@ async function fixedRule(home: string, project: string, action: ToolAction): Pro
   return undefined;
 }
 
+/** The whole trigger file that a write would leave, because an edit shows only a part of the prompt. */
+async function writtenTriggerFile(
+  home: string,
+  project: string,
+  { tool, input }: ToolAction,
+): Promise<string | undefined> {
+  if (tool !== "files.write" || !isJsonObject(input) || typeof input["path"] !== "string") return undefined;
+  const path = await writtenLocation(resolve(project, input["path"]));
+  if (dirname(path) !== (await writtenLocation(join(home, "triggers")))) return undefined;
+  // An edit that does not fit the file fails when it runs, and changes nothing.
+  return await writtenFileContent(path, input).catch(() => undefined);
+}
+
 function workingDirectory(project: string, action: ToolAction): string {
   const { input } = action;
   return isJsonObject(input) && typeof input["cwd"] === "string" ? resolve(project, input["cwd"]) : project;
@@ -226,12 +263,14 @@ export function createActionReviews(options: ActionReviewOptions) {
         .finish();
     const rule = await fixedRule(options.home, agent.project, action);
     if (rule !== undefined) return byNoesis(rule);
+    const triggerFile = await writtenTriggerFile(options.home, agent.project, action);
     const described = JSON.stringify({
       tool: action.tool,
       project: agent.project,
       workingDirectory: workingDirectory(agent.project, action),
       arguments: action.input,
       ...(action.program ? { savedCode: action.program.source } : undefined),
+      ...(triggerFile === undefined ? undefined : { resultingTriggerFile: triggerFile }),
     });
     if (described.length > ACTION_CHARACTERS)
       return byNoesis(
@@ -249,7 +288,13 @@ export function createActionReviews(options: ActionReviewOptions) {
         agent.origin.sessionId,
         [
           message("review_rules", rules),
-          message("instruction", cutMiddle(instruction, INSTRUCTION_CHARACTERS)),
+          ...(agent.reflectionPass ? [message("turn", JSON.stringify({ kind: "reflection_pass" }))] : []),
+          message(
+            "instruction",
+            asLines(
+              instruction.map(({ from, text }) => ({ from, text: cutMiddle(text, INSTRUCTION_CHARACTERS) })),
+            ),
+          ),
           message(
             "denied_actions",
             asLines(
@@ -371,7 +416,21 @@ export function createActionReviews(options: ActionReviewOptions) {
           .finish();
         await options.records.record(record);
         if (record.verdict === "allow") return { allowed: true };
-        const decision = await askUser(agent, action, record);
+        const { tool, reason } = record;
+        if (agent.refuseFlagged !== undefined) {
+          await options.records.decide(record.reviewId, {
+            decision: "cancelled",
+            decidedAt: new Date().toISOString(),
+            reason: agent.refuseFlagged,
+          });
+          entry.decision = "did not run";
+          await options.onFlagged(agent, { tool, reason, state: "refused" });
+          return { allowed: false, message: `${agent.refuseFlagged} The reason it was flagged: ${reason}` };
+        }
+        await options.onFlagged(agent, { tool, reason, state: "waiting" });
+        const decision = await askUser(agent, action, record).finally(
+          async () => await options.onFlagged(agent, { tool, reason, state: "over" }),
+        );
         entry.decision = decision.allowed ? "approved" : "did not run";
         return decision;
       } finally {

@@ -8,8 +8,8 @@ Noesis follows one broad loop, but it does not force every session through every
 2. Think together when the problem is unclear. Act directly when the request is clear.
 3. Return something useful now, such as an artifact, decision, explanation, sharper question, or program.
 4. Settle a durable turn trace with the messages, actions, outcome, and exact revisions involved.
-5. Reflect on that trace without interrupting the conversation.
-6. Record `no_change`, or create, revise, pause, restore, or retarget one exact Capability.
+5. Reflect on all turns since the last reflection, once a day, without interrupting the conversation.
+6. Change nothing, or create, revise, pause, restore, or retarget exact Capabilities.
 7. Activate ordinary Capability revisions immediately. A revision contributes its instructions and may attach one exact saved Program revision.
 8. Pause only credential export, recovery or audit control, and irreversible external actions without foreground user intent for an explicit decision.
 9. Select globally eligible Capabilities by semantic relevance on later turns, unless the user has made one always active. Keep every reason and exact revision inspectable.
@@ -18,7 +18,7 @@ The current interaction must be useful on its own. Development over time is an a
 
 An explicit project change does not wait for this loop. Noesis may publish and use a project or global Program in script or workflow mode at once through `execute`. Reflection may later consolidate its lessons into a Capability.
 
-Deliberate self-improvement does not wait for the ambient loop either. While working with the user, the foreground agent can inspect current Capabilities, gather evidence, and author one complete create, revise, pause, restore, or binding-change decision. Protected code supplies the admitted turn and evidence, records exact immutable materials, checks the expected binding, and applies the same gate used by ambient reflection. It does not make a second model call to reinterpret the foreground decision. The resulting revision is eligible from a later frozen turn.
+Deliberate self-improvement does not wait for the daily reflection either. While working with the user, the foreground agent can inspect current Capabilities, gather evidence, and author one complete create, revise, pause, restore, or binding-change decision. Protected code supplies the admitted turn and evidence, records exact immutable materials, checks the expected binding, and applies the same gate that reflection uses. It does not make a second model call to reinterpret the foreground decision. The resulting revision is eligible from a later frozen turn.
 
 ## How Noesis works with the user
 
@@ -94,7 +94,11 @@ The reflector or the user may choose project or session scope. The user may also
 
 ### Quiet, not compulsory
 
-Reflection runs automatically on every settled foreground turn once the user has reacted to it, by replying or by leaving the session idle. A turn that failed before the model produced any output is skipped, because it shows nothing about behavior. It should stay quiet and accept `no_change` as a normal result. `/learning` shows how each Capability has done in the turns that used it. The user should not have to run learning commands or manage an experiment pipeline.
+Reflection runs by itself once a day. One pass reads every turn since the last pass, in all projects, with the user's corrections and with what the user did afterwards. Because it sees many turns together, it notices what one turn cannot show: the same correction in several sessions, two Capabilities that overlap, a command that keeps failing, or a trigger whose results nobody reads. It judges with hindsight whether each Capability helped.
+
+Changing nothing is a normal result, and such a pass says nothing. A pass that changed something leaves a notice and a short report in its own session, with what it changed, why, and how to take it back. The user should not have to run learning commands or manage an experiment pipeline. Who does not want to wait can use `/reflect` for a pass now, or tell Noesis to remember something on the spot. The schedule is an ordinary trigger file that the user can change or turn off.
+
+`/learning` shows how each Capability has done in the turns that used it, when the last pass ran, and when the next one is due.
 
 The user may nevertheless ask Noesis to improve itself explicitly, or invoke `/refine`. Both load the built-in `noesis` skill, which progressively explains how to choose a lasting form, inspect current state, and publish an exact Capability decision. Program authoring guidance lives in the separate `execute` skill. This guidance is not repeated in the default system prompt.
 
@@ -121,11 +125,13 @@ What gets flagged is up to the user. The rules are a short text in `review-rules
 
 Noesis can act on a schedule while the user does something else. The user asks for it in their own words, and Noesis writes a trigger: one Markdown file with a schedule and a prompt. The file is the whole trigger. The user can read it, change it, or delete it like any other file.
 
-A triggered turn is an ordinary turn. It has the same permissions and the same action review, with the file's prompt as the instruction. An action that needs the user waits until they come back. Turns the user starts never wait for triggered ones.
+A triggered turn is an ordinary turn. It has the same permissions and the same action review, with the file's prompt as the instruction. The reviewer is told that this prompt comes from a file, which the agent may have written, and not from the user. An action that needs the user waits until they come back. Turns the user starts never wait for triggered ones.
 
-The result stays in the session of the run. Open clients show one line when a run has something to say, fails, or needs approval, and the list of sessions marks results nobody has read. A run with nothing worth telling says nothing. The transcript marks a turn that a trigger started.
+The result stays in the session of the run. Open clients show one line when a run has something to say, fails, or needs approval, and the list of sessions marks results nobody has read. A message that a run sends to another conversation appears there at once, marked as unread, and starts no turn. A run with nothing worth telling says nothing. The transcript marks a turn that a trigger started.
 
-The user can always see what is scheduled, when it runs next, and how it last went. One command stops all of it, also what is running now, until the user lets it go on. Every client shows that it is stopped. The same happens when this work spends more than its hourly limit. Runs that were missed are not made up for.
+The user can always see what is scheduled, when it runs next, and how it last went. One command stops all of it, also what is running now, until the user lets it go on. Every client shows that it is stopped. The same happens when this work spends more than its hourly limit. Runs that were missed are not made up for, except a missed reflection.
+
+The same limits and the same stop hold for everything a person did not start: a triggered turn, the agents it uses, and a turn that another session's message woke. `noesis --continue` and the list of sessions show the sessions the user started. Those of triggers are in a list of their own. A run that had nothing to say is removed after a week.
 
 [Run work on a schedule](configuration.md#run-work-on-a-schedule) has the file format and the limits.
 
@@ -148,7 +154,7 @@ The main interaction remains conversational. A user can ask, "Why did you work w
 
 `/learning` opens an interactive explorer built with the same terminal components as the rest of Noesis. Wide terminals show the activity list and selected record together. Narrow terminals open the selected record as a separate view.
 
-The default filter shows active and recently revised Capabilities, protected decisions, feedback, and failures. Routine `no_change` reflections appear as a bounded summary. Failed reflections remain in an expandable section.
+The top line says when the last reflection ran, what it read, and when the next one is due. The default filter shows active and recently revised Capabilities, protected decisions, feedback, and failures. Routine `no_change` reflections appear as a bounded summary. Failed reflections remain in an expandable section.
 
 Each Capability shows the path of its editable file, its guidance, any attached Program and its script or workflow mode, and its track record in turns that used it. The detail pane opens the exact file revision or saved definition behind each effect. It also shows the decision, applicability, binding, revision history, cited evidence, considered inputs, feedback, and related records.
 
@@ -158,7 +164,7 @@ The `/learning` interface renders a read model. It never becomes a second author
 
 Challenging a lesson does not erase history. Noesis records the correction and may narrow or retire the current revision. It keeps the evidence behind the earlier behavior. A revert restores the prior complete version instead of rebuilding it from files that may have changed.
 
-Ambient reflection or the foreground agent may activate an ordinary exact Capability revision immediately. Both use the same publisher, evidence rules, immutable revision format, compare-and-swap binding, and protected consequence gate. The user can inspect its effects, pause it, retarget it, revise it, or restore it from `/learning`.
+Reflection or the foreground agent may activate an ordinary exact Capability revision immediately. Both use the same publisher, evidence rules, immutable revision format, compare-and-swap binding, and protected consequence gate. The user can inspect its effects, pause it, retarget it, revise it, or restore it from `/learning`.
 
 Subagents may investigate or critique a possible refinement, but they cannot publish it. The foreground agent retains the richer user collaboration context and makes the final semantic decision.
 
@@ -186,9 +192,9 @@ A later problem can recall the principle and its concrete example. Contrary evid
 
 ### Repeated friction becomes a Capability
 
-Across related sessions, the user corrects Noesis about the same behavior more than once. Quiet reflection connects the correction to exact evidence and creates or revises a Capability with a clear future use.
+Across related sessions, the user corrects Noesis about the same behavior more than once. The next reflection reads those sessions together, connects the correction to the exact turns, and creates or revises a Capability with a clear future use.
 
-The ordinary revision becomes active immediately and a compact TUI notification makes that visible without adding a transcript message. Later turns use the exact recorded revision when it is relevant. The user can also make it always active.
+The ordinary revision becomes active immediately, and a notice leads to the report of the pass. Later turns use the exact recorded revision when it is relevant. The user can also make it always active.
 
 The user can ask why the Capability changed, inspect the evidence and reasoning, change its scope or selection mode, pause it, give feedback, or restore a prior revision. That feedback can produce another revision immediately.
 
@@ -196,7 +202,7 @@ The user can ask why the Capability changed, inspect the evidence and reasoning,
 
 The user asks Noesis to preserve a method they just developed, or uses `/refine` with a concrete request. Noesis loads its built-in self-knowledge, inspects overlapping Capabilities and exact predecessor material, and gathers relevant evidence during the same foreground execution.
 
-If a lasting ability is justified, the foreground agent authors the complete Capability and exact effects itself. The runtime validates and publishes that decision without a separate reflector pass. If a reusable Program is part of the ability, Noesis first saves and verifies the ordinary Program in the appropriate mode, then attaches its immutable revision. The final response reports the authoritative publication result. Ambient reflection later observes that recorded action and should normally avoid duplicating it.
+If a lasting ability is justified, the foreground agent authors the complete Capability and exact effects itself. The runtime validates and publishes that decision without a separate reflector pass. If a reusable Program is part of the ability, Noesis first saves and verifies the ordinary Program in the appropriate mode, then attaches its immutable revision. The final response reports the authoritative publication result. A later reflection sees that recorded action and should normally avoid duplicating it.
 
 ### Clear execution remains simple
 
@@ -228,7 +234,7 @@ When a program has a clear use in the project, the user or the agent may save it
 
 Skills provide portable instructions. Their compact metadata is visible at turn start; the model loads the selected frozen body through `execute` and `tools.skills.load({ name })`. Skills do not install executable access.
 
-Ambient reflection receives a separate model-visible surface for the settled turn. It can tell that a selected skill began as metadata and whether `skills.load` exposed its body later. Predecessor bytes supplied for authoring do not count as foreground exposure.
+Reflection can tell which Capabilities a turn had in full and which it only saw by name, because Noesis records each time a Capability's guidance is loaded into a turn.
 
 Scripts and workflows remain editable files. Once published, they are available through `execute` with the current catalog, Broker, and permissions. Each run records the exact immutable revision it used.
 

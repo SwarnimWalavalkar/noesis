@@ -7,7 +7,7 @@ For current behavior, start with [the product documentation](../docs/README.md),
 ## Active implementation plans
 
 - [Persistent agent with separate server and clients](noesis-persistent-agent-server.md) — approved 2026-12-19, being built in phases; trigger files (cron, webhooks), a general inbox, a client contract outside the TUI, a reviewing model for actions, and scheduled reflection in place of per-turn reflection.
-- [Learning system audit and redesign](noesis-learning-redesign.md) — active; exchange-based reflection, Capabilities listed as skills, track records, one Markdown file per Capability, and one learning system with the older pipelines removed.
+- [Learning system audit and redesign](noesis-learning-redesign.md) — reflection replaced by the scheduled pass of the plan above, the rest active; exchange-based reflection, Capabilities listed as skills, track records, one Markdown file per Capability, and one learning system with the older pipelines removed.
 - [Agent-managed configuration](noesis-agent-configuration.md) — active; `config.*` and `providers.*` tools, the shared TUI elicitation bridge, and retired config sections.
 - [Subagent strip and child transcript views](noesis-subagent-views.md) — active; collapsible running-agent strip, inline agent cards, and read-only child views rendered by the main transcript.
 - [Subagent reminders, wake-ups, and value joins](noesis-subagent-reminders-and-joins.md) — active; completion notices, system-reminder delivery, idle wake-ups, and value-only `agents.wait`.

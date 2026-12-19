@@ -614,6 +614,13 @@ function applyExactReplacements(
     );
   return Object.freeze({ content: updated, replacements: ordered.length });
 }
+/** The whole text that a `files.write` call would leave in the file at `path`. */
+export async function writtenFileContent(path: string, input: unknown): Promise<string> {
+  const write = LOCAL_WORK_TOOL_CONTRACTS.write.inputSchema.parse(input);
+  return write.mode === "replace"
+    ? applyExactReplacements(await readFile(path, "utf8"), write.edits).content
+    : write.content;
+}
 async function readBoundedResponseBody(response: Response): Promise<{
   readonly body: string;
   readonly truncated: boolean;
