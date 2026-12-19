@@ -1,5 +1,5 @@
+import type { McpServerDetail, McpServerSummary } from "@noesis/protocol";
 import { createConditionalObject } from "@noesis/domain";
-import type { TuiMcpServerDetail, TuiMcpServerSummary } from "./runtime-port.ts";
 import { ANSI, safeTerminalText } from "./theme.ts";
 export interface McpCapabilityItem {
   readonly id: string;
@@ -21,21 +21,21 @@ export function safeMcpLines(lines: readonly string[]): readonly string[] {
 export function safeMcpScalar(text: string): string {
   return safeTerminalText(text).replaceAll("\t", " ").replaceAll("\n", " ");
 }
-export function mcpStatusGlyph(status: TuiMcpServerSummary["status"]): string {
+export function mcpStatusGlyph(status: McpServerSummary["status"]): string {
   if (status === "connected") return "●";
   if (status === "connecting") return "◐";
   if (status === "auth_required") return "!";
   if (status === "failed") return "×";
   return "○";
 }
-export function mcpStatusColor(status: TuiMcpServerSummary["status"]): string {
+export function mcpStatusColor(status: McpServerSummary["status"]): string {
   if (status === "connected") return ANSI.green;
   if (status === "connecting") return ANSI.cyan;
   if (status === "auth_required") return ANSI.yellow;
   if (status === "failed") return ANSI.red;
   return ANSI.dim;
 }
-export function mcpServerIdentity(server: Pick<TuiMcpServerSummary, "scope" | "name">): string {
+export function mcpServerIdentity(server: Pick<McpServerSummary, "scope" | "name">): string {
   return `${server.scope}:${server.name}`;
 }
 export function parseMcpArguments(value: string):
@@ -82,7 +82,7 @@ export async function waitForMcpMutationSettlement(
   ]);
   if (timer) clearTimeout(timer);
 }
-export function mcpToolItems(detail: TuiMcpServerDetail): readonly McpCapabilityItem[] {
+export function mcpToolItems(detail: McpServerDetail): readonly McpCapabilityItem[] {
   // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
   return detail.tools.map((tool) =>
     createConditionalObject({
@@ -101,7 +101,7 @@ export function mcpToolItems(detail: TuiMcpServerDetail): readonly McpCapability
       .finish(),
   );
 }
-export function mcpPromptItems(detail: TuiMcpServerDetail): readonly McpCapabilityItem[] {
+export function mcpPromptItems(detail: McpServerDetail): readonly McpCapabilityItem[] {
   // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
   return detail.prompts.map((prompt) =>
     createConditionalObject({
@@ -122,7 +122,7 @@ export function mcpPromptItems(detail: TuiMcpServerDetail): readonly McpCapabili
       .finish(),
   );
 }
-export function mcpResourceItems(detail: TuiMcpServerDetail): readonly McpCapabilityItem[] {
+export function mcpResourceItems(detail: McpServerDetail): readonly McpCapabilityItem[] {
   // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
   return detail.resources.map((resource) =>
     createConditionalObject({
@@ -140,7 +140,7 @@ export function mcpResourceItems(detail: TuiMcpServerDetail): readonly McpCapabi
       .finish(),
   );
 }
-export function mcpTemplateItems(detail: TuiMcpServerDetail): readonly McpCapabilityItem[] {
+export function mcpTemplateItems(detail: McpServerDetail): readonly McpCapabilityItem[] {
   // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
   return detail.resourceTemplates.map((template) =>
     createConditionalObject({
@@ -158,7 +158,7 @@ export function mcpTemplateItems(detail: TuiMcpServerDetail): readonly McpCapabi
       .finish(),
   );
 }
-export function mcpConnectionLines(detail: TuiMcpServerDetail): readonly string[] {
+export function mcpConnectionLines(detail: McpServerDetail): readonly string[] {
   const common = [
     `Name · ${detail.name}`,
     `Scope · ${detail.scope}`,
@@ -185,15 +185,15 @@ export function mcpConnectionLines(detail: TuiMcpServerDetail): readonly string[
         ];
   return safeMcpLines(lines);
 }
-export function mcpOAuthActionsAvailable(detail: TuiMcpServerDetail, mutationsEnabled: boolean): boolean {
+export function mcpOAuthActionsAvailable(detail: McpServerDetail, mutationsEnabled: boolean): boolean {
   return mutationsEnabled && !detail.shadowed && detail.config.type === "remote" && detail.config.oauth;
 }
-export function mcpLiveActionsAvailable(detail: TuiMcpServerDetail, mutationsEnabled: boolean): boolean {
+export function mcpLiveActionsAvailable(detail: McpServerDetail, mutationsEnabled: boolean): boolean {
   return mutationsEnabled && !detail.shadowed && detail.enabled;
 }
 export function mcpManagerHint(input: {
   readonly screenKind: "list" | "server" | "collection" | "text" | "input" | "choice" | "confirm";
-  readonly detail?: TuiMcpServerDetail;
+  readonly detail?: McpServerDetail;
   readonly mutationsEnabled: boolean;
   readonly busy: boolean;
   readonly cancellable: boolean;
@@ -218,7 +218,7 @@ export function mcpManagerHint(input: {
   return "enter / y confirm · esc / n cancel";
 }
 export function mcpServerOptions(
-  detail: TuiMcpServerDetail,
+  detail: McpServerDetail,
   mutationsEnabled = true,
 ): readonly McpCapabilityItem[] {
   const oauthActionsAvailable = mcpOAuthActionsAvailable(detail, mutationsEnabled);

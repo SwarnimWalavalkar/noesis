@@ -1,9 +1,9 @@
+import type { ModelRoute } from "@noesis/protocol";
 import type { AgentContextInspection, FrozenTurnPlan } from "@noesis/agent-types";
 import { ThinkingLevelSchema, type ResolvedNoesisConfig } from "@noesis/config";
 import { createConditionalObject } from "@noesis/domain";
 import { defineTool, type ToolDefinition } from "@noesis/tools";
 import { supportedThinkingLevels } from "./config-tools.ts";
-import type { TuiModelRoute } from "@noesis/tui";
 import type { ContextCheckpointRecord, SessionRecord } from "@noesis/workspace";
 import { z } from "zod";
 
@@ -20,7 +20,7 @@ export interface SessionPort {
     change: { readonly title?: string; readonly thinkingLevel?: FrozenTurnPlan["thinkingLevel"] },
   ) => Promise<void>;
   /** The model catalog, for checking which reasoning levels the session's model supports. */
-  readonly modelRoutes: () => readonly Pick<TuiModelRoute, "provider" | "model" | "thinkingLevels">[];
+  readonly modelRoutes: () => readonly Pick<ModelRoute, "provider" | "model" | "thinkingLevels">[];
   readonly completedTurns: (sessionId: string) => number;
   /** The live configuration, for the default route and context settings. */
   readonly config: () => ResolvedNoesisConfig;

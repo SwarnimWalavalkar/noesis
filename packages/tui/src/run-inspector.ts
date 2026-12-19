@@ -1,3 +1,4 @@
+import type { ExecutionArtifact, ExecutionDetail } from "@noesis/protocol";
 import { createConditionalObject, isJsonObject, type JsonValue } from "@noesis/domain";
 import { visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import {
@@ -6,7 +7,6 @@ import {
   presentActionPayload,
 } from "./action-presentation.ts";
 import { formatCount, formatDuration, sourceOf, summarizeNestedAction } from "./action-summary.ts";
-import type { TuiExecutionArtifact, TuiExecutionDetail } from "./runtime-port.ts";
 import {
   childActions,
   type NoesisTuiState,
@@ -133,7 +133,7 @@ const statusColor = (status: string): string =>
           : ANSI.yellow;
 function artifactSection(
   label: string,
-  artifact: TuiExecutionArtifact | undefined,
+  artifact: ExecutionArtifact | undefined,
   colorEnabled: boolean,
 ): readonly Section[] {
   if (!artifact) return [];
@@ -279,7 +279,7 @@ function semanticPayloadSection(
       .finish(),
   ];
 }
-function phasesSection(detail: TuiExecutionDetail | undefined, colorEnabled: boolean): readonly Section[] {
+function phasesSection(detail: ExecutionDetail | undefined, colorEnabled: boolean): readonly Section[] {
   const phases = detail?.phases ?? [];
   if (phases.length === 0) return [];
   return [
@@ -297,10 +297,7 @@ function phasesSection(detail: TuiExecutionDetail | undefined, colorEnabled: boo
     },
   ];
 }
-function provenanceSection(
-  detail: TuiExecutionDetail | undefined,
-  colorEnabled: boolean,
-): readonly Section[] {
+function provenanceSection(detail: ExecutionDetail | undefined, colorEnabled: boolean): readonly Section[] {
   if (!detail) return [];
   // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
   const entries: (readonly [string, string])[] = [
@@ -332,7 +329,7 @@ function provenanceSection(
   ];
   return [{ label: "provenance", lines: keyValueLines(entries, colorEnabled) }];
 }
-function errorText(action: TuiAgentAction, detail: TuiExecutionDetail | undefined): string | undefined {
+function errorText(action: TuiAgentAction, detail: ExecutionDetail | undefined): string | undefined {
   if (detail?.error) return detail.error;
   if (action.status !== "failed") return undefined;
   const output = action.output;
@@ -352,7 +349,7 @@ function errorText(action: TuiAgentAction, detail: TuiExecutionDetail | undefine
 function buildSections(
   action: TuiAgentAction,
   children: readonly TuiAgentAction[],
-  detail: TuiExecutionDetail | undefined,
+  detail: ExecutionDetail | undefined,
   width: number,
   colorEnabled: boolean,
   inspector: TuiInspectorState,
@@ -491,7 +488,7 @@ interface WrappedViewport {
 interface PreparedInspectorDocument {
   readonly action: TuiAgentAction | undefined;
   readonly children: readonly TuiAgentAction[];
-  readonly detail: TuiExecutionDetail | undefined;
+  readonly detail: ExecutionDetail | undefined;
   readonly inspectorStatus: TuiInspectorState["status"];
   readonly inspectorView: TuiInspectorState["view"];
   readonly width: number;

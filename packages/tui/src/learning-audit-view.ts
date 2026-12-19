@@ -1,20 +1,16 @@
+import type { LearningEvidencePreview, LearningPrimitive, LearningPrimitiveGroup } from "@noesis/protocol";
 import { visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import type {
-  TuiLearningEvidencePreview,
-  TuiLearningPrimitive,
-  TuiLearningPrimitiveGroup,
-} from "./runtime-port.ts";
 import { highlightCode } from "./syntax.ts";
 import { ANSI, elideText, safeTerminalText, styled } from "./theme.ts";
 
-export type AuditFilter = "noteworthy" | "all" | TuiLearningPrimitiveGroup;
+export type AuditFilter = "noteworthy" | "all" | LearningPrimitiveGroup;
 export type DetailFocus = "document" | "evidence" | "inputs" | "related";
 export type DetailStop = Exclude<DetailFocus, "document">;
 
 export const PAGE_STEP = 8;
 export const WIDE_LAYOUT_MIN = 110;
 export const COLLAPSED_PREVIEW = 2;
-export const GROUP_FILTERS: readonly TuiLearningPrimitiveGroup[] = Object.freeze([
+export const GROUP_FILTERS: readonly LearningPrimitiveGroup[] = Object.freeze([
   "capabilities",
   "feedback",
   "activation",
@@ -43,7 +39,7 @@ export function pad(line: string, width: number): string {
   return `${line}${" ".repeat(Math.max(0, width - visibleWidth(line)))}`;
 }
 
-const GROUP_GLYPH: Readonly<Record<TuiLearningPrimitiveGroup, string>> = Object.freeze({
+const GROUP_GLYPH: Readonly<Record<LearningPrimitiveGroup, string>> = Object.freeze({
   capabilities: "◆",
   reflection: "◇",
   history: "◌",
@@ -51,21 +47,21 @@ const GROUP_GLYPH: Readonly<Record<TuiLearningPrimitiveGroup, string>> = Object.
   feedback: "↻",
 });
 
-export function isRoutine(record: TuiLearningPrimitive): boolean {
+export function isRoutine(record: LearningPrimitive): boolean {
   return record.kind === "reflection" && record.status === "no_change";
 }
 
-export function isQuietFailure(record: TuiLearningPrimitive): boolean {
+export function isQuietFailure(record: LearningPrimitive): boolean {
   return record.kind === "reflection" && record.tone === "negative";
 }
 
-export function isNoteworthy(record: TuiLearningPrimitive): boolean {
+export function isNoteworthy(record: LearningPrimitive): boolean {
   if (isRoutine(record)) return false;
   if (record.kind === "capability_revision") return record.tone === "active";
   return true;
 }
 
-export function sortByGroup(records: readonly TuiLearningPrimitive[]): readonly TuiLearningPrimitive[] {
+export function sortByGroup(records: readonly LearningPrimitive[]): readonly LearningPrimitive[] {
   return [...records].sort((left, right) => {
     const groupDelta = GROUP_FILTERS.indexOf(left.group) - GROUP_FILTERS.indexOf(right.group);
     if (groupDelta !== 0) return groupDelta;
@@ -74,19 +70,19 @@ export function sortByGroup(records: readonly TuiLearningPrimitive[]): readonly 
 }
 
 export function navigableRecords(
-  records: readonly TuiLearningPrimitive[],
+  records: readonly LearningPrimitive[],
   failedExpanded: boolean,
-): readonly TuiLearningPrimitive[] {
+): readonly LearningPrimitive[] {
   const failed = sortByGroup(records.filter(isQuietFailure));
   const primary = sortByGroup(records.filter((record) => !isQuietFailure(record)));
   return failedExpanded ? [...primary, ...failed] : primary;
 }
 
-function sectionOf(record: TuiLearningPrimitive): string {
+function sectionOf(record: LearningPrimitive): string {
   return isQuietFailure(record) ? "failed" : record.group;
 }
 
-function recordGlyph(record: TuiLearningPrimitive, colorEnabled: boolean): string {
+function recordGlyph(record: LearningPrimitive, colorEnabled: boolean): string {
   const glyph = isQuietFailure(record) ? "×" : GROUP_GLYPH[record.group];
   const color = isQuietFailure(record) ? ANSI.dim : TONE_PRESENTATION[record.tone].color;
   return styled(colorEnabled, color, glyph);
@@ -94,11 +90,11 @@ function recordGlyph(record: TuiLearningPrimitive, colorEnabled: boolean): strin
 
 function groupHeader(section: string, colorEnabled: boolean): string {
   // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
-  const glyph = section === "failed" ? "×" : GROUP_GLYPH[section as TuiLearningPrimitiveGroup];
+  const glyph = section === "failed" ? "×" : GROUP_GLYPH[section as LearningPrimitiveGroup];
   return styled(colorEnabled, ANSI.dim, `${glyph} ${section}`);
 }
 
-export function nextGroupFilter(current: AuditFilter): TuiLearningPrimitiveGroup {
+export function nextGroupFilter(current: AuditFilter): LearningPrimitiveGroup {
   const currentGroup = GROUP_FILTERS.find((group) => group === current);
   const index = currentGroup ? GROUP_FILTERS.indexOf(currentGroup) : -1;
   return GROUP_FILTERS[(index + 1) % GROUP_FILTERS.length] ?? "capabilities";
@@ -108,7 +104,7 @@ export function toggleAllActivity(current: AuditFilter): AuditFilter {
   return current === "all" ? "capabilities" : "all";
 }
 
-export function headlineStats(records: readonly TuiLearningPrimitive[], colorEnabled: boolean): string {
+export function headlineStats(records: readonly LearningPrimitive[], colorEnabled: boolean): string {
   const active = records.filter(
     (record) => record.kind === "capability" && record.capabilityState === "active",
   ).length;
@@ -131,12 +127,12 @@ export function headlineStats(records: readonly TuiLearningPrimitive[], colorEna
 
 export interface ChipCounts {
   readonly all: number;
-  readonly groups: ReadonlyMap<TuiLearningPrimitiveGroup, number>;
+  readonly groups: ReadonlyMap<LearningPrimitiveGroup, number>;
 }
 
 /** Per-chip record counts so the filter row gives scent of where the activity actually is. */
-export function chipCounts(records: readonly TuiLearningPrimitive[]): ChipCounts {
-  const groups = new Map<TuiLearningPrimitiveGroup, number>();
+export function chipCounts(records: readonly LearningPrimitive[]): ChipCounts {
+  const groups = new Map<LearningPrimitiveGroup, number>();
   for (const record of records) groups.set(record.group, (groups.get(record.group) ?? 0) + 1);
   return { all: records.length, groups };
 }
@@ -161,13 +157,13 @@ function titleCase(value: string): string {
   return `${normalized.slice(0, 1).toUpperCase()}${normalized.slice(1)}`;
 }
 
-function capabilityFacetLabel(record: TuiLearningPrimitive): string | undefined {
+function capabilityFacetLabel(record: LearningPrimitive): string | undefined {
   return record.capabilityFacets && record.capabilityFacets.length > 0
     ? record.capabilityFacets.map(titleCase).join(" + ")
     : undefined;
 }
 
-export function detailPaneLabel(record: TuiLearningPrimitive | undefined): string {
+export function detailPaneLabel(record: LearningPrimitive | undefined): string {
   if (!record) return "details";
   if (record.kind === "capability") return "capability";
   if (record.kind === "capability_revision") return "revision";
@@ -205,15 +201,15 @@ export function citedCountSentence(considered: number, cited: number): string {
   return `${reviewed}; ${citedPart}.`;
 }
 
-export function canExpandEvidence(record: TuiLearningPrimitive): boolean {
+export function canExpandEvidence(record: LearningPrimitive): boolean {
   return record.evidencePreviews.length > COLLAPSED_PREVIEW;
 }
 
-export function canExpandInputs(record: TuiLearningPrimitive): boolean {
+export function canExpandInputs(record: LearningPrimitive): boolean {
   return record.consideredEvidencePreviews.length > COLLAPSED_PREVIEW;
 }
 
-export function interactableStops(record: TuiLearningPrimitive): readonly DetailStop[] {
+export function interactableStops(record: LearningPrimitive): readonly DetailStop[] {
   // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
   return [
     ...(canExpandEvidence(record) ? (["evidence"] as const) : []),
@@ -223,7 +219,7 @@ export function interactableStops(record: TuiLearningPrimitive): readonly Detail
 }
 
 export function cycleDetailFocus(
-  record: TuiLearningPrimitive,
+  record: LearningPrimitive,
   current: DetailFocus,
   reverse = false,
 ): DetailFocus {
@@ -236,11 +232,11 @@ export function cycleDetailFocus(
 }
 
 function boundedPreviews(
-  previews: readonly TuiLearningEvidencePreview[],
+  previews: readonly LearningEvidencePreview[],
   total: number,
   expanded: boolean,
 ): {
-  readonly previews: readonly TuiLearningEvidencePreview[];
+  readonly previews: readonly LearningEvidencePreview[];
   readonly total: number;
 } {
   const shown = previews.slice(0, expanded ? previews.length : COLLAPSED_PREVIEW);
@@ -284,7 +280,7 @@ interface ListLine {
 }
 
 function buildListLines(
-  records: readonly TuiLearningPrimitive[],
+  records: readonly LearningPrimitive[],
   cursor: number,
   width: number,
   colorEnabled: boolean,
@@ -336,7 +332,7 @@ function buildListLines(
 
 function windowListLines(
   lines: readonly ListLine[],
-  records: readonly TuiLearningPrimitive[],
+  records: readonly LearningPrimitive[],
   cursor: number,
   itemRows: number,
   width: number,
@@ -366,7 +362,7 @@ function windowListLines(
 }
 
 export function listViewport(
-  records: readonly TuiLearningPrimitive[],
+  records: readonly LearningPrimitive[],
   cursor: number,
   width: number,
   maxRows: number,
@@ -450,7 +446,7 @@ function labeledEntries(
 }
 
 function evidenceLines(
-  previews: readonly TuiLearningEvidencePreview[],
+  previews: readonly LearningEvidencePreview[],
   total: number,
   colorEnabled: boolean,
 ): readonly string[] {
@@ -475,7 +471,7 @@ function evidenceLines(
 }
 
 function recordHeading(
-  record: TuiLearningPrimitive,
+  record: LearningPrimitive,
   colorEnabled: boolean,
   now: Date,
   exactTime: boolean,
@@ -505,7 +501,7 @@ function recordHeading(
 }
 
 export function previewDocument(
-  record: TuiLearningPrimitive,
+  record: LearningPrimitive,
   width: number,
   colorEnabled: boolean,
   now: Date,
@@ -549,7 +545,7 @@ function formatRawJson(rawJson: string): string {
 }
 
 export function detailDocument(
-  record: TuiLearningPrimitive,
+  record: LearningPrimitive,
   raw: boolean,
   relationCursor: number,
   width: number,

@@ -1,3 +1,4 @@
+import type { McpMutationIntent, McpServerDetail, McpServerSummary } from "@noesis/protocol";
 import { createConditionalObject } from "@noesis/domain";
 import type { NoesisAgentRuntime } from "@noesis/agent-types";
 import { describe, expect, test, vi } from "vitest";
@@ -5,16 +6,13 @@ import {
   createMcpManagerOverlay,
   type CreateMcpManagerOverlayOptions,
   startNoesisTui,
-  type TuiMcpMutationIntent,
-  type TuiMcpServerDetail,
-  type TuiMcpServerSummary,
 } from "../src/index.ts";
 import { createInMemoryTestRuntime } from "./support/in-memory-runtime.ts";
 import { createTestTerminal } from "./support/test-terminal.ts";
 const ENTER = "\r";
 const DOWN = "\u001b[B";
 const ESCAPE = "\u001b";
-const summary: TuiMcpServerSummary = Object.freeze({
+const summary: McpServerSummary = Object.freeze({
   name: "github",
   scope: "global",
   sourcePath: "/home/user/.noesis/mcp.json",
@@ -23,7 +21,7 @@ const summary: TuiMcpServerSummary = Object.freeze({
   status: "auth_required",
   capabilityCounts: Object.freeze({ tools: 1, prompts: 1, resources: 1, resourceTemplates: 1 }),
 });
-const detail: TuiMcpServerDetail = Object.freeze({
+const detail: McpServerDetail = Object.freeze({
   ...summary,
   config: Object.freeze({ type: "remote", url: "https://example.test/mcp", oauth: true }),
   instructions: "Use repository-qualified searches.",
@@ -50,7 +48,7 @@ const detail: TuiMcpServerDetail = Object.freeze({
   ]),
   recentErrors: Object.freeze([Object.freeze({ message: "Authentication expired", operation: "connect" })]),
 });
-const localDetail: TuiMcpServerDetail = Object.freeze({
+const localDetail: McpServerDetail = Object.freeze({
   ...detail,
   name: "filesystem",
   type: "local",
@@ -60,13 +58,13 @@ const localDetail: TuiMcpServerDetail = Object.freeze({
 });
 function createHarness(
   options: {
-    readonly servers?: readonly TuiMcpServerSummary[];
-    readonly detail?: TuiMcpServerDetail;
+    readonly servers?: readonly McpServerSummary[];
+    readonly detail?: McpServerDetail;
     readonly mutationsEnabled?: () => boolean;
-    readonly list?: () => Promise<readonly TuiMcpServerSummary[]>;
+    readonly list?: () => Promise<readonly McpServerSummary[]>;
     readonly mutationDisposeGraceMs?: number;
     readonly mutate?: (
-      intent: TuiMcpMutationIntent,
+      intent: McpMutationIntent,
       signal?: AbortSignal,
     ) => Promise<{
       readonly message: string;
@@ -76,13 +74,13 @@ function createHarness(
 ) {
   let closes = 0;
   let renders = 0;
-  const mutations: TuiMcpMutationIntent[] = [];
+  const mutations: McpMutationIntent[] = [];
   const component = createMcpManagerOverlay(
     createConditionalObject({
       runtime: {
         listMcpServers: options.list ?? (async () => options.servers ?? Object.freeze([summary])),
         inspectMcpServer: async () => options.detail ?? detail,
-        mutateMcp: async (intent: TuiMcpMutationIntent, signal?: AbortSignal) => {
+        mutateMcp: async (intent: McpMutationIntent, signal?: AbortSignal) => {
           mutations.push(intent);
           return options.mutate?.(intent, signal) ?? { message: `${intent.type} complete` };
         },
@@ -148,7 +146,7 @@ describe("MCP manager overlay", () => {
       ...base,
       listMcpServers: async () => Object.freeze([summary]),
       inspectMcpServer: async () => detail,
-      mutateMcp: async (intent: TuiMcpMutationIntent) => ({ message: `${intent.type} complete` }),
+      mutateMcp: async (intent: McpMutationIntent) => ({ message: `${intent.type} complete` }),
     });
     const terminal = createTestTerminal();
     const running = startNoesisTui(runtime, {}, terminal);
@@ -197,7 +195,7 @@ describe("MCP manager overlay", () => {
     expect(harness.mutations).toContainEqual({ type: "authenticate", scope: "global", name: "github" });
   });
   test("does not offer remote authentication actions for a local server", async () => {
-    const localSummary: TuiMcpServerSummary = Object.freeze({
+    const localSummary: McpServerSummary = Object.freeze({
       name: localDetail.name,
       scope: localDetail.scope,
       sourcePath: localDetail.sourcePath,
@@ -396,13 +394,13 @@ describe("MCP manager overlay", () => {
   test("does not assign a stale post-mutation server list after a newer refresh", async () => {
     const refreshed = Object.freeze({ ...summary, name: "refreshed" });
     let calls = 0;
-    let resolveStale: ((servers: readonly TuiMcpServerSummary[]) => void) | undefined;
+    let resolveStale: ((servers: readonly McpServerSummary[]) => void) | undefined;
     const harness = createHarness({
       list: async () => {
         calls += 1;
         if (calls === 1) return Object.freeze([summary]);
         if (calls === 2)
-          return await new Promise<readonly TuiMcpServerSummary[]>((resolve) => {
+          return await new Promise<readonly McpServerSummary[]>((resolve) => {
             resolveStale = resolve;
           });
         return Object.freeze([refreshed]);
@@ -498,12 +496,12 @@ describe("MCP manager overlay", () => {
   });
   test("sanitizes server-controlled strings across nested MCP manager views", async () => {
     const hostile = "server\u001b]8;;https://attacker.test\u0007link\u001b]8;;\u001b\\";
-    const hostileSummary: TuiMcpServerSummary = Object.freeze({
+    const hostileSummary: McpServerSummary = Object.freeze({
       ...summary,
       name: hostile,
       lastError: hostile,
     });
-    const hostileDetail: TuiMcpServerDetail = Object.freeze({
+    const hostileDetail: McpServerDetail = Object.freeze({
       ...detail,
       ...hostileSummary,
       instructions: hostile,

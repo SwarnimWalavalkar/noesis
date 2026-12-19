@@ -1,12 +1,12 @@
+import type { NoesisClientPort } from "@noesis/protocol";
 import { createConditionalObject } from "@noesis/domain";
 import type { OverlayHandle, TUI } from "@earendil-works/pi-tui";
 import { executionIdOf } from "./action-summary.ts";
 import { createRunInspectorOverlay, type NoesisView } from "./rendering.ts";
-import type { NoesisTuiRuntime } from "./runtime-port.ts";
 import { timelineActions } from "./state.ts";
 
 export function createTuiInspectorOrchestration(options: {
-  readonly runtime: NoesisTuiRuntime;
+  readonly runtime: NoesisClientPort;
   readonly view: NoesisView;
   readonly tui: TUI;
   readonly height: () => number;

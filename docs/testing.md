@@ -39,14 +39,17 @@ Keep controlled Pi AgentHarness journeys for integration coverage. Keep distinct
 
 When a scenario already has a fixture at the appropriate boundary, add its related assertions there instead of repeating the setup in another suite. Keep scenarios separate when they exercise different failure paths or need different prerequisites.
 
-| Contract                                                                                  | Retained coverage                                                                                         |
-| ----------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
-| Backspace, grapheme deletion, terminal resize, direct resume, and empty-session cleanup   | Real PTY journeys in `apps/noesis/test/quit.test.ts`                                                      |
-| Shutdown ordering, repeated quit signals, cancellation, and cleanup failures              | `packages/tui/test/lifecycle.test.ts`; the gated closing test also checks that stop and drain happen once |
-| Action transitions, nested action identity, duration, and navigation                      | `packages/tui/test/reducer.test.ts`; transition and cursor scenarios own these assertions                 |
-| Collapsed/expanded tool rows, selection width, nested indentation, and retained subagents | `packages/tui/test/rendering.test.ts`; each representative tree is reused for its display states          |
-| Learning command opens a usable audit overlay                                             | `packages/tui/test/learning-audit.test.ts`                                                                |
-| OpenCode provider isolation and credential precedence                                     | One environment-to-stored-credentials journey in `packages/runtime-pi/test/auth.test.ts`                  |
+| Contract                                                                                  | Retained coverage                                                                                                |
+| ----------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| Backspace, grapheme deletion, terminal resize, direct resume, and empty-session cleanup   | Real PTY journeys in `apps/noesis/test/quit.test.ts`                                                             |
+| Session event numbers, catch-up after a number, and mid-turn views                        | `packages/runtime/test/session-events.test.ts`; the host test owns the same contract over real turns             |
+| Stored requests: listing, first answer wins, cancellation                                 | `packages/runtime/test/client-requests.test.ts`; `packages/tui/test/interaction.test.ts` owns how they are shown |
+| Building a runtime with no TUI and sharing it between clients                             | `apps/noesis/test/host.test.ts`                                                                                  |
+| Shutdown ordering, repeated quit signals, cancellation, and cleanup failures              | `packages/tui/test/lifecycle.test.ts`; the gated closing test also checks that stop and drain happen once        |
+| Action transitions, nested action identity, duration, and navigation                      | `packages/tui/test/reducer.test.ts`; transition and cursor scenarios own these assertions                        |
+| Collapsed/expanded tool rows, selection width, nested indentation, and retained subagents | `packages/tui/test/rendering.test.ts`; each representative tree is reused for its display states                 |
+| Learning command opens a usable audit overlay                                             | `packages/tui/test/learning-audit.test.ts`                                                                       |
+| OpenCode provider isolation and credential precedence                                     | One environment-to-stored-credentials journey in `packages/runtime-pi/test/auth.test.ts`                         |
 
 Consolidation should remove repeated fixtures and redundant assertions, while preserving assertions that distinguish a failure. A smaller test count alone is not evidence of a faster or better suite.
 

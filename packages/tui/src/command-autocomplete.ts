@@ -1,3 +1,4 @@
+import type { ModelRoute } from "@noesis/protocol";
 import {
   type AutocompleteItem,
   type AutocompleteProvider,
@@ -5,7 +6,6 @@ import {
   fuzzyFilter,
   type SlashCommand,
 } from "@earendil-works/pi-tui";
-import type { TuiModelRoute } from "./runtime-port.ts";
 
 const PROVIDER_COMPLETIONS: readonly AutocompleteItem[] = [
   {
@@ -45,7 +45,7 @@ const completeThinking = (argumentPrefix: string): AutocompleteItem[] => {
 };
 
 export interface TuiCommandAutocompleteContext {
-  readonly listModelRoutes?: () => readonly TuiModelRoute[];
+  readonly listModelRoutes?: () => readonly ModelRoute[];
   readonly currentRoute?: () =>
     | {
         readonly provider: string;

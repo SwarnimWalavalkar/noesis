@@ -1,8 +1,8 @@
+import type { InteractionSnapshot } from "@noesis/protocol";
 import { createConditionalObject } from "@noesis/domain";
-import type { TuiInteractionSnapshot } from "./runtime-port.ts";
 import type { TuiInteractionView } from "./state.ts";
 
-export function interactionViewFromSnapshot(snapshot: TuiInteractionSnapshot): TuiInteractionView {
+export function interactionViewFromSnapshot(snapshot: InteractionSnapshot): TuiInteractionView {
   // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
   return createConditionalObject({
     phase: snapshot.phase,

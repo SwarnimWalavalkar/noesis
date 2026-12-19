@@ -1,9 +1,6 @@
+import type { ModelRoute } from "@noesis/protocol";
 import { describe, expect, test } from "vitest";
-import {
-  createTuiRoutePickerOverlay,
-  type TuiModelRoute,
-  type TuiRoutePickerSelection,
-} from "../src/index.ts";
+import { createTuiRoutePickerOverlay, type TuiRoutePickerSelection } from "../src/index.ts";
 
 const routes = Object.freeze([
   Object.freeze({
@@ -31,7 +28,7 @@ const routes = Object.freeze([
     default: true,
     allowsCustomModelIds: false,
   }),
-] satisfies readonly TuiModelRoute[]);
+] satisfies readonly ModelRoute[]);
 
 describe("route picker", () => {
   test("searches the current provider and selects the matching model", () => {

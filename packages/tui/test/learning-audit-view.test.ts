@@ -1,3 +1,4 @@
+import type { LearningPrimitive } from "@noesis/protocol";
 import { describe, expect, test } from "vitest";
 import {
   citedCountSentence,
@@ -17,11 +18,10 @@ import {
   toggleAllActivity,
   wrapDocument,
 } from "../src/learning-audit-view.ts";
-import type { TuiLearningPrimitive } from "../src/runtime-port.ts";
 
 function record(
-  input: Partial<TuiLearningPrimitive> & Pick<TuiLearningPrimitive, "id" | "kind" | "group" | "title">,
-): TuiLearningPrimitive {
+  input: Partial<LearningPrimitive> & Pick<LearningPrimitive, "id" | "kind" | "group" | "title">,
+): LearningPrimitive {
   return Object.freeze({
     status: "recorded",
     tone: "neutral",

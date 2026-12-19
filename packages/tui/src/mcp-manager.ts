@@ -1,3 +1,11 @@
+import type {
+  McpMutationIntent,
+  McpMutationResult,
+  McpScope,
+  McpServerDetail,
+  McpServerSummary,
+  NoesisClientPort,
+} from "@noesis/protocol";
 import { createConditionalObject } from "@noesis/domain";
 import { Input, matchesKey, type Component, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import {
@@ -21,14 +29,6 @@ import {
   waitForMcpMutationSettlement,
 } from "./mcp-manager-model.ts";
 import type {
-  NoesisTuiRuntime,
-  TuiMcpMutationIntent,
-  TuiMcpMutationResult,
-  TuiMcpScope,
-  TuiMcpServerDetail,
-  TuiMcpServerSummary,
-} from "./runtime-port.ts";
-import type {
   McpChoiceScreen as ChoiceScreen,
   McpCollectionScreen as CollectionScreen,
   McpConfirmScreen as ConfirmScreen,
@@ -43,7 +43,7 @@ export interface McpManagerOverlay extends Component {
   readonly refresh: () => Promise<void>;
 }
 export interface CreateMcpManagerOverlayOptions {
-  readonly runtime: Required<Pick<NoesisTuiRuntime, "listMcpServers" | "inspectMcpServer" | "mutateMcp">>;
+  readonly runtime: Required<Pick<NoesisClientPort, "listMcpServers" | "inspectMcpServer" | "mutateMcp">>;
   readonly colorEnabled: boolean;
   readonly height: () => number;
   readonly mutationsEnabled: () => boolean;
@@ -55,7 +55,7 @@ export function createMcpManagerOverlay(options: CreateMcpManagerOverlayOptions)
   const { runtime } = options;
   let disposed = false;
   let generation = 0;
-  let servers: readonly TuiMcpServerSummary[] = Object.freeze([]);
+  let servers: readonly McpServerSummary[] = Object.freeze([]);
   let screen: McpScreen = { kind: "list" };
   let cursor = 0;
   let scroll = 0;
@@ -97,7 +97,7 @@ export function createMcpManagerOverlay(options: CreateMcpManagerOverlayOptions)
       if (!disposed && generation === request) reportError(error);
     }
   };
-  const inspect = async (summary: Pick<TuiMcpServerSummary, "scope" | "name">): Promise<void> => {
+  const inspect = async (summary: Pick<McpServerSummary, "scope" | "name">): Promise<void> => {
     const request = ++generation;
     busy = `Inspecting ${safeMcpScalar(summary.name)}…`;
     render();
@@ -117,8 +117,8 @@ export function createMcpManagerOverlay(options: CreateMcpManagerOverlayOptions)
     }
   };
   const mutate = async (
-    intent: TuiMcpMutationIntent,
-    target?: Pick<TuiMcpServerSummary, "scope" | "name">,
+    intent: McpMutationIntent,
+    target?: Pick<McpServerSummary, "scope" | "name">,
   ): Promise<void> => {
     if (!options.mutationsEnabled()) {
       notice = "Try that again when the turn finishes.";
@@ -132,7 +132,7 @@ export function createMcpManagerOverlay(options: CreateMcpManagerOverlayOptions)
     render();
     const promise = (async (): Promise<void> => {
       try {
-        const result: TuiMcpMutationResult = await runtime.mutateMcp(intent, controller?.signal);
+        const result: McpMutationResult = await runtime.mutateMcp(intent, controller?.signal);
         if (disposed || generation !== request) return;
         notice = result.browserUrl ? `${result.message}\n${result.browserUrl}` : result.message;
         const nextServers = await runtime.listMcpServers();
@@ -203,7 +203,7 @@ export function createMcpManagerOverlay(options: CreateMcpManagerOverlayOptions)
       ],
       back,
       (scope) => {
-        const selectedScope: TuiMcpScope = scope === "global" ? "global" : "project";
+        const selectedScope: McpScope = scope === "global" ? "global" : "project";
         input("Add local server", "Server name", "", back, (rawName) => {
           const name = validName(rawName);
           if (!name) return;
@@ -243,7 +243,7 @@ export function createMcpManagerOverlay(options: CreateMcpManagerOverlayOptions)
       ],
       back,
       (scope) => {
-        const selectedScope: TuiMcpScope = scope === "global" ? "global" : "project";
+        const selectedScope: McpScope = scope === "global" ? "global" : "project";
         input("Add remote server", "Server name", "", back, (rawName) => {
           const name = validName(rawName);
           if (!name) return;
@@ -277,7 +277,7 @@ export function createMcpManagerOverlay(options: CreateMcpManagerOverlayOptions)
       },
     );
   };
-  const beginEdit = (detail: TuiMcpServerDetail): void => {
+  const beginEdit = (detail: McpServerDetail): void => {
     const back: ServerScreen = { kind: "server", detail };
     if (detail.config.type === "local") {
       const [currentExecutable = "", ...currentArguments] = detail.config.command;
@@ -350,9 +350,9 @@ export function createMcpManagerOverlay(options: CreateMcpManagerOverlayOptions)
       );
     });
   };
-  const collection = (title: string, items: readonly McpCapabilityItem[], detail: TuiMcpServerDetail): void =>
+  const collection = (title: string, items: readonly McpCapabilityItem[], detail: McpServerDetail): void =>
     moveTo({ kind: "collection", title, items, detail });
-  const openServerOption = (detail: TuiMcpServerDetail, id: string): void => {
+  const openServerOption = (detail: McpServerDetail, id: string): void => {
     const serverScreen: ServerScreen = { kind: "server", detail };
     if ((id === "authenticate" || id === "logout") && detail.type !== "remote") return;
     if (id === "tools") {
@@ -500,7 +500,7 @@ export function createMcpManagerOverlay(options: CreateMcpManagerOverlayOptions)
     const server = servers.find((candidate) => mcpServerIdentity(candidate) === selected.id);
     if (server) void inspect(server);
   };
-  const handleServer = (data: string, detail: TuiMcpServerDetail): void => {
+  const handleServer = (data: string, detail: McpServerDetail): void => {
     const mutationsEnabled = options.mutationsEnabled();
     const entries = mcpServerOptions(detail, mutationsEnabled);
     if (matchesKey(data, "escape")) {
@@ -654,7 +654,7 @@ export function createMcpManagerOverlay(options: CreateMcpManagerOverlayOptions)
       maxRows,
     );
   };
-  const renderServer = (detail: TuiMcpServerDetail, width: number, maxRows: number): readonly string[] => {
+  const renderServer = (detail: McpServerDetail, width: number, maxRows: number): readonly string[] => {
     const counts = detail.capabilityCounts;
     return [
       elideText(

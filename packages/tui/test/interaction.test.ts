@@ -1,12 +1,8 @@
+import type { FormElicitationResult, NoesisClientPort } from "@noesis/protocol";
 import type { NoesisAgentRuntime } from "@noesis/agent-types";
 import { describe, expect, test, vi } from "vitest";
-import {
-  createTuiInteractionBridge,
-  type NoesisTuiRuntime,
-  startNoesisTui,
-  type TuiFormElicitationResult,
-  type TuiInteractionPresenter,
-} from "../src/index.ts";
+import { presentClientRequests, startNoesisTui, type TuiInteractionPresenter } from "../src/index.ts";
+import { createClientRequestStore } from "@noesis/runtime";
 import { createInMemoryTestRuntime } from "./support/in-memory-runtime.ts";
 import { createTestTerminal } from "./support/test-terminal.ts";
 
@@ -19,25 +15,25 @@ const unexpectedProviderAuthentication = (): never => {
   throw new Error("Unexpected provider sign-in");
 };
 
-describe("TUI elicitation bridge", () => {
+describe("TUI elicitation requests", () => {
   test("queues server elicitation before the TUI attaches and presents requests in order", async () => {
-    const bridge = createTuiInteractionBridge();
-    const first = bridge.handlers.elicitForm({
+    const requests = createClientRequestStore();
+    const first = requests.ask.elicitForm({
       source: "research",
       title: "Choose a source",
       message: "The server needs one preference.",
       fields: [{ type: "text", name: "topic", label: "Topic", required: true }],
     });
-    const second = bridge.handlers.elicitUrl({
+    const second = requests.ask.elicitUrl({
       source: "research",
       elicitationId: "research-auth",
       title: "Authorize",
       message: "Continue authentication.",
       url: "https://auth.example.test",
     });
-    expect(bridge.pendingCount()).toBe(2);
+    expect(await requests.listRequests()).toHaveLength(2);
 
-    let settleForm: ((result: TuiFormElicitationResult) => void) | undefined;
+    let settleForm: ((result: FormElicitationResult) => void) | undefined;
     let formCancelled = 0;
     const presenter: TuiInteractionPresenter = {
       presentProviderAuthentication: unexpectedProviderAuthentication,
@@ -54,21 +50,21 @@ describe("TUI elicitation bridge", () => {
         cancel: () => undefined,
       }),
     };
-    const detach = bridge.attach(presenter);
-    expect(bridge.pendingCount()).toBe(2);
+    const detach = presentClientRequests(requests, presenter);
+    expect(await requests.listRequests()).toHaveLength(2);
     settleForm?.({ action: "accept", values: { topic: "agents" } });
 
     await expect(first).resolves.toEqual({ action: "accept", values: { topic: "agents" } });
     await expect(second).resolves.toEqual({ action: "accept" });
-    expect(bridge.pendingCount()).toBe(0);
+    expect(await requests.listRequests()).toHaveLength(0);
     detach();
     expect(formCancelled).toBe(0);
   });
 
   test("shutdown cancels active, queued, and future server requests", async () => {
-    const bridge = createTuiInteractionBridge();
+    const requests = createClientRequestStore();
     let cancelled = 0;
-    bridge.attach({
+    presentClientRequests(requests, {
       presentProviderAuthentication: unexpectedProviderAuthentication,
       presentForm: () => ({
         result: new Promise(() => undefined),
@@ -83,13 +79,13 @@ describe("TUI elicitation bridge", () => {
         },
       }),
     });
-    const active = bridge.handlers.elicitForm({
+    const active = requests.ask.elicitForm({
       source: "one",
       title: "Input",
       message: "Input needed",
       fields: [],
     });
-    const queued = bridge.handlers.elicitUrl({
+    const queued = requests.ask.elicitUrl({
       source: "two",
       elicitationId: "two-auth",
       title: "Authorize",
@@ -97,12 +93,12 @@ describe("TUI elicitation bridge", () => {
       url: "https://example.test",
     });
 
-    bridge.shutdown();
+    requests.shutdown();
 
     await expect(active).resolves.toEqual({ action: "cancel" });
     await expect(queued).resolves.toEqual({ action: "cancel" });
     await expect(
-      bridge.handlers.elicitForm({
+      requests.ask.elicitForm({
         source: "three",
         title: "Input",
         message: "Input needed",
@@ -110,15 +106,15 @@ describe("TUI elicitation bridge", () => {
       }),
     ).resolves.toEqual({ action: "cancel" });
     expect(cancelled).toBe(1);
-    expect(bridge.pendingCount()).toBe(0);
+    expect(await requests.listRequests()).toHaveLength(0);
   });
 
   test("aborts only the exact queued or active request", async () => {
-    const bridge = createTuiInteractionBridge();
-    let settleActive: ((result: TuiFormElicitationResult) => void) | undefined;
+    const requests = createClientRequestStore();
+    let settleActive: ((result: FormElicitationResult) => void) | undefined;
     let activeCancelled = 0;
     let presentedUrls = 0;
-    bridge.attach({
+    presentClientRequests(requests, {
       presentProviderAuthentication: unexpectedProviderAuthentication,
       presentForm: () => ({
         result: new Promise((resolve) => {
@@ -135,11 +131,11 @@ describe("TUI elicitation bridge", () => {
     });
     const activeController = new AbortController();
     const queuedController = new AbortController();
-    const active = bridge.handlers.elicitForm(
+    const active = requests.ask.elicitForm(
       { source: "one", title: "Input", message: "Input needed", fields: [] },
       activeController.signal,
     );
-    const queued = bridge.handlers.elicitUrl(
+    const queued = requests.ask.elicitUrl(
       {
         source: "two",
         elicitationId: "two-auth",
@@ -153,20 +149,20 @@ describe("TUI elicitation bridge", () => {
     queuedController.abort();
     await expect(queued).resolves.toEqual({ action: "cancel" });
     expect(presentedUrls).toBe(0);
-    expect(bridge.pendingCount()).toBe(1);
+    expect(await requests.listRequests()).toHaveLength(1);
 
     activeController.abort();
     await expect(active).resolves.toEqual({ action: "cancel" });
     expect(activeCancelled).toBe(1);
-    expect(bridge.pendingCount()).toBe(0);
+    expect(await requests.listRequests()).toHaveLength(0);
     settleActive?.({ action: "accept", values: {} });
-    expect(bridge.pendingCount()).toBe(0);
+    expect(await requests.listRequests()).toHaveLength(0);
   });
 
   test("settles only the URL request named by a completion notification", async () => {
-    const bridge = createTuiInteractionBridge();
+    const requests = createClientRequestStore();
     let cancelled = 0;
-    bridge.attach({
+    presentClientRequests(requests, {
       presentProviderAuthentication: unexpectedProviderAuthentication,
       presentForm: () => ({ result: new Promise(() => undefined), cancel: () => undefined }),
       presentUrl: () => ({
@@ -176,7 +172,7 @@ describe("TUI elicitation bridge", () => {
         },
       }),
     });
-    const request = bridge.handlers.elicitUrl({
+    const request = requests.ask.elicitUrl({
       source: "linear",
       elicitationId: "external-auth",
       title: "Authorize",
@@ -184,12 +180,12 @@ describe("TUI elicitation bridge", () => {
       url: "https://example.test",
     });
 
-    expect(bridge.completeUrl("linear", "unknown")).toBe(false);
-    expect(bridge.pendingCount()).toBe(1);
-    expect(bridge.completeUrl("linear", "external-auth")).toBe(true);
+    expect(requests.completeUrl("linear", "unknown")).toBe(false);
+    expect(await requests.listRequests()).toHaveLength(1);
+    expect(requests.completeUrl("linear", "external-auth")).toBe(true);
     await expect(request).resolves.toEqual({ action: "accept" });
     expect(cancelled).toBe(1);
-    expect(bridge.pendingCount()).toBe(0);
+    expect(await requests.listRequests()).toHaveLength(0);
   });
 
   test("renders form and URL elicitation inside the mounted TUI", async () => {
@@ -209,13 +205,13 @@ describe("TUI elicitation bridge", () => {
       },
       async abort() {},
     };
-    const bridge = createTuiInteractionBridge();
+    const requests = createClientRequestStore();
     const terminal = createTestTerminal();
     const opened: string[] = [];
     const running = startNoesisTui(
-      createInMemoryTestRuntime(agent),
+      createInMemoryTestRuntime(agent, requests),
       {
-        interactionBridge: bridge,
+        onShutdown: async () => requests.shutdown(),
         openUrl: async (url) => {
           opened.push(url);
         },
@@ -224,7 +220,7 @@ describe("TUI elicitation bridge", () => {
     );
     await vi.waitFor(() => expect(terminal.output).toContain("● IDLE"));
 
-    const form = bridge.handlers.elicitForm({
+    const form = requests.ask.elicitForm({
       source: "linear",
       title: "Create issue",
       message: "Choose the issue properties.",
@@ -304,7 +300,7 @@ describe("TUI elicitation bridge", () => {
       },
     });
 
-    const url = bridge.handlers.elicitUrl({
+    const url = requests.ask.elicitUrl({
       source: "linear",
       elicitationId: "linear-auth",
       title: "Authorize",
@@ -318,7 +314,7 @@ describe("TUI elicitation bridge", () => {
     await expect(url).resolves.toEqual({ action: "accept" });
     await vi.waitFor(() => expect(opened).toEqual(["https://auth.linear.test/authorize"]));
 
-    const declined = bridge.handlers.elicitUrl({
+    const declined = requests.ask.elicitUrl({
       source: "linear",
       elicitationId: "linear-decline",
       title: "Authorize",
@@ -330,7 +326,7 @@ describe("TUI elicitation bridge", () => {
     await expect(declined).resolves.toEqual({ action: "decline" });
     expect(opened).toEqual(["https://auth.linear.test/authorize"]);
 
-    const cancelled = bridge.handlers.elicitUrl({
+    const cancelled = requests.ask.elicitUrl({
       source: "linear",
       elicitationId: "linear-cancel",
       title: "Authorize",
@@ -344,7 +340,38 @@ describe("TUI elicitation bridge", () => {
 
     terminal.type("/quit\n");
     await running;
-    expect(bridge.pendingCount()).toBe(0);
+    expect(await requests.listRequests()).toHaveLength(0);
+  });
+
+  test("closes a request another client answered and shows the next one", async () => {
+    const requests = createClientRequestStore();
+    const shown: string[] = [];
+    const closed: string[] = [];
+    presentClientRequests(requests, {
+      presentProviderAuthentication: unexpectedProviderAuthentication,
+      presentForm: (request) => {
+        shown.push(request.title);
+        return { result: new Promise(() => undefined), cancel: () => closed.push(request.title) };
+      },
+      presentUrl: () => {
+        throw new Error("Unexpected URL");
+      },
+    });
+    const ask = (title: string) =>
+      requests.ask.elicitForm({ source: "linear", title, message: "Input needed", fields: [] });
+    const first = ask("First");
+    void ask("Second");
+    expect(shown).toEqual(["First"]);
+
+    const [request] = await requests.listRequests();
+    await requests.answerRequest(request?.requestId ?? "missing", {
+      kind: "form",
+      result: { action: "decline" },
+    });
+
+    await expect(first).resolves.toEqual({ action: "decline" });
+    expect(closed).toEqual(["First"]);
+    expect(shown).toEqual(["First", "Second"]);
   });
 
   test("sanitizes server-controlled form and URL strings before rendering", async () => {
@@ -364,13 +391,13 @@ describe("TUI elicitation bridge", () => {
       },
       async abort() {},
     };
-    const bridge = createTuiInteractionBridge();
+    const requests = createClientRequestStore();
     const terminal = createTestTerminal();
     const opened: string[] = [];
     const running = startNoesisTui(
-      createInMemoryTestRuntime(agent),
+      createInMemoryTestRuntime(agent, requests),
       {
-        interactionBridge: bridge,
+        onShutdown: async () => requests.shutdown(),
         openUrl: async (url) => {
           opened.push(url);
         },
@@ -380,7 +407,7 @@ describe("TUI elicitation bridge", () => {
     await vi.waitFor(() => expect(terminal.output).toContain("● IDLE"));
     const hostile = "server\u001b]8;;https://attacker.test\u0007link\u001b]8;;\u001b\\";
 
-    const form = bridge.handlers.elicitForm({
+    const form = requests.ask.elicitForm({
       source: hostile,
       title: hostile,
       message: hostile,
@@ -400,7 +427,7 @@ describe("TUI elicitation bridge", () => {
     terminal.send(ESCAPE);
     await expect(form).resolves.toEqual({ action: "cancel" });
 
-    const defaulted = bridge.handlers.elicitForm({
+    const defaulted = requests.ask.elicitForm({
       source: "linear",
       title: "Input",
       message: "Input needed",
@@ -412,7 +439,7 @@ describe("TUI elicitation bridge", () => {
     terminal.send(ESCAPE);
     await expect(defaulted).resolves.toEqual({ action: "cancel" });
 
-    const url = bridge.handlers.elicitUrl({
+    const url = requests.ask.elicitUrl({
       source: hostile,
       elicitationId: "hostile-url",
       title: hostile,
@@ -431,7 +458,7 @@ describe("TUI elicitation bridge", () => {
     await running;
   });
 
-  test("disposes MCP interaction ownership when startup fails", async () => {
+  test("leaves a request waiting for other clients when startup fails", async () => {
     const agent: NoesisAgentRuntime = {
       name: "mcp-startup-failure",
       async run(request) {
@@ -448,9 +475,9 @@ describe("TUI elicitation bridge", () => {
       },
       async abort() {},
     };
-    const base = createInMemoryTestRuntime(agent);
-    const bridge = createTuiInteractionBridge();
-    const pending = bridge.handlers.elicitForm({
+    const requests = createClientRequestStore();
+    const base = createInMemoryTestRuntime(agent, requests);
+    const pending = requests.ask.elicitForm({
       source: "linear",
       title: "Input",
       message: "Input needed",
@@ -465,13 +492,15 @@ describe("TUI elicitation bridge", () => {
             throw new Error("startup failed");
           },
         }),
-        { interactionBridge: bridge },
+        {},
         createTestTerminal(),
       ),
     ).rejects.toThrow("startup failed");
+    expect(await requests.listRequests()).toHaveLength(1);
+    requests.shutdown();
     await expect(pending).resolves.toEqual({ action: "cancel" });
     await expect(
-      bridge.handlers.elicitForm({
+      requests.ask.elicitForm({
         source: "linear",
         title: "Input",
         message: "Input needed",
@@ -497,12 +526,16 @@ describe("TUI elicitation bridge", () => {
       },
       async abort() {},
     };
-    const bridge = createTuiInteractionBridge();
+    const requests = createClientRequestStore();
     const terminal = createTestTerminal();
-    const running = startNoesisTui(createInMemoryTestRuntime(agent), { interactionBridge: bridge }, terminal);
+    const running = startNoesisTui(
+      createInMemoryTestRuntime(agent, requests),
+      { onShutdown: async () => requests.shutdown() },
+      terminal,
+    );
     await vi.waitFor(() => expect(terminal.output).toContain("● IDLE"));
     terminal.send("\u001b[200~unterminated paste");
-    const elicitation = bridge.handlers.elicitForm({
+    const elicitation = requests.ask.elicitForm({
       source: "linear",
       title: "Input",
       message: "Input needed",
@@ -534,8 +567,9 @@ describe("TUI elicitation bridge", () => {
     const secret = "sk-agent-requested-never-render";
     let stored: string | undefined;
     let configured = true;
+    const requests = createClientRequestStore();
     const runtime = Object.freeze({
-      ...createInMemoryTestRuntime(agent),
+      ...createInMemoryTestRuntime(agent, requests),
       providerAuthStatus: async (provider: string) => ({
         provider,
         configured,
@@ -543,19 +577,18 @@ describe("TUI elicitation bridge", () => {
       }),
       authenticateProvider: async (
         provider: string,
-        callbacks: Parameters<NonNullable<NoesisTuiRuntime["authenticateProvider"]>>[1],
+        callbacks: Parameters<NonNullable<NoesisClientPort["authenticateProvider"]>>[1],
       ) => {
         stored = await callbacks.prompt({ type: "secret", message: "Paste your Other Provider API key" });
         configured = true;
         return { provider, configured, source: "stored-api-key" as const };
       },
     });
-    const bridge = createTuiInteractionBridge();
     const terminal = createTestTerminal();
-    const running = startNoesisTui(runtime, { interactionBridge: bridge }, terminal);
+    const running = startNoesisTui(runtime, { onShutdown: async () => requests.shutdown() }, terminal);
     await vi.waitFor(() => expect(terminal.output).toContain("● IDLE"));
 
-    const signIn = bridge.handlers.authenticateProvider({
+    const signIn = requests.ask.authenticateProvider({
       providerId: "other",
       providerName: "Other Provider",
       reason: "Noesis asked you to sign in to Other Provider.",
@@ -571,7 +604,7 @@ describe("TUI elicitation bridge", () => {
     expect(terminal.output).not.toContain(secret);
 
     const controller = new AbortController();
-    const abandoned = bridge.handlers.authenticateProvider(
+    const abandoned = requests.ask.authenticateProvider(
       { providerId: "other", providerName: "Other Provider", reason: "Sign in again." },
       controller.signal,
     );

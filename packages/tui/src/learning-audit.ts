@@ -1,3 +1,4 @@
+import type { LearningAuditSnapshot, LearningPrimitive, NoesisClientPort } from "@noesis/protocol";
 import { type Component, Input, matchesKey, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import {
   type AuditFilter,
@@ -31,7 +32,6 @@ import {
   WIDE_LAYOUT_MIN,
   wrapDocument,
 } from "./learning-audit-view.ts";
-import type { NoesisTuiRuntime, TuiLearningAuditSnapshot, TuiLearningPrimitive } from "./runtime-port.ts";
 import { ANSI, elideText, safeTerminalText, styled } from "./theme.ts";
 
 function overlayEdge(text: string, colorEnabled: boolean): string {
@@ -81,8 +81,8 @@ export interface LearningAuditOverlay extends Component {
 }
 
 export interface CreateLearningAuditOverlayOptions {
-  readonly runtime: Pick<NoesisTuiRuntime, "inspectLearningAudit" | "manageCapability"> &
-    Required<Pick<NoesisTuiRuntime, "inspectLearningAudit">>;
+  readonly runtime: Pick<NoesisClientPort, "inspectLearningAudit" | "manageCapability"> &
+    Required<Pick<NoesisClientPort, "inspectLearningAudit">>;
   readonly sessionId: string;
   readonly colorEnabled: boolean;
   readonly height: () => number;
@@ -96,7 +96,7 @@ export interface CreateLearningAuditOverlayOptions {
 export function createLearningAuditOverlay(options: CreateLearningAuditOverlayOptions): LearningAuditOverlay {
   let disposed = false;
   let generation = 0;
-  let snapshot: TuiLearningAuditSnapshot | undefined;
+  let snapshot: LearningAuditSnapshot | undefined;
   let busy = "Loading the learning ledger…";
   let notice: string | undefined;
   let screen: AuditScreen = { kind: "list" };
@@ -118,7 +118,7 @@ export function createLearningAuditOverlay(options: CreateLearningAuditOverlayOp
     if (!disposed) options.requestRender();
   };
 
-  const scopedRecords = (): readonly TuiLearningPrimitive[] => {
+  const scopedRecords = (): readonly LearningPrimitive[] => {
     const current = snapshot;
     return (
       current?.primitives.filter((record) => !currentSessionOnly || record.sessionId === current.sessionId) ??
@@ -128,7 +128,7 @@ export function createLearningAuditOverlay(options: CreateLearningAuditOverlayOp
 
   const collapseFailures = (): boolean => filter === "noteworthy" || filter === "all";
 
-  const filteredRecords = (): readonly TuiLearningPrimitive[] => {
+  const filteredRecords = (): readonly LearningPrimitive[] => {
     const scoped = scopedRecords();
     if (filter === "noteworthy") return scoped.filter(isNoteworthy);
     if (filter === "all") return scoped;
@@ -142,7 +142,7 @@ export function createLearningAuditOverlay(options: CreateLearningAuditOverlayOp
   const failedCount = (): number =>
     collapseFailures() ? filteredRecords().filter(isQuietFailure).length : 0;
 
-  const visibleRecords = (): readonly TuiLearningPrimitive[] =>
+  const visibleRecords = (): readonly LearningPrimitive[] =>
     navigableRecords(filteredRecords(), collapseFailures() ? failedExpanded : true);
 
   const listOptions = (): {
@@ -156,7 +156,7 @@ export function createLearningAuditOverlay(options: CreateLearningAuditOverlayOp
       failedExpanded: collapseFailures() ? failedExpanded : true,
     });
 
-  const revealRecord = (record: TuiLearningPrimitive): void => {
+  const revealRecord = (record: LearningPrimitive): void => {
     if (currentSessionOnly && record.sessionId !== snapshot?.sessionId) currentSessionOnly = false;
     if (isQuietFailure(record) && collapseFailures()) failedExpanded = true;
     if (visibleRecords().some((candidate) => candidate.id === record.id)) return;
@@ -210,7 +210,7 @@ export function createLearningAuditOverlay(options: CreateLearningAuditOverlayOp
   };
 
   const mutateCapability = async (
-    intent: Parameters<NonNullable<NoesisTuiRuntime["manageCapability"]>>[0],
+    intent: Parameters<NonNullable<NoesisClientPort["manageCapability"]>>[0],
   ): Promise<void> => {
     if (!options.runtime.manageCapability) {
       notice = "Capability management isn't available here.";
@@ -263,7 +263,7 @@ export function createLearningAuditOverlay(options: CreateLearningAuditOverlayOp
     render();
   };
 
-  const detailRecord = (): TuiLearningPrimitive | undefined => {
+  const detailRecord = (): LearningPrimitive | undefined => {
     if (screen.kind !== "detail") return undefined;
     const recordId = screen.recordId;
     return snapshot?.primitives.find((record) => record.id === recordId);
@@ -307,7 +307,7 @@ export function createLearningAuditOverlay(options: CreateLearningAuditOverlayOp
     }
   };
 
-  const moveRelated = (record: TuiLearningPrimitive, delta: number): void => {
+  const moveRelated = (record: LearningPrimitive, delta: number): void => {
     if (record.relations.length === 0) return;
     detailFocus = "related";
     relationCursor = Math.max(0, Math.min(relationCursor + delta, record.relations.length - 1));
@@ -530,7 +530,7 @@ export function createLearningAuditOverlay(options: CreateLearningAuditOverlayOp
     );
   };
 
-  const detailHint = (record: TuiLearningPrimitive | undefined): string => {
+  const detailHint = (record: LearningPrimitive | undefined): string => {
     const management =
       record?.kind === "capability"
         ? "p pause/resume · m relevant/always · g scope"

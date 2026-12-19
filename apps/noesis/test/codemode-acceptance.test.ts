@@ -1,3 +1,4 @@
+import type { TurnInteractionEvent } from "@noesis/protocol";
 import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,7 +12,6 @@ import {
 } from "@noesis/runtime-pi";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { z } from "zod";
-import type { TurnInteractionEvent } from "@noesis/runtime";
 import {
   CONTROLLED_PI_MODEL,
   CONTROLLED_PI_PROVIDER,
@@ -1218,11 +1218,10 @@ describe("production codemode journey", () => {
     });
     const trail = await runtime.startTrail({ title: "Reminder wake acceptance" });
     const events: TurnInteractionEvent[] = [];
-    await runtime.interact(
-      trail.trailId,
-      { type: "submit", text: "Start worker." },
-      { onEvent: (event) => events.push(event) },
-    );
+    const stopEvents = runtime.followSession(trail.trailId, (frame) => {
+      if (frame.type === "event") events.push(frame.event);
+    });
+    await runtime.interact(trail.trailId, { type: "submit", text: "Start worker." });
     await vi.waitFor(() => expect(events.filter((event) => event.type === "turn-settled")).toHaveLength(1), {
       timeout: 5_000,
     });
@@ -1255,11 +1254,11 @@ describe("production codemode journey", () => {
 
     // The reminder stays in replayed history for later user turns.
     const recallEvents: TurnInteractionEvent[] = [];
-    await runtime.interact(
-      trail.trailId,
-      { type: "submit", text: "Recall the worker." },
-      { onEvent: (event) => recallEvents.push(event) },
-    );
+    stopEvents();
+    runtime.followSession(trail.trailId, (frame) => {
+      if (frame.type === "event") recallEvents.push(frame.event);
+    });
+    await runtime.interact(trail.trailId, { type: "submit", text: "Recall the worker." });
     await vi.waitFor(
       () => expect(recallEvents.filter((event) => event.type === "turn-settled")).toHaveLength(1),
       { timeout: 5_000 },

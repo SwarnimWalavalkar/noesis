@@ -1,11 +1,8 @@
+import type { NoesisClientPort } from "@noesis/protocol";
 import type { NoesisAgentRuntime } from "@noesis/agent-types";
 import { Container, TuiMainScreen } from "@earendil-works/pi-tui";
 import { describe, expect, test, vi } from "vitest";
-import {
-  createSelectTheme,
-  createTuiProviderAuthOrchestration,
-  type NoesisTuiRuntime,
-} from "../src/index.ts";
+import { createSelectTheme, createTuiProviderAuthOrchestration } from "../src/index.ts";
 import { createInMemoryTestRuntime } from "./support/in-memory-runtime.ts";
 import { createTestTerminal } from "./support/test-terminal.ts";
 
@@ -53,7 +50,7 @@ describe("provider authentication overlay", () => {
       }),
       authenticateProvider: async (
         provider: string,
-        callbacks: Parameters<NonNullable<NoesisTuiRuntime["authenticateProvider"]>>[1],
+        callbacks: Parameters<NonNullable<NoesisClientPort["authenticateProvider"]>>[1],
       ) => {
         received = await callbacks.prompt({
           type: "secret",
@@ -123,7 +120,7 @@ describe("provider authentication overlay", () => {
       }),
       authenticateProvider: async (
         provider: string,
-        callbacks: Parameters<NonNullable<NoesisTuiRuntime["authenticateProvider"]>>[1],
+        callbacks: Parameters<NonNullable<NoesisClientPort["authenticateProvider"]>>[1],
       ) => {
         loginSignal = callbacks.signal;
         if (!callbacks.signal) throw new Error("Expected the authentication signal");
@@ -166,7 +163,7 @@ describe("provider authentication overlay", () => {
       }),
       authenticateProvider: async (
         provider: string,
-        callbacks: Parameters<NonNullable<NoesisTuiRuntime["authenticateProvider"]>>[1],
+        callbacks: Parameters<NonNullable<NoesisClientPort["authenticateProvider"]>>[1],
       ) => {
         callbacks.notify({
           type: "auth_url",
@@ -209,7 +206,7 @@ describe("provider authentication overlay", () => {
       }),
       authenticateProvider: async (
         _provider: string,
-        callbacks: Parameters<NonNullable<NoesisTuiRuntime["authenticateProvider"]>>[1],
+        callbacks: Parameters<NonNullable<NoesisClientPort["authenticateProvider"]>>[1],
       ) => {
         const submitted = await callbacks.prompt({ type: "secret", message: "Paste API key" });
         throw new Error(`Provider rejected ${submitted}`);
@@ -246,7 +243,7 @@ describe("provider authentication overlay", () => {
       }),
       authenticateProvider: async (
         provider: string,
-        callbacks: Parameters<NonNullable<NoesisTuiRuntime["authenticateProvider"]>>[1],
+        callbacks: Parameters<NonNullable<NoesisClientPort["authenticateProvider"]>>[1],
       ) => {
         const submitted = await callbacks.prompt({ type: "secret", message: "Paste API key" });
         callbacks.notify({ type: "progress", message: `Validating ${submitted}` });

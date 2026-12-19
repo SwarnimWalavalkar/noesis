@@ -1,9 +1,10 @@
+import { createClientRequestStore } from "@noesis/runtime";
+import type { ModelRoute, ProviderAuthStatus, ProviderAuthenticationRequest } from "@noesis/protocol";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { initializeNoesisConfig, noesisConfigPath, resolveNoesisConfig } from "@noesis/config";
 import { createPiAgentRoleRunner, createPiAgentRuntime } from "@noesis/runtime-pi";
-import type { TuiModelRoute, TuiProviderAuthenticationRequest, TuiProviderAuthStatus } from "@noesis/tui";
 import { afterEach, expect, test } from "vitest";
 import { createApplicationRuntimeComposition } from "../src/runtime-composition.ts";
 import {
@@ -19,7 +20,7 @@ afterEach(async () => {
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 
-const route = (provider: string, model: string, thinkingLevels: TuiModelRoute["thinkingLevels"]) =>
+const route = (provider: string, model: string, thinkingLevels: ModelRoute["thinkingLevels"]) =>
   Object.freeze({
     provider,
     providerName: provider === CONTROLLED_PI_PROVIDER ? "Controlled" : "Other Provider",
@@ -30,11 +31,11 @@ const route = (provider: string, model: string, thinkingLevels: TuiModelRoute["t
     allowsCustomModelIds: false,
   });
 
-test("Pi codemode inspects and updates configuration and signs in through the elicitation bridge", async () => {
+test("Pi codemode inspects and updates configuration and signs in through a stored request", async () => {
   const home = await mkdtemp(join(tmpdir(), "noesis-agent-configuration-"));
   roots.push(home);
   const signedIn = new Set<string>([CONTROLLED_PI_PROVIDER]);
-  const signInRequests: TuiProviderAuthenticationRequest[] = [];
+  const signInRequests: ProviderAuthenticationRequest[] = [];
   const source = `
     const before = await tools.config.inspect({});
     const providers = await tools.providers.list({});
@@ -71,10 +72,20 @@ test("Pi codemode inspects and updates configuration and signs in through the el
     env: {},
     cli: { provider: CONTROLLED_PI_PROVIDER, model: CONTROLLED_PI_MODEL },
   });
-  const status = async (provider: string): Promise<TuiProviderAuthStatus> => ({
+  const status = async (provider: string): Promise<ProviderAuthStatus> => ({
     provider,
     configured: signedIn.has(provider),
     source: signedIn.has(provider) ? "stored-api-key" : "none",
+  });
+  const requests = createClientRequestStore();
+  requests.followRequests(([request]) => {
+    if (request?.kind !== "provider-sign-in") return;
+    signInRequests.push(request.signIn);
+    signedIn.add(request.signIn.providerId);
+    void requests.answerRequest(request.requestId, {
+      kind: "provider-sign-in",
+      result: { action: "accept" },
+    });
   });
   const runtime = await createApplicationRuntimeComposition({
     config,
@@ -84,13 +95,7 @@ test("Pi codemode inspects and updates configuration and signs in through the el
     ],
     providerAuthStatus: status,
     authenticateProvider: async (provider) => await status(provider),
-    interactions: {
-      authenticateProvider: async (request) => {
-        signInRequests.push(request);
-        signedIn.add(request.providerId);
-        return { action: "accept" };
-      },
-    },
+    requests,
     createAgent: (codeExecution) => createPiAgentRuntime(home, controlled.models, { codeExecution }),
     createRoleRunner: (configurations) => createPiAgentRoleRunner(home, controlled.models, configurations),
   });

@@ -1,8 +1,8 @@
-import type { TuiFormField } from "./interaction.ts";
+import type { FormField } from "@noesis/protocol";
 
-type TextField = Extract<TuiFormField, { readonly type: "text" | "secret" }>;
-type NumberField = Extract<TuiFormField, { readonly type: "number" }>;
-type MultiselectField = Extract<TuiFormField, { readonly type: "multiselect" }>;
+type TextField = Extract<FormField, { readonly type: "text" | "secret" }>;
+type NumberField = Extract<FormField, { readonly type: "number" }>;
+type MultiselectField = Extract<FormField, { readonly type: "multiselect" }>;
 
 function validDate(value: string): boolean {
   const match = /^(\d{4})-(\d{2})-(\d{2})$/u.exec(value);

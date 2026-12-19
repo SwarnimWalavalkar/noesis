@@ -1,3 +1,4 @@
+import type { ModelRoute, NoesisClientPort } from "@noesis/protocol";
 import {
   BUILT_IN_AGENT_DEFAULTS,
   BUILT_IN_REFLECTION_DEFAULTS,
@@ -12,18 +13,18 @@ import {
 import { JsonValueSchema, toJsonValue } from "@noesis/domain";
 import { DEFAULT_CONTEXT_TOKEN_BUDGET } from "@noesis/runtime";
 import { defineTool, type ToolDefinition } from "@noesis/tools";
-import type { NoesisTuiRuntime, TuiInteractionBridge, TuiModelRoute } from "@noesis/tui";
+import type { ClientRequestStore } from "@noesis/runtime";
 import { z } from "zod";
 
 export interface ConfigurationPort {
   readonly current: () => ResolvedNoesisConfig;
   /** Writes the patch, rereads the file, and makes the result the live configuration. */
   readonly update: (patch: NoesisConfigPatch) => Promise<ResolvedNoesisConfig>;
-  readonly listModelRoutes?: () => readonly TuiModelRoute[];
-  readonly refreshModelRoutes?: (signal?: AbortSignal) => Promise<readonly TuiModelRoute[]>;
-  readonly providerAuthStatus?: NonNullable<NoesisTuiRuntime["providerAuthStatus"]>;
-  readonly disconnectProvider?: NonNullable<NoesisTuiRuntime["disconnectProvider"]>;
-  readonly interactions?: Pick<TuiInteractionBridge["handlers"], "authenticateProvider">;
+  readonly listModelRoutes?: () => readonly ModelRoute[];
+  readonly refreshModelRoutes?: (signal?: AbortSignal) => Promise<readonly ModelRoute[]>;
+  readonly providerAuthStatus?: NonNullable<NoesisClientPort["providerAuthStatus"]>;
+  readonly disconnectProvider?: NonNullable<NoesisClientPort["disconnectProvider"]>;
+  readonly interactions?: Pick<ClientRequestStore["ask"], "authenticateProvider">;
 }
 
 const FOREGROUND_ROUTE_TIMING =
@@ -161,7 +162,7 @@ const patched = <T>(next: T | null | undefined, kept: T, cleared: T): T =>
 
 /** A model that lists no reasoning levels supports only `off`, as the route picker shows. */
 export const supportedThinkingLevels = (
-  route: Pick<TuiModelRoute, "thinkingLevels">,
+  route: Pick<ModelRoute, "thinkingLevels">,
 ): readonly Route["thinkingLevel"][] => (route.thinkingLevels.length > 0 ? route.thinkingLevels : ["off"]);
 
 const sameRoute = (left: Route, right: Route): boolean => AGENT_KEYS.every((key) => left[key] === right[key]);
@@ -357,7 +358,7 @@ const ProviderAuthenticationOutputSchema = z.strictObject({
 
 /** Foreground adapters for Noesis's configuration and provider credentials, bound to the current session's route. */
 export function createConfigurationTools(port: ConfigurationPort, session: Route): readonly ToolDefinition[] {
-  const routes = async (signal?: AbortSignal): Promise<readonly TuiModelRoute[]> => {
+  const routes = async (signal?: AbortSignal): Promise<readonly ModelRoute[]> => {
     if (!port.refreshModelRoutes) return port.listModelRoutes?.() ?? [];
     try {
       return await port.refreshModelRoutes(signal);
@@ -367,13 +368,13 @@ export function createConfigurationTools(port: ConfigurationPort, session: Route
   };
   const knownRoutes = async (provider: string, model: string | undefined, signal: AbortSignal) => {
     const listed = port.listModelRoutes?.() ?? [];
-    const matches = (candidate: readonly TuiModelRoute[]) =>
+    const matches = (candidate: readonly ModelRoute[]) =>
       candidate.some(
         (route) => route.provider === provider && (model === undefined || route.model === model),
       );
     return matches(listed) ? listed : await routes(signal);
   };
-  const providerName = (catalog: readonly TuiModelRoute[], provider: string): string =>
+  const providerName = (catalog: readonly ModelRoute[], provider: string): string =>
     catalog.find((route) => route.provider === provider)?.providerName ?? provider;
 
   /** Rejects routes the model catalog does not offer. Skipped when no catalog is available. */

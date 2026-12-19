@@ -25,7 +25,7 @@ import {
   type PiFrozenToolCatalog,
   type RoleBackendRequest,
 } from "@noesis/runtime-pi";
-import { createTuiInteractionBridge } from "@noesis/tui";
+import { createClientRequestStore } from "@noesis/runtime";
 import { createWorkspaceStore } from "@noesis/workspace";
 import { afterEach, describe, expect, test } from "vitest";
 import { z } from "zod";
@@ -504,7 +504,7 @@ describe("apps/noesis production control-plane composition", () => {
             throw new Error("Sampling is not expected");
           },
         }),
-        interactions: createTuiInteractionBridge(),
+        requests: createClientRequestStore(),
         openUrl: async () => undefined,
         workspaceTrusted: true,
       });

@@ -1,3 +1,16 @@
+import type {
+  ClientRequest,
+  ElicitationValue,
+  FormElicitationRequest,
+  FormElicitationResult,
+  FormField,
+  NoesisClientPort,
+  ProviderAuthenticationRequest,
+  ProviderAuthenticationResult,
+  RequestAnswer,
+  UrlElicitationRequest,
+  UrlElicitationResult,
+} from "@noesis/protocol";
 import {
   Input,
   matchesKey,
@@ -6,7 +19,6 @@ import {
   type TUI,
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
-import { createConditionalObject } from "@noesis/domain";
 import {
   validateMultiselectField,
   validateNumberField,
@@ -25,303 +37,105 @@ const urlDomain = (url: string): string => {
   }
 };
 
-export type TuiElicitationValue = string | number | boolean | readonly string[];
-
-export type TuiFormField =
-  | {
-      readonly type: "text" | "secret";
-      readonly name: string;
-      readonly label: string;
-      readonly description?: string;
-      readonly required?: boolean;
-      readonly defaultValue?: string;
-      readonly minLength?: number;
-      readonly maxLength?: number;
-      readonly format?: "date" | "uri" | "email" | "date-time";
-    }
-  | {
-      readonly type: "number";
-      readonly name: string;
-      readonly label: string;
-      readonly description?: string;
-      readonly required?: boolean;
-      readonly defaultValue?: number;
-      readonly integer?: boolean;
-      readonly minimum?: number;
-      readonly maximum?: number;
-    }
-  | {
-      readonly type: "boolean";
-      readonly name: string;
-      readonly label: string;
-      readonly description?: string;
-      readonly defaultValue?: boolean;
-    }
-  | {
-      readonly type: "select";
-      readonly name: string;
-      readonly label: string;
-      readonly description?: string;
-      readonly required?: boolean;
-      readonly choices: readonly { readonly value: string; readonly label: string }[];
-      readonly defaultValue?: string;
-    }
-  | {
-      readonly type: "multiselect";
-      readonly name: string;
-      readonly label: string;
-      readonly description?: string;
-      readonly required?: boolean;
-      readonly choices: readonly { readonly value: string; readonly label: string }[];
-      readonly defaultValue?: readonly string[];
-      readonly minItems?: number;
-      readonly maxItems?: number;
-    };
-
-/** `source` names who is asking, such as an MCP server or Noesis itself. */
-export interface TuiFormElicitationRequest {
-  readonly source: string;
-  readonly title: string;
-  readonly message: string;
-  readonly fields: readonly TuiFormField[];
-}
-
-export interface TuiUrlElicitationRequest {
-  readonly source: string;
-  readonly elicitationId: string;
-  readonly title: string;
-  readonly message: string;
-  readonly url: string;
-}
-
-/** Runs the same provider sign-in flow as `/provider`. Entered values stay inside that flow. */
-export interface TuiProviderAuthenticationRequest {
-  readonly providerId: string;
-  readonly providerName: string;
-  readonly reason: string;
-}
-
-export type TuiFormElicitationResult =
-  | {
-      readonly action: "accept";
-      readonly values: Readonly<Record<string, TuiElicitationValue>>;
-    }
-  | { readonly action: "decline" | "cancel" };
-
-export type TuiUrlElicitationResult = {
-  readonly action: "accept" | "decline" | "cancel";
-};
-
-export type TuiProviderAuthenticationResult =
-  | { readonly action: "accept" | "cancel" }
-  | { readonly action: "error"; readonly message: string };
-
 export interface PresentedInteraction<T> {
   readonly result: Promise<T>;
   readonly cancel: () => void;
 }
 
 export interface TuiInteractionPresenter {
-  readonly presentForm: (
-    request: TuiFormElicitationRequest,
-  ) => PresentedInteraction<TuiFormElicitationResult>;
-  readonly presentUrl: (request: TuiUrlElicitationRequest) => PresentedInteraction<TuiUrlElicitationResult>;
+  readonly presentForm: (request: FormElicitationRequest) => PresentedInteraction<FormElicitationResult>;
+  readonly presentUrl: (request: UrlElicitationRequest) => PresentedInteraction<UrlElicitationResult>;
   readonly presentProviderAuthentication: (
-    request: TuiProviderAuthenticationRequest,
-  ) => PresentedInteraction<TuiProviderAuthenticationResult>;
+    request: ProviderAuthenticationRequest,
+  ) => PresentedInteraction<ProviderAuthenticationResult>;
+}
+
+function presentRequest(
+  presenter: TuiInteractionPresenter,
+  request: ClientRequest,
+): PresentedInteraction<RequestAnswer> {
+  if (request.kind === "form") {
+    const shown = presenter.presentForm(request.form);
+    return {
+      result: shown.result.then(
+        (result) => ({ kind: "form", result }),
+        () => ({ kind: "form", result: { action: "cancel" } }),
+      ),
+      cancel: shown.cancel,
+    };
+  }
+  if (request.kind === "url") {
+    const shown = presenter.presentUrl(request.url);
+    return {
+      result: shown.result.then(
+        (result) => ({ kind: "url", result }),
+        () => ({ kind: "url", result: { action: "cancel" } }),
+      ),
+      cancel: shown.cancel,
+    };
+  }
+  const shown = presenter.presentProviderAuthentication(request.signIn);
+  return {
+    result: shown.result.then(
+      (result) => ({ kind: "provider-sign-in", result }),
+      () => ({ kind: "provider-sign-in", result: { action: "cancel" } }),
+    ),
+    cancel: shown.cancel,
+  };
 }
 
 /**
- * Runtime code asks the user to complete sensitive or interactive steps through this bridge.
- * Requests wait in order until the TUI attaches and settle as cancelled on abort or shutdown.
+ * Shows the runtime's waiting requests one at a time, oldest first, and sends back the answers.
+ * A request settled elsewhere closes here. Stopping closes the open one but leaves it waiting,
+ * because another client may still answer it.
  */
-export interface TuiInteractionBridge {
-  readonly handlers: {
-    readonly elicitForm: (
-      request: TuiFormElicitationRequest,
-      signal?: AbortSignal,
-    ) => Promise<TuiFormElicitationResult>;
-    readonly elicitUrl: (
-      request: TuiUrlElicitationRequest,
-      signal?: AbortSignal,
-    ) => Promise<TuiUrlElicitationResult>;
-    readonly authenticateProvider: (
-      request: TuiProviderAuthenticationRequest,
-      signal?: AbortSignal,
-    ) => Promise<TuiProviderAuthenticationResult>;
-  };
-  /** Settles the exact URL request named by a completion notification from its source. */
-  readonly completeUrl: (source: string, elicitationId: string) => boolean;
-  /** Attaches the mounted TUI. The returned detach function cancels all unresolved requests. */
-  readonly attach: (presenter: TuiInteractionPresenter) => () => void;
-  /** Permanently closes the bridge and settles every current or future request as cancelled. */
-  readonly shutdown: () => void;
-  readonly pendingCount: () => number;
-}
+export function presentClientRequests(
+  port: Pick<NoesisClientPort, "followRequests" | "answerRequest">,
+  presenter: TuiInteractionPresenter,
+): () => void {
+  let waiting: readonly ClientRequest[] = [];
+  let shown: { readonly requestId: string; readonly close: () => void; answered: boolean } | undefined;
+  let stopped = false;
 
-interface PendingInteraction {
-  readonly present: (presenter: TuiInteractionPresenter) => {
-    readonly done: Promise<void>;
-    readonly cancel: () => void;
-  };
-  readonly settleCancelled: () => void;
-  readonly urlCompletion?: {
-    readonly source: string;
-    readonly elicitationId: string;
-    readonly accept: () => void;
-  };
-}
-
-export function createTuiInteractionBridge(): TuiInteractionBridge {
-  let presenter: TuiInteractionPresenter | undefined;
-  let active: { readonly pending: PendingInteraction; readonly cancel: () => void } | undefined;
-  let closed = false;
-  const queue: PendingInteraction[] = [];
-
-  const drain = (): void => {
-    if (closed || active || !presenter) return;
-    const pending = queue.shift();
-    if (!pending) return;
-    const presented = pending.present(presenter);
-    const current = { pending, cancel: presented.cancel };
-    active = current;
-    void presented.done.then(() => {
-      if (active !== current) return;
-      active = undefined;
-      drain();
-    });
+  const showNext = (): void => {
+    const request = waiting[0];
+    if (stopped || shown || !request) return;
+    const presented = presentRequest(presenter, request);
+    const current = { requestId: request.requestId, close: presented.cancel, answered: false };
+    shown = current;
+    void presented.result
+      .then(async (answer) => {
+        if (shown !== current) return;
+        current.answered = true;
+        await port.answerRequest(request.requestId, answer);
+      })
+      .catch(() => undefined)
+      .then(() => {
+        // Still shown means the answer never settled the request, so ask again.
+        if (shown !== current) return;
+        shown = undefined;
+        showNext();
+      });
   };
 
-  const cancelPending = (pending: PendingInteraction): void => {
-    if (active?.pending === pending) {
-      const current = active;
-      active = undefined;
-      current.cancel();
-      pending.settleCancelled();
-      drain();
-      return;
+  const unfollow = port.followRequests((pending) => {
+    waiting = pending;
+    const current = shown;
+    if (current && !pending.some(({ requestId }) => requestId === current.requestId)) {
+      shown = undefined;
+      if (!current.answered) current.close();
     }
-    const index = queue.indexOf(pending);
-    if (index < 0) return;
-    queue.splice(index, 1);
-    pending.settleCancelled();
-  };
-
-  const cancelAll = (): void => {
-    const current = active;
-    active = undefined;
-    current?.cancel();
-    current?.pending.settleCancelled();
-    for (const pending of queue.splice(0)) pending.settleCancelled();
-  };
-
-  const enqueue = <T>(
-    present: (presenter: TuiInteractionPresenter) => PresentedInteraction<T>,
-    cancelled: T,
-    signal?: AbortSignal,
-    url?: { readonly source: string; readonly elicitationId: string; readonly accepted: T },
-  ): Promise<T> => {
-    if (closed || signal?.aborted) return Promise.resolve(cancelled);
-    return new Promise<T>((resolve) => {
-      let settled = false;
-      const abort = (): void => cancelPending(pending);
-      const finish = (result: T): void => {
-        if (settled) return;
-        settled = true;
-        signal?.removeEventListener("abort", abort);
-        resolve(result);
-      };
-      const pending: PendingInteraction = createConditionalObject({
-        present: (current: TuiInteractionPresenter) => {
-          const presented = present(current);
-          return {
-            done: presented.result.then(finish, () => finish(cancelled)),
-            cancel: presented.cancel,
-          };
-        },
-        settleCancelled: () => finish(cancelled),
-      } as const)
-        .addOptional(
-          url
-            ? {
-                urlCompletion: {
-                  source: url.source,
-                  elicitationId: url.elicitationId,
-                  accept: () => finish(url.accepted),
-                },
-              }
-            : undefined,
-        )
-        .finish();
-      queue.push(pending);
-      signal?.addEventListener("abort", abort, { once: true });
-      drain();
-    });
-  };
-
-  return Object.freeze({
-    handlers: Object.freeze({
-      elicitForm: (request: TuiFormElicitationRequest, signal?: AbortSignal) =>
-        enqueue<TuiFormElicitationResult>(
-          (current) => current.presentForm(request),
-          { action: "cancel" },
-          signal,
-        ),
-      elicitUrl: (request: TuiUrlElicitationRequest, signal?: AbortSignal) =>
-        enqueue<TuiUrlElicitationResult>(
-          (current) => current.presentUrl(request),
-          { action: "cancel" },
-          signal,
-          { source: request.source, elicitationId: request.elicitationId, accepted: { action: "accept" } },
-        ),
-      authenticateProvider: (request: TuiProviderAuthenticationRequest, signal?: AbortSignal) =>
-        enqueue<TuiProviderAuthenticationResult>(
-          (current) => current.presentProviderAuthentication(request),
-          { action: "cancel" },
-          signal,
-        ),
-    }),
-    completeUrl(source: string, elicitationId: string) {
-      const pending = [active?.pending, ...queue].find(
-        (candidate) =>
-          candidate?.urlCompletion?.source === source &&
-          candidate.urlCompletion.elicitationId === elicitationId,
-      );
-      if (!pending?.urlCompletion) return false;
-      if (active?.pending === pending) {
-        const current = active;
-        active = undefined;
-        current.cancel();
-      } else {
-        const index = queue.indexOf(pending);
-        if (index >= 0) queue.splice(index, 1);
-      }
-      pending.urlCompletion.accept();
-      drain();
-      return true;
-    },
-    attach(nextPresenter: TuiInteractionPresenter) {
-      if (closed) return () => undefined;
-      if (presenter && presenter !== nextPresenter) cancelAll();
-      presenter = nextPresenter;
-      drain();
-      let attached = true;
-      return () => {
-        if (!attached) return;
-        attached = false;
-        if (presenter !== nextPresenter) return;
-        presenter = undefined;
-        cancelAll();
-      };
-    },
-    shutdown() {
-      if (closed) return;
-      closed = true;
-      presenter = undefined;
-      cancelAll();
-    },
-    pendingCount: () => queue.length + (active ? 1 : 0),
+    showNext();
   });
+
+  return () => {
+    if (stopped) return;
+    stopped = true;
+    unfollow();
+    const current = shown;
+    shown = undefined;
+    current?.close();
+  };
 }
 
 interface ElicitationOverlay extends Component {
@@ -329,15 +143,15 @@ interface ElicitationOverlay extends Component {
 }
 
 function createFormOverlay(
-  request: TuiFormElicitationRequest,
+  request: FormElicitationRequest,
   options: {
     readonly colorEnabled: boolean;
     readonly height: () => number;
     readonly requestRender: () => void;
-    readonly settle: (result: TuiFormElicitationResult) => void;
+    readonly settle: (result: FormElicitationResult) => void;
   },
 ): ElicitationOverlay {
-  const values: Record<string, TuiElicitationValue> = {};
+  const values: Record<string, ElicitationValue> = {};
   let fieldIndex = 0;
   let choiceIndex = 0;
   let multiSelected = new Set<string>();
@@ -345,7 +159,7 @@ function createFormOverlay(
   let error: string | undefined;
   let settled = false;
 
-  const field = (): TuiFormField | undefined => request.fields[fieldIndex];
+  const field = (): FormField | undefined => request.fields[fieldIndex];
   const resetFieldSelection = (): void => {
     const current = field();
     choiceIndex =
@@ -383,7 +197,7 @@ function createFormOverlay(
     input = next;
   };
 
-  const finish = (result: TuiFormElicitationResult): void => {
+  const finish = (result: FormElicitationResult): void => {
     if (settled) return;
     settled = true;
     options.settle(result);
@@ -580,15 +394,15 @@ function createFormOverlay(
 }
 
 function createUrlOverlay(
-  request: TuiUrlElicitationRequest,
+  request: UrlElicitationRequest,
   options: {
     readonly colorEnabled: boolean;
     readonly height: () => number;
-    readonly settle: (result: TuiUrlElicitationResult) => void;
+    readonly settle: (result: UrlElicitationResult) => void;
   },
 ): ElicitationOverlay {
   let settled = false;
-  const finish = (result: TuiUrlElicitationResult): void => {
+  const finish = (result: UrlElicitationResult): void => {
     if (settled) return;
     settled = true;
     options.settle(result);
@@ -672,8 +486,8 @@ export function createTuiInteractionPresenter(options: {
   };
 
   return Object.freeze({
-    presentForm: (request: TuiFormElicitationRequest) =>
-      present<TuiFormElicitationResult>((settle) =>
+    presentForm: (request: FormElicitationRequest) =>
+      present<FormElicitationResult>((settle) =>
         createFormOverlay(request, {
           colorEnabled: options.colorEnabled,
           height: options.height,
@@ -681,8 +495,8 @@ export function createTuiInteractionPresenter(options: {
           settle,
         }),
       ),
-    presentUrl: (request: TuiUrlElicitationRequest) =>
-      present<TuiUrlElicitationResult>((settle) =>
+    presentUrl: (request: UrlElicitationRequest) =>
+      present<UrlElicitationResult>((settle) =>
         createUrlOverlay(request, {
           colorEnabled: options.colorEnabled,
           height: options.height,
@@ -693,7 +507,7 @@ export function createTuiInteractionPresenter(options: {
           },
         }),
       ),
-    presentProviderAuthentication: (request: TuiProviderAuthenticationRequest) =>
+    presentProviderAuthentication: (request: ProviderAuthenticationRequest) =>
       options.authenticateProvider?.(request) ?? {
         result: Promise.resolve({ action: "error", message: "Provider sign-in isn't available here." }),
         cancel: () => undefined,

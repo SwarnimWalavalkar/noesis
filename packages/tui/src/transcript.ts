@@ -1,7 +1,7 @@
+import { collaborationReminderBody } from "@noesis/protocol";
 import { attachmentLabel } from "./attachment-label.ts";
 import { visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { createConditionalObject, isJsonObject, type JsonValue } from "@noesis/domain";
-import { collaborationReminderBody } from "@noesis/runtime";
 import { EXECUTE_ACTION_NAME, formatCount, sourceOf, summarizeAction } from "./action-summary.ts";
 import { renderRichText } from "./rich-text.ts";
 import {

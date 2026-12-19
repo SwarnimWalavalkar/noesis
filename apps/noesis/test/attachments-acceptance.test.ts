@@ -1,3 +1,4 @@
+import type { TurnInteractionEvent } from "@noesis/protocol";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -59,6 +60,15 @@ function imagesIn(prompt: ControlledPiPrompt | undefined): readonly string[] {
   );
 }
 type Application = Awaited<ReturnType<typeof createApplicationRuntimeComposition>>;
+function followEvents(
+  runtime: Application,
+  trailId: string,
+  onEvent: (event: TurnInteractionEvent) => void,
+): () => void {
+  return runtime.followSession(trailId, (frame) => {
+    if (frame.type === "event") onEvent(frame.event);
+  });
+}
 async function send(
   runtime: Application,
   trailId: string,
@@ -66,20 +76,16 @@ async function send(
   attachments?: readonly ComposerAttachmentInput[],
 ) {
   const settled = Promise.withResolvers<void>();
-  await runtime.interact(
-    trailId,
-    { type: "submit", text, attachments: attachments ?? [] },
-    {
-      onEvent: (event) => {
-        if (event.type === "turn-settled") {
-          if (event.outcome === "failed") settled.reject(new Error(event.error));
-          else settled.resolve();
-        }
-        if (event.type === "interaction-failed") settled.reject(new Error(event.error));
-      },
-    },
-  );
+  const stop = followEvents(runtime, trailId, (event) => {
+    if (event.type === "turn-settled") {
+      if (event.outcome === "failed") settled.reject(new Error(event.error));
+      else settled.resolve();
+    }
+    if (event.type === "interaction-failed") settled.reject(new Error(event.error));
+  });
+  await runtime.interact(trailId, { type: "submit", text, attachments: attachments ?? [] });
   await settled.promise;
+  stop();
 }
 test("image-only submission reaches Pi and retains artifact references through reopen and fork", async () => {
   const { prompts, open } = await fixture(true);
@@ -135,19 +141,14 @@ test("generic file queue restoration retains exact references and exposes readab
       attachments: restored.restoredAttachments ?? [],
     });
     const settled = Promise.withResolvers<void>();
-    await runtime.interact(
-      trail.trailId,
-      { type: "resume-queue" },
-      {
-        onEvent: (event) => {
-          if (event.type === "interaction-failed") settled.reject(new Error(event.error));
-          if (event.type === "turn-settled") {
-            if (event.outcome === "failed") settled.reject(new Error(event.error));
-            else settled.resolve();
-          }
-        },
-      },
-    );
+    followEvents(runtime, trail.trailId, (event) => {
+      if (event.type === "interaction-failed") settled.reject(new Error(event.error));
+      if (event.type === "turn-settled") {
+        if (event.outcome === "failed") settled.reject(new Error(event.error));
+        else settled.resolve();
+      }
+    });
+    await runtime.interact(trail.trailId, { type: "resume-queue" });
     await settled.promise;
     const text = prompts.at(-1)?.lastUserText ?? "";
     expect(text).toContain("notes.txt");
@@ -169,23 +170,18 @@ test.each([false])(
       const bytes = Buffer.from(image.data, "base64");
       const events: string[] = [];
       const order: string[] = [];
-      const result = await runtime.interact(
-        trail.trailId,
-        {
-          type: "submit",
-          text: "See this",
-          attachments: [{ ...image, data: bytes.toString("base64") }],
-        },
-        {
-          onEvent: (event) => {
-            if (event.type === "turn-started") order.push("started");
-            if (event.type === "agent" && event.event.type === "notice") {
-              events.push(event.event.text);
-              order.push("notice");
-            }
-          },
-        },
-      );
+      followEvents(runtime, trail.trailId, (event) => {
+        if (event.type === "turn-started") order.push("started");
+        if (event.type === "agent" && event.event.type === "notice") {
+          events.push(event.event.text);
+          order.push("notice");
+        }
+      });
+      const result = await runtime.interact(trail.trailId, {
+        type: "submit",
+        text: "See this",
+        attachments: [{ ...image, data: bytes.toString("base64") }],
+      });
       expect(result.effect).toBe("queued");
       await vi.waitFor(() => expect(runtime.getTrail(trail.trailId).turns).toHaveLength(1));
       expect(events).toEqual(["1 image couldn't be shown to the model. The file is still attached."]);
@@ -205,15 +201,7 @@ test.each([false])(
       expect(blocks.some((block) => block.type === "image")).toBe(false);
       expect(JSON.stringify(blocks)).toContain("Some attached images are not visible to you");
       events.length = 0;
-      await runtime.interact(
-        trail.trailId,
-        { type: "submit", text: "A follow-up without attachments" },
-        {
-          onEvent: (event) => {
-            if (event.type === "agent" && event.event.type === "notice") events.push(event.event.text);
-          },
-        },
-      );
+      await runtime.interact(trail.trailId, { type: "submit", text: "A follow-up without attachments" });
       await vi.waitFor(() => expect(runtime.getTrail(trail.trailId).turns).toHaveLength(2));
       expect(events).toEqual([]);
     } finally {

@@ -1,5 +1,5 @@
+import type { LearningActivitySummary } from "@noesis/protocol";
 import { createConditionalObject, type DurableJobRecord } from "@noesis/domain";
-import type { TuiLearningActivitySummary } from "@noesis/tui";
 import { CapabilityPublicationResultSchema, ProgramPromotionResultSchema } from "@noesis/learning";
 import { z } from "zod";
 
@@ -16,7 +16,7 @@ const SessionReviewResultSchema = z.looseObject({
 export function sessionReviewNotices(
   reviews: readonly DurableJobRecord[],
   userTurns: readonly { readonly turnId: string; readonly createdAt: string }[],
-): readonly TuiLearningActivitySummary[] {
+): readonly LearningActivitySummary[] {
   return Object.freeze(
     reviews.flatMap((job) => {
       if (job.status !== "completed") return [];

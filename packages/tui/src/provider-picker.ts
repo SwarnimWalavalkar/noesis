@@ -1,3 +1,4 @@
+import type { ModelRoute, NoesisClientPort, ProviderAuthStatus } from "@noesis/protocol";
 import {
   SelectList,
   type Component,
@@ -7,7 +8,6 @@ import {
   type TUI,
 } from "@earendil-works/pi-tui";
 import type { TuiProviderPickerIntent, TuiProviderPickerSelection } from "./commands.ts";
-import type { NoesisTuiRuntime, TuiModelRoute, TuiProviderAuthStatus } from "./runtime-port.ts";
 import { ANSI, elideText, safeTerminalText, styled } from "./theme.ts";
 
 interface ProviderPickerItem {
@@ -17,7 +17,7 @@ interface ProviderPickerItem {
   readonly name: string;
 }
 
-const sourceLabel = (status: TuiProviderAuthStatus | undefined, failed: boolean): string => {
+const sourceLabel = (status: ProviderAuthStatus | undefined, failed: boolean): string => {
   if (!status) return failed ? "connection status unavailable" : "checking connection";
   if (!status.configured) return "not connected";
   const source =
@@ -32,9 +32,9 @@ const sourceLabel = (status: TuiProviderAuthStatus | undefined, failed: boolean)
 };
 
 const providerRoutes = (
-  routes: readonly TuiModelRoute[],
+  routes: readonly ModelRoute[],
   currentProvider: string,
-): readonly Readonly<{ id: string; name: string; routes: readonly TuiModelRoute[] }>[] => {
+): readonly Readonly<{ id: string; name: string; routes: readonly ModelRoute[] }>[] => {
   const ids = [...new Set([...routes.map((route) => route.provider), currentProvider])];
   return ids
     .map((id) => {
@@ -49,9 +49,9 @@ const providerRoutes = (
 };
 
 const pickerItems = (
-  routes: readonly TuiModelRoute[],
+  routes: readonly ModelRoute[],
   currentProvider: string,
-  statuses: ReadonlyMap<string, TuiProviderAuthStatus>,
+  statuses: ReadonlyMap<string, ProviderAuthStatus>,
   statusFailures: ReadonlySet<string>,
 ): readonly ProviderPickerItem[] =>
   providerRoutes(routes, currentProvider).map((provider) => {
@@ -78,8 +78,8 @@ export interface TuiProviderPickerOrchestration {
 }
 
 export function createTuiProviderPickerOrchestration(options: {
-  readonly runtime: NoesisTuiRuntime;
-  readonly routes: () => readonly TuiModelRoute[];
+  readonly runtime: NoesisClientPort;
+  readonly routes: () => readonly ModelRoute[];
   readonly tui: TUI;
   readonly theme: SelectListTheme;
   readonly colorEnabled: boolean;
@@ -106,7 +106,7 @@ export function createTuiProviderPickerOrchestration(options: {
       active = new Promise<TuiProviderPickerSelection | undefined>((resolve) => {
         finish = resolve;
       });
-      const statuses = new Map<string, TuiProviderAuthStatus>();
+      const statuses = new Map<string, ProviderAuthStatus>();
       const statusFailures = new Set<string>();
       let notice: string | undefined;
       let confirmationProvider: string | undefined;

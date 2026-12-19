@@ -1,9 +1,9 @@
+import type { NoesisClientPort } from "@noesis/protocol";
 import type { OverlayHandle, TUI } from "@earendil-works/pi-tui";
 import { createConditionalObject } from "@noesis/domain";
 import type { SubAgentInspection, SubAgentRuntimeEvent } from "@noesis/agent-types";
 import { createAgentViewOverlay } from "./agent-view.ts";
 import type { NoesisView } from "./rendering.ts";
-import type { NoesisTuiRuntime } from "./runtime-port.ts";
 import { isActiveSubAgent, siblingAgents, type TuiAgentViewNavigation } from "./state.ts";
 import { startWorkingAnimation } from "./working-animation.ts";
 
@@ -37,7 +37,7 @@ export interface TuiSubAgentOrchestration {
 }
 
 export function createTuiSubAgentOrchestration(options: {
-  readonly runtime: NoesisTuiRuntime;
+  readonly runtime: NoesisClientPort;
   readonly view: NoesisView;
   readonly tui: TUI;
   readonly height: () => number;

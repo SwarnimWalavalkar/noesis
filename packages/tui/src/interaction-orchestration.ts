@@ -1,8 +1,9 @@
 import { createConditionalObject } from "@noesis/domain";
 import type { TUI } from "@earendil-works/pi-tui";
+import type { NoesisClientPort } from "@noesis/protocol";
 import {
   createTuiInteractionPresenter,
-  type TuiInteractionBridge,
+  presentClientRequests,
   type TuiInteractionPresenter,
 } from "./interaction.ts";
 
@@ -11,9 +12,9 @@ export interface TuiInteractionOrchestration {
   readonly dispose: () => void;
 }
 
-/** Attaches the mounted TUI to the runtime's elicitation bridge. */
+/** Presents the runtime's waiting requests in the mounted TUI. */
 export function createTuiInteractionOrchestration(options: {
-  readonly bridge?: TuiInteractionBridge;
+  readonly runtime: Pick<NoesisClientPort, "followRequests" | "answerRequest">;
   readonly tui: TUI;
   readonly colorEnabled: boolean;
   readonly height: () => number;
@@ -21,9 +22,9 @@ export function createTuiInteractionOrchestration(options: {
   readonly authenticateProvider: TuiInteractionPresenter["presentProviderAuthentication"];
 }): TuiInteractionOrchestration {
   let active = false;
-  let disposed = false;
   // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
-  const detach = options.bridge?.attach(
+  const stop = presentClientRequests(
+    options.runtime,
     createTuiInteractionPresenter(
       createConditionalObject({
         tui: options.tui,
@@ -42,11 +43,6 @@ export function createTuiInteractionOrchestration(options: {
   );
   return Object.freeze({
     ownsKeyboardFocus: () => active,
-    dispose() {
-      if (disposed) return;
-      disposed = true;
-      detach?.();
-      options.bridge?.shutdown();
-    },
+    dispose: stop,
   });
 }

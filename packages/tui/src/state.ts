@@ -1,10 +1,14 @@
 export { interactionViewFromSnapshot } from "./interaction-view.ts";
+import type {
+  ExecutionDetail,
+  RuntimeAgentDefaults,
+  RuntimeTranscriptEntry,
+  TrailState,
+} from "@noesis/protocol";
 import { createConditionalObject, type JsonValue, type ComposerAttachment } from "@noesis/domain";
 import type { ContextSnapshot } from "@noesis/context";
 import type { AgentRuntimeEvent, SubAgentSummary } from "@noesis/agent-types";
-import type { RuntimeAgentDefaults, RuntimeTranscriptEntry, TrailState } from "@noesis/runtime";
 import { timelineEventForAgentEvent } from "./agent-event.ts";
-import type { TuiExecutionDetail } from "./runtime-port.ts";
 import { reduceSubAgentPhase, retainActiveSubAgentPhases } from "./subagent-presentation-state.ts";
 import {
   lastContentEntryIndex,
@@ -116,7 +120,7 @@ export interface TuiInspectorState {
   readonly actionId: string;
   /** `fallback` means no durable execution record resolved and the in-memory action is shown. */
   readonly status: "loading" | "ready" | "fallback";
-  readonly detail?: TuiExecutionDetail;
+  readonly detail?: ExecutionDetail;
   readonly view: "semantic" | "raw";
   readonly scroll: number;
 }
@@ -347,7 +351,7 @@ export type NoesisTuiAction =
   | {
       readonly type: "inspector-loaded";
       readonly actionId: string;
-      readonly detail?: TuiExecutionDetail;
+      readonly detail?: ExecutionDetail;
     }
   | {
       readonly type: "inspector-scrolled";

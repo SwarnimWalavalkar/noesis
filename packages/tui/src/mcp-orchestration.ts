@@ -1,13 +1,13 @@
+import type { NoesisClientPort } from "@noesis/protocol";
 import type { OverlayHandle, TUI } from "@earendil-works/pi-tui";
 import { createMcpManagerOverlay, type McpManagerOverlay } from "./mcp-manager.ts";
-import type { NoesisTuiRuntime } from "./runtime-port.ts";
 export interface TuiMcpOrchestration {
   readonly openManager: () => void;
   readonly ownsKeyboardFocus: () => boolean;
   readonly dispose: () => Promise<void>;
 }
 export function createTuiMcpOrchestration(options: {
-  readonly runtime: NoesisTuiRuntime;
+  readonly runtime: NoesisClientPort;
   readonly tui: TUI;
   readonly colorEnabled: boolean;
   readonly height: () => number;

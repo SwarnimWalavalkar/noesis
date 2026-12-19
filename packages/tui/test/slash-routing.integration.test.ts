@@ -1,3 +1,4 @@
+import type { NoesisClientPort } from "@noesis/protocol";
 import { createPiAgentRuntime } from "@noesis/runtime-pi";
 import { describe, expect, test, vi } from "vitest";
 import {
@@ -7,7 +8,6 @@ import {
   type ControlledPiPrompt,
 } from "../../runtime-pi/test/support/controlled-pi-models.ts";
 import { startNoesisTui } from "../src/index.ts";
-import type { NoesisTuiRuntime } from "../src/runtime-port.ts";
 import { createInMemoryTestRuntime } from "./support/in-memory-runtime.ts";
 import { createTestTerminal } from "./support/test-terminal.ts";
 
@@ -24,7 +24,7 @@ function userMessages(prompt: ControlledPiPrompt): string[] {
 function fixture(
   options: {
     readonly respond?: (prompt: ControlledPiPrompt) => Promise<string>;
-    readonly decorate?: (runtime: ReturnType<typeof createInMemoryTestRuntime>) => NoesisTuiRuntime;
+    readonly decorate?: (runtime: ReturnType<typeof createInMemoryTestRuntime>) => NoesisClientPort;
   } = {},
 ) {
   // Only persistence/inspection is in memory: every model turn and steer uses Pi AgentHarness.
@@ -219,7 +219,7 @@ describe("TUI slash routing through a credential-free Pi provider", () => {
     async (mode) => {
       const release = Promise.withResolvers<void>();
       let responses = 0;
-      const interactions = vi.fn<NoesisTuiRuntime["interact"]>();
+      const interactions = vi.fn<NoesisClientPort["interact"]>();
       const app = fixture({
         respond: async () => {
           responses += 1;
@@ -248,7 +248,6 @@ describe("TUI slash routing through a credential-free Pi provider", () => {
             mode === "queued"
               ? { type: "steer" }
               : { type: "steer", text: "change direction with /run mentioned literally" },
-            expect.anything(),
           ),
         );
         release.resolve();

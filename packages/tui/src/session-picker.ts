@@ -1,4 +1,11 @@
 import {
+  compareTrailRecency,
+  type NoesisClientPort,
+  type RuntimeAgentDefaults,
+  type TrailState,
+  type TrailSummary,
+} from "@noesis/protocol";
+import {
   SelectList,
   type Component,
   type Focusable,
@@ -6,15 +13,7 @@ import {
   type SelectListTheme,
   type TUI,
 } from "@earendil-works/pi-tui";
-import {
-  compareTrailRecency,
-  type RuntimeAgentDefaults,
-  type TrailState,
-  type TrailSummary,
-} from "@noesis/runtime";
 import { ANSI, elideText, safeTerminalText, styled } from "./theme.ts";
-import type { TuiInteractionBridge } from "./interaction.ts";
-import type { NoesisTuiRuntime } from "./runtime-port.ts";
 
 export interface TuiStartOptions {
   readonly provider?: string;
@@ -30,8 +29,6 @@ export interface TuiStartOptions {
   readonly onShutdown?: () => Promise<void>;
   /** Overrides $VISUAL/$EDITOR for Ctrl+G composer editing. */
   readonly externalEditorCommand?: string;
-  /** Bridge created before runtime composition so runtime elicitation can wait for the mounted TUI. */
-  readonly interactionBridge?: TuiInteractionBridge;
   /** Opens URL elicitation in the system browser; the overlay always keeps the URL copyable. */
   readonly openUrl?: (url: string) => Promise<void>;
   readonly session?:
@@ -45,7 +42,7 @@ type TuiSessionRequest = NonNullable<TuiStartOptions["session"]>;
 export type ResolvedTuiSessionRequest = Exclude<TuiSessionRequest, { readonly mode: "continue" }>;
 
 export function resolveTuiSessionRequest(
-  runtime: NoesisTuiRuntime,
+  runtime: NoesisClientPort,
   requested: TuiSessionRequest = { mode: "new" },
 ): ResolvedTuiSessionRequest {
   if (requested.mode !== "continue") return requested;
@@ -103,7 +100,7 @@ export interface TuiSessionPickerOrchestration {
 }
 
 export function createTuiSessionPickerOrchestration(input: {
-  readonly runtime: NoesisTuiRuntime;
+  readonly runtime: NoesisClientPort;
   readonly tui: TUI;
   readonly theme: SelectListTheme;
   readonly colorEnabled: boolean;
@@ -301,7 +298,7 @@ export function createResponsiveSessionPicker(
   return responsive;
 }
 
-export async function resumableTrail(runtime: NoesisTuiRuntime, trailId: string): Promise<TrailState> {
+export async function resumableTrail(runtime: NoesisClientPort, trailId: string): Promise<TrailState> {
   try {
     return await runtime.resumeTrail(trailId);
   } catch (error) {

@@ -1,3 +1,4 @@
+import type { TurnInteractionEvent } from "@noesis/protocol";
 import { createConditionalObject } from "@noesis/domain";
 import type { AgentSteerResult } from "@noesis/agent-types";
 import type { UserIntentRecord } from "@noesis/workspace";
@@ -5,7 +6,6 @@ import { describe, expect, test } from "vitest";
 import {
   createTurnInteractionController,
   type TurnInteractionControllerOptions,
-  type TurnInteractionEvent,
   type TurnInteractionIntentStore,
 } from "../src/index.ts";
 const timestamp = (tick: number): string => `2026-07-31T00:00:${String(tick).padStart(2, "0")}.000Z`;
@@ -423,18 +423,18 @@ describe("TurnInteractionController", () => {
     ).toEqual(["withdrawn", "withdrawn"]);
     await controller.close();
   });
-  test("returns after enqueue and keeps one replaceable observer for later background events", async () => {
+  test("returns after enqueue and reports the background turn that follows", async () => {
     const intents = createIntentStore();
     const scheduler = createScheduler();
     const turn = deferred<{
       readonly outcome: "completed" | "aborted";
     }>();
     const runRequests: string[] = [];
-    const firstEvents: TurnInteractionEvent[] = [];
-    const replacementEvents: TurnInteractionEvent[] = [];
+    const events: TurnInteractionEvent[] = [];
     let id = 0;
     const controller = createTurnInteractionController({
       intents,
+      onEvent: (event) => events.push(event),
       createIntentId: () => `intent-${String(++id)}`,
       createTurnId: () => `turn-${String(++id)}`,
       now: () => timestamp(++id),
@@ -456,29 +456,16 @@ describe("TurnInteractionController", () => {
       },
       interrupt: async () => undefined,
     });
-    const queued = await controller.dispatch(
-      "session-1",
-      { type: "submit", text: "first" },
-      { onEvent: (event) => firstEvents.push(event) },
-    );
-    const second = await controller.dispatch(
-      "session-1",
-      { type: "submit", text: "second" },
-      { onEvent: (event) => replacementEvents.push(event) },
-    );
+    const queued = await controller.dispatch("session-1", { type: "submit", text: "first" });
+    const second = await controller.dispatch("session-1", { type: "submit", text: "second" });
     expect(queued.effect).toBe("queued");
     expect(second.effect).toBe("queued");
     expect(runRequests).toEqual([]);
-    expect(firstEvents).toEqual([]);
-    expect(replacementEvents).toEqual([]);
+    expect(events).toEqual([]);
     expect(scheduler.size()).toBe(1);
-    const firstCount = firstEvents.length;
     scheduler.flushOne();
     await waitUntil(() => runRequests.length === 1);
-    expect(firstEvents).toHaveLength(firstCount);
-    expect(
-      replacementEvents.filter((event) => event.type === "agent" && event.event.type === "status"),
-    ).toHaveLength(1);
+    expect(events.filter((event) => event.type === "agent" && event.event.type === "status")).toHaveLength(1);
     turn.resolve({ outcome: "completed" });
     await waitUntil(() => intents.records().some((record) => record.status === "delivered"));
     await controller.close();
@@ -1158,6 +1145,7 @@ describe("TurnInteractionController", () => {
     let id = 0;
     const controller = createTurnInteractionController({
       intents,
+      onEvent: (event) => events.push(event),
       createIntentId: () => `intent-${String(++id)}`,
       createTurnId: () => `turn-${String(++id)}`,
       now: () => timestamp(++id),
@@ -1181,11 +1169,7 @@ describe("TurnInteractionController", () => {
       },
       interrupt: async () => undefined,
     });
-    await controller.dispatch(
-      "session-1",
-      { type: "submit", text: "active" },
-      { onEvent: (event) => events.push(event) },
-    );
+    await controller.dispatch("session-1", { type: "submit", text: "active" });
     scheduler.flushOne();
     await waitUntil(async () => (await controller.inspect("session-1")).phase === "running");
     const steering = controller.dispatch("session-1", { type: "steer", text: "guide" });
@@ -1221,6 +1205,7 @@ describe("TurnInteractionController", () => {
     let id = 0;
     const controller = createTurnInteractionController({
       intents,
+      onEvent: (event) => events.push(event),
       createIntentId: () => `intent-${String(++id)}`,
       createTurnId: () => `turn-${String(++id)}`,
       now: () => timestamp(++id),
@@ -1236,11 +1221,7 @@ describe("TurnInteractionController", () => {
       },
       interrupt: async () => undefined,
     });
-    await controller.dispatch(
-      "session-1",
-      { type: "submit", text: "active" },
-      { onEvent: (event) => events.push(event) },
-    );
+    await controller.dispatch("session-1", { type: "submit", text: "active" });
     scheduler.flushOne();
     await waitUntil(() => requests.length === 1);
     await controller.dispatch("session-1", { type: "submit", text: "must stay queued" });
@@ -1485,6 +1466,7 @@ describe("TurnInteractionController", () => {
     let id = 0;
     const controller = createTurnInteractionController({
       intents,
+      onEvent: (event) => events.push(event),
       createIntentId: () => `intent-${String(++id)}`,
       createTurnId: () => `turn-${String(++id)}`,
       now: () => timestamp(++id),
@@ -1494,11 +1476,7 @@ describe("TurnInteractionController", () => {
       recordSteerDelivery: async () => undefined,
       interrupt: async () => undefined,
     });
-    await controller.dispatch(
-      "session-1",
-      { type: "submit", text: "queued" },
-      { onEvent: (event) => events.push(event) },
-    );
+    await controller.dispatch("session-1", { type: "submit", text: "queued" });
     scheduler.flushOne();
     await waitUntil(() => events.some((event) => event.type === "interaction-failed"));
     await expect(controller.inspect("session-1")).resolves.toMatchObject({

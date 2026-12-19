@@ -1,3 +1,9 @@
+import type {
+  NoesisClientPort,
+  ProviderAuthCallbacks,
+  ProviderAuthEvent,
+  ProviderAuthPrompt,
+} from "@noesis/protocol";
 import {
   Input,
   matchesKey,
@@ -11,12 +17,6 @@ import {
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import { createConditionalObject } from "@noesis/domain";
-import type {
-  NoesisTuiRuntime,
-  TuiProviderAuthCallbacks,
-  TuiProviderAuthEvent,
-  TuiProviderAuthPrompt,
-} from "./runtime-port.ts";
 import { ANSI, elideText, safeTerminalText, styled } from "./theme.ts";
 
 interface AuthPromptBody extends Component {
@@ -25,8 +25,8 @@ interface AuthPromptBody extends Component {
 }
 
 interface AuthOverlay extends Component, Focusable {
-  readonly prompt: (prompt: TuiProviderAuthPrompt) => Promise<string>;
-  readonly notify: (event: TuiProviderAuthEvent) => void;
+  readonly prompt: (prompt: ProviderAuthPrompt) => Promise<string>;
+  readonly notify: (event: ProviderAuthEvent) => void;
   readonly cancel: () => void;
   readonly secrets: ReadonlySet<string>;
   readonly clearSecrets: () => void;
@@ -119,7 +119,7 @@ function createAuthOverlay(options: {
     options.abort();
   };
 
-  const prompt = (next: TuiProviderAuthPrompt): Promise<string> =>
+  const prompt = (next: ProviderAuthPrompt): Promise<string> =>
     new Promise<string>((resolve, reject) => {
       clearBody();
       const placeholder = "placeholder" in next ? next.placeholder : undefined;
@@ -190,7 +190,7 @@ function createAuthOverlay(options: {
       options.requestRender();
     });
 
-  const notify = (event: TuiProviderAuthEvent): void => {
+  const notify = (event: ProviderAuthEvent): void => {
     if (event.type === "auth_url") {
       notes.push(
         options.openUrl ? "Opening your browser to finish sign-in." : "Finish sign-in in your browser.",
@@ -284,7 +284,7 @@ function redactedAuthenticationError(
 }
 
 export function createTuiProviderAuthOrchestration(options: {
-  readonly runtime: NoesisTuiRuntime;
+  readonly runtime: NoesisClientPort;
   readonly tui: TUI;
   readonly theme: SelectListTheme;
   readonly colorEnabled: boolean;
@@ -359,7 +359,7 @@ export function createTuiProviderAuthOrchestration(options: {
     handle.focus();
     active = { providerId, promise, settle };
     signal?.addEventListener("abort", abort, { once: true });
-    const callbacks: TuiProviderAuthCallbacks = {
+    const callbacks: ProviderAuthCallbacks = {
       signal: controller.signal,
       prompt: overlay.prompt,
       notify: overlay.notify,

@@ -27,6 +27,7 @@
       "@noesis/learning": ["packages/learning/src/index.ts"],
       "@noesis/mcp": ["packages/mcp/src/index.ts"],
       "@noesis/policy": ["packages/policy/src/index.ts"],
+      "@noesis/protocol": ["packages/protocol/src/index.ts"],
       "@noesis/runtime": ["packages/runtime/src/index.ts"],
       "@noesis/runtime-pi": ["packages/runtime-pi/src/index.ts"],
       "@noesis/tui": ["packages/tui/src/index.ts"],

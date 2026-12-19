@@ -1,4 +1,4 @@
-import type { TrailState } from "@noesis/runtime";
+import type { LearningActivitySummary, TrailState } from "@noesis/protocol";
 import { describe, expect, test, vi } from "vitest";
 import {
   learningAuditFocusId,
@@ -9,13 +9,9 @@ import {
   startLateLearningNoticeRefresh,
   learningActivityNoticeForTurn,
 } from "../src/learning-presentation.ts";
-import type { TuiLearningActivitySummary } from "../src/runtime-port.ts";
 import { initialTuiState, reduceTui } from "../src/state.ts";
 
-function activity(
-  status: TuiLearningActivitySummary["status"],
-  turnId = "turn-1",
-): TuiLearningActivitySummary {
+function activity(status: LearningActivitySummary["status"], turnId = "turn-1"): LearningActivitySummary {
   return Object.freeze({
     jobId: `job-${status}`,
     stage: "reflection",
