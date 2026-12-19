@@ -155,6 +155,7 @@ export function createServerRoutes(port: NoesisClientPort) {
         }),
       ]),
     ),
+    listProjects: request(port.listProjects, none),
     listTrailSummaries: request(
       port.listTrailSummaries,
       z.tuple([
@@ -169,6 +170,7 @@ export function createServerRoutes(port: NoesisClientPort) {
     getTrail: request(port.getTrail, oneId),
     getTranscript: request(port.getTranscript, oneId),
     resumeTrail: request(port.resumeTrail, oneId),
+    moveTrail: request(port.moveTrail, z.tuple([id, id])),
     deleteTrail: request(port.deleteTrail, oneId),
     discardTrailIfEmpty: request(port.discardTrailIfEmpty, oneId),
     forkTrail: request(port.forkTrail, z.tuple([id, z.string().optional()])),

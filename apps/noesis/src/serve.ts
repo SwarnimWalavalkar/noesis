@@ -1,18 +1,46 @@
+import { spawn } from "node:child_process";
 import { appendFileSync } from "node:fs";
-import { chmod, mkdir, writeFile } from "node:fs/promises";
+import { chmod, mkdir, open, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { connectToServer, type NoesisConnection } from "@noesis/client";
+import { setTimeout as delay } from "node:timers/promises";
+import { connectToServer, type NoesisConnection, readServerStatus, requestServerStop } from "@noesis/client";
 import type { ResolvedNoesisConfig } from "@noesis/config";
+import { createConditionalObject } from "@noesis/domain";
+import type { ServerStatus } from "@noesis/protocol";
 import { createApplicationHost } from "./host.ts";
-import { listenForClients, serverSocketPath } from "./server.ts";
+import { resolveListenAddress } from "./server-address.ts";
+import { createServerTokens } from "./server-tokens.ts";
+import { type ClientServer, listenForClients, listenForDevices, serverSocketPath } from "./server.ts";
+import { NOESIS_VERSION } from "./update.ts";
+
+/** `noesis serve` ends with this code when another process already has the home. */
+const HOME_IN_USE_EXIT_CODE = 75;
+/** Starting reads the home's whole state, which takes longest on a slow or busy machine. */
+const START_TIMEOUT_MS = 30_000;
+/** How long a process that has the home may take to answer on its socket. */
+const OWNER_TIMEOUT_MS = 10_000;
+const STOP_TIMEOUT_MS = 30_000;
+const POLL_MS = 50;
+/** These are choices of one terminal, so they are not the server's. */
+const TERMINAL_ONLY_ENVIRONMENT = [
+  "NOESIS_PROVIDER",
+  "NOESIS_MODEL",
+  "NOESIS_THINKING_LEVEL",
+  "NOESIS_SERVER_TOKEN",
+];
 
 const serverLogPath = (home: string): string => join(home, "logs", "server.log");
 
-async function openServerLog(home: string): Promise<(line: string) => void> {
+async function prepareServerLog(home: string): Promise<string> {
   const path = serverLogPath(home);
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   await writeFile(path, "", { flag: "a", mode: 0o600 });
   await chmod(path, 0o600);
+  return path;
+}
+
+async function openServerLog(home: string): Promise<(line: string) => void> {
+  const path = await prepareServerLog(home);
   return (line) => {
     try {
       appendFileSync(path, `${new Date().toISOString()} [${String(process.pid)}] ${line}\n`);
@@ -22,46 +50,169 @@ async function openServerLog(home: string): Promise<(line: string) => void> {
   };
 }
 
-/** Finds the server of this home. Windows has no Unix sockets in Node, so it never has one. */
+/** Node has no Unix sockets on Windows, so Noesis runs inside each terminal there. */
+export const serversAreSupported = process.platform !== "win32";
+
+/** Finds the server of this home. */
 export async function findServer(home: string): Promise<NoesisConnection | undefined> {
-  return process.platform === "win32" ? undefined : await connectToServer(serverSocketPath(home));
+  return serversAreSupported ? await connectToServer(serverSocketPath(home)) : undefined;
 }
 
-/** Runs the host without a TUI until SIGINT or SIGTERM. A second signal ends the process at once. */
-export async function serve(config: ResolvedNoesisConfig): Promise<void> {
-  if (process.platform === "win32")
-    throw new Error("noesis serve needs Unix sockets and can't run on Windows.");
-  const running = await findServer(config.home);
-  if (running) {
-    running.close();
-    throw new Error(`A Noesis server is already running for ${config.home}.`);
-  }
-  const stopped = new Promise<NodeJS.Signals>((resolve) => {
-    process.once("SIGINT", resolve);
-    process.once("SIGTERM", resolve);
-  });
-  const log = await openServerLog(config.home);
-  // The host takes ownership of the home first, so from here on no other server can be live.
-  const host = await createApplicationHost(config, { recoverInterruptedOperations: true, enableMcp: true });
+export async function serverStatus(home: string): Promise<ServerStatus | undefined> {
+  return serversAreSupported ? await readServerStatus(serverSocketPath(home)) : undefined;
+}
+
+const isRunning = (pid: number): boolean => {
   try {
-    const socketPath = serverSocketPath(config.home);
-    const server = await listenForClients(host, socketPath, log);
-    try {
-      log("Serving");
-      console.log(
-        `Noesis is serving ${config.home}\nSocket: ${socketPath}\nLog: ${serverLogPath(config.home)}\nPress Ctrl+C to stop.`,
+    process.kill(pid, 0);
+    return true;
+  } catch (cause) {
+    return !(cause instanceof Error && "code" in cause && cause.code === "ESRCH");
+  }
+};
+
+/** Stops the server of this home and waits until its process ended. Resolves to false when none runs. */
+export async function stopServer(home: string): Promise<boolean> {
+  const stopping = serversAreSupported ? await requestServerStop(serverSocketPath(home)) : undefined;
+  if (!stopping) return false;
+  for (const deadline = Date.now() + STOP_TIMEOUT_MS; isRunning(stopping.pid); await delay(POLL_MS))
+    if (Date.now() > deadline)
+      throw new Error(
+        `The Noesis server (process ${String(stopping.pid)}) is still finishing its work. See ${serverLogPath(home)}.`,
       );
-      log(`Stopping on ${await stopped}`);
-      server.stopAccepting();
-      await host.shutdown();
+  return true;
+}
+
+/**
+ * Attaches to the server of this home and starts one first when none runs. It goes on after this
+ * program ends, with this program's environment. Terminals that start at once end up with the same
+ * one: a home has one owner, so every other server gives up and its terminal finds the first.
+ *
+ * `defaults` are the agent options for a home that has no configuration to read them from.
+ */
+export async function startServer(home: string, defaults: readonly string[]): Promise<NoesisConnection> {
+  const [, program] = process.argv;
+  if (!program) throw new Error("Noesis can't tell which program to start the server with.");
+  const logPath = await prepareServerLog(home);
+  const before = (await stat(logPath)).size;
+  const environment = { ...process.env };
+  for (const name of TERMINAL_ONLY_ENVIRONMENT) delete environment[name];
+  const launch = async (): Promise<() => number | undefined> => {
+    const log = await open(logPath, "a");
+    try {
+      const child = spawn(
+        process.execPath,
+        [...process.execArgv, program, "serve", "--home", home, ...defaults],
+        { detached: true, stdio: ["ignore", "ignore", log.fd], env: environment },
+      );
+      child.unref();
+      let ended: number | undefined;
+      child.once("error", () => (ended = 1));
+      child.once("exit", (code) => (ended = code ?? 1));
+      return () => ended;
     } finally {
-      await server.close();
+      await log.close();
     }
+  };
+  const startedAt = Date.now();
+  let ended = await launch();
+  let ownedSince: number | undefined;
+  for (;;) {
+    const connection = await findServer(home);
+    if (connection) return connection;
+    const code = ended();
+    if (code === HOME_IN_USE_EXIT_CODE) {
+      ownedSince ??= Date.now();
+      if (Date.now() - ownedSince > OWNER_TIMEOUT_MS)
+        throw new Error(
+          `Another Noesis process is using ${home} without serving it, such as one started with --standalone. Close it and try again.`,
+        );
+      // The owner may be a server on its way out, which leaves the home to the next one.
+      await delay(POLL_MS * 5);
+      ended = await launch();
+    } else if (code !== undefined || Date.now() - startedAt > START_TIMEOUT_MS) {
+      const reason = (await readFile(logPath)).subarray(before).toString("utf8").trim();
+      throw new Error(`The Noesis server didn't start. ${reason || `See ${logPath}.`}`);
+    }
+    await delay(POLL_MS);
+  }
+}
+
+export interface ServeOptions {
+  /** `HOST:PORT` to serve clients on other devices too. */
+  readonly listen?: string;
+  readonly allowAnyAddress: boolean;
+}
+
+/** Runs the host without a TUI until it is told to stop. A second signal ends the process at once. */
+export async function serve(config: ResolvedNoesisConfig, options: ServeOptions): Promise<void> {
+  if (!serversAreSupported) throw new Error("noesis serve needs Unix sockets and can't run on Windows.");
+  const { home } = config;
+  const network =
+    options.listen === undefined
+      ? undefined
+      : await resolveListenAddress(options.listen, options.allowAnyAddress);
+  if (await serverStatus(home)) {
+    process.exitCode = HOME_IN_USE_EXIT_CODE;
+    console.error(
+      `A Noesis server is already running for ${home}. \`noesis server stop\` stops it, for example to start it with other options.`,
+    );
+    return;
+  }
+  const stopped = Promise.withResolvers<string>();
+  process.once("SIGINT", stopped.resolve);
+  process.once("SIGTERM", stopped.resolve);
+  const log = await openServerLog(home);
+  // It outlives the terminal it was started from, so it must not keep that terminal's directory busy.
+  process.chdir(home);
+  let host: Awaited<ReturnType<typeof createApplicationHost>>;
+  try {
+    // The host takes ownership of the home first, so from here on no other server can be live.
+    host = await createApplicationHost(config, { recoverInterruptedOperations: true, enableMcp: true });
+  } catch (cause) {
+    if (!(cause instanceof Error && "code" in cause && cause.code === "home-in-use")) throw cause;
+    process.exitCode = HOME_IN_USE_EXIT_CODE;
+    console.error(cause.message);
+    return;
+  }
+  const servers: ClientServer[] = [];
+  try {
+    const startedAt = new Date().toISOString();
+    const devices =
+      network &&
+      (await listenForDevices(host, { ...network, token: await createServerTokens(home).own() }, log));
+    if (devices) servers.push(devices);
+    const status = (): ServerStatus =>
+      createConditionalObject({ pid: process.pid, version: NOESIS_VERSION, startedAt })
+        .addOptional(devices ? { url: devices.url } : undefined)
+        .finish();
+    const socketPath = serverSocketPath(home);
+    // Last, because terminals take the server as started once its socket answers.
+    servers.push(
+      await listenForClients(host, socketPath, log, { status, stop: () => stopped.resolve("request") }),
+    );
+    log("Serving");
+    console.log(
+      [
+        `Noesis is serving ${home}`,
+        `Socket: ${socketPath}`,
+        ...(devices
+          ? [`Other devices: ${devices.url}`, "`noesis server token` prints the token they need."]
+          : []),
+        `Log: ${serverLogPath(home)}`,
+        "Press Ctrl+C to stop.",
+      ].join("\n"),
+    );
+    log(`Stopping on ${await stopped.promise}`);
+    for (const server of servers) server.stopAccepting();
+    await host.shutdown();
+    await Promise.all(servers.map(async (server) => await server.close()));
     log("Stopped");
   } catch (error) {
     log("Stopped because of an error");
     throw error;
   } finally {
     await host.shutdown();
+    await Promise.all(servers.map(async (server) => await server.close()));
   }
 }

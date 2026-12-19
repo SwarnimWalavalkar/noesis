@@ -72,13 +72,14 @@ export interface SubAgentSupervisor {
   }) => Promise<AgentMessageReceipt>;
   /** `waiter` identifies the joining actor so its completion notice is not duplicated. */
   readonly wait: (
+    projectId: string,
     taskId: string,
     signal?: AbortSignal,
     timeoutMs?: number,
     waiter?: AgentAddress,
   ) => Promise<SubAgentTaskResult>;
-  readonly cancel: (taskId: string, reason?: string) => Promise<SubAgentTaskResult>;
-  readonly close: (agentId: string, reason?: string) => Promise<void>;
+  readonly cancel: (projectId: string, taskId: string, reason?: string) => Promise<SubAgentTaskResult>;
+  readonly close: (projectId: string, agentId: string, reason?: string) => Promise<void>;
   readonly list: (projectId: string) => Promise<readonly SubAgentSummary[]>;
   readonly inspect: (projectId: string, agentId: string, taskId?: string) => Promise<SubAgentInspection>;
   readonly transcript: (
@@ -840,9 +841,16 @@ export function createSubAgentSupervisor(options: CreateSubAgentSupervisorOption
     }
   };
 
-  const wait: SubAgentSupervisor["wait"] = async (taskId, signal, timeoutMs, waiter) => {
-    const current = await options.workspace.operational.subAgents.getTask(taskId);
-    if (!current) throw new Error(`Subagent task ${taskId} does not exist`);
+  /** A task of another project's agent is not there for this one. */
+  const projectTask = async (projectId: string, taskId: string): Promise<SubAgentTaskRecord> => {
+    const task = await options.workspace.operational.subAgents.getTask(taskId);
+    const agent = task && (await options.workspace.operational.subAgents.get(task.agentId));
+    if (!task || agent?.projectId !== projectId) throw new Error(`Subagent task ${taskId} does not exist`);
+    return task;
+  };
+
+  const wait: SubAgentSupervisor["wait"] = async (projectId, taskId, signal, timeoutMs, waiter) => {
+    const current = await projectTask(projectId, taskId);
     if (isTerminal(current)) return taskResult(current);
     const reclaimSlot = yieldSlotWhileJoining(waiter);
     const joined = new Promise<SubAgentTaskResult>((resolve, reject) => {
@@ -894,9 +902,8 @@ export function createSubAgentSupervisor(options: CreateSubAgentSupervisorOption
     return result;
   };
 
-  const cancel: SubAgentSupervisor["cancel"] = async (taskId, reason) => {
-    const task = await options.workspace.operational.subAgents.getTask(taskId);
-    if (!task) throw new Error(`Subagent task ${taskId} does not exist`);
+  const cancel: SubAgentSupervisor["cancel"] = async (projectId, taskId, reason) => {
+    const task = await projectTask(projectId, taskId);
     if (isTerminal(task)) return taskResult(task);
     await options.taskExecution.cancel(taskId);
     const current = await options.workspace.operational.subAgents.getTask(taskId);
@@ -912,14 +919,15 @@ export function createSubAgentSupervisor(options: CreateSubAgentSupervisorOption
     return taskResult(settled);
   };
 
-  const close: SubAgentSupervisor["close"] = async (agentId, reason) => {
+  const close: SubAgentSupervisor["close"] = async (projectId, agentId, reason) => {
     await serializeAgent(agentId, async () => {
       const agent = await options.workspace.operational.subAgents.get(agentId);
-      if (!agent || agent.status === "closed") return;
+      if (!agent || agent.projectId !== projectId) throw new Error(`Subagent ${agentId} is unavailable`);
+      if (agent.status === "closed") return;
       const active = (await options.workspace.operational.subAgents.listTasks(agentId)).find(
         (task) => task.status === "pending" || task.status === "running",
       );
-      if (active) await cancel(active.taskId, reason ?? "Subagent was closed");
+      if (active) await cancel(projectId, active.taskId, reason ?? "Subagent was closed");
       const current = (await options.workspace.operational.subAgents.get(agentId)) ?? agent;
       await updateAgentStatus(current, "closed", now(), now());
     });

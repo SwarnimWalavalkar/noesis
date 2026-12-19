@@ -36,7 +36,8 @@ import {
 } from "../../../packages/runtime-pi/test/support/controlled-pi-models.ts";
 import { createScriptedAgentRoleRunner } from "../../../packages/runtime-pi/test/support/scripted-role-runner.ts";
 import { createWorkspaceRuntimeInternals } from "../../../packages/workspace/src/protected-runtime.ts";
-import { type ApplicationMcpIntegration, createApplicationMcpIntegration } from "../src/mcp-integration.ts";
+import type { ApplicationMcpIntegration } from "../src/mcp-integration.ts";
+import { createApplicationMcpIntegration } from "./support/mcp.ts";
 import { createApplicationRuntimeComposition, resolveActiveProject } from "../src/runtime-composition.ts";
 import { researchLoopControlledResponse } from "./support/research-loop-controlled-response.ts";
 const roots: string[] = [];
@@ -444,7 +445,6 @@ describe("apps/noesis production control-plane composition", () => {
         await host.close();
       },
       trustWorkspace: async () => undefined,
-      refreshGlobalServer: async () => undefined,
       listMcpServers: async () => Object.freeze([]),
       inspectMcpServer: async () => undefined,
       mutateMcp: async () => Object.freeze({ message: "unused" }),
@@ -1031,24 +1031,23 @@ describe("apps/noesis production control-plane composition", () => {
       createRoleRunner: (configurations) =>
         createPiAgentRoleRunner(process.cwd(), controlled.models, configurations),
     });
-    expect(await runtime.getTrail("session-before-admission")).toMatchObject({
-      status: "aborted",
-      turns: [],
-    });
+    // Nothing was ever said in it, so it goes when the next process starts.
+    await expect(runtime.getTrail("session-before-admission")).rejects.toThrow(
+      "Trail not found: session-before-admission",
+    );
     const listed = await runtime.listTrailSummaries();
     expect(listed.map(({ trailId }) => trailId)).toEqual(["session-after-settlement"]);
     expect(await runtime.getTrail("session-after-settlement")).toMatchObject({
       status: "aborted",
       turns: [{ input: "A completed request", output: "A completed response" }],
     });
-    await expect(runtime.resumeTrail("session-before-admission")).resolves.toMatchObject({ status: "idle" });
     await expect(runtime.resumeTrail("session-after-settlement")).resolves.toMatchObject({
       status: "idle",
       turns: [{ input: "A completed request", output: "A completed response" }],
     });
     expect(
-      await runtime.debug.workspace.operational.outcomes.listForSession("session-before-admission"),
-    ).toEqual([]);
+      await runtime.debug.workspace.operational.sessions.get("session-before-admission"),
+    ).toBeUndefined();
     await runtime.shutdown();
   });
   test("persists every top-level model action and exposes the same transcript after restart", async () => {

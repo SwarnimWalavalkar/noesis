@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import type { PiMcpSamplingPort } from "@noesis/runtime-pi";
 import { createClientRequestStore } from "@noesis/runtime";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { createApplicationMcpIntegration } from "../src/mcp-integration.ts";
+import { createApplicationMcpIntegration } from "./support/mcp.ts";
 
 const temporaryDirectories: string[] = [];
 const controlledServerFixture = join(

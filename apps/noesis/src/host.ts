@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import type { ResolvedNoesisConfig } from "@noesis/config";
-import { type ClientRequestStore, createClientRequestStore } from "@noesis/runtime";
+import { createConditionalObject } from "@noesis/domain";
+import { createClientRequestStore } from "@noesis/runtime";
 import {
   createPiAgentRoleRunner,
   createPiAgentRuntime,
@@ -12,7 +13,7 @@ import {
   type PiModelServices,
   preparePiModelSelection,
 } from "@noesis/runtime-pi";
-import { type ApplicationMcpIntegration, createApplicationMcpIntegration } from "./mcp-integration.ts";
+import { createApplicationMcp } from "./mcp-integration.ts";
 import { prepareNoesisBuiltInSkills } from "./noesis-skill.ts";
 import {
   type ApplicationRuntime,
@@ -25,49 +26,8 @@ export interface ApplicationHostOptions {
   readonly enableMcp: boolean;
   /** Defaults to the models and credentials under the configured home. */
   readonly services?: PiModelServices;
-}
-
-/**
- * Gives each project its own skills and MCP servers. All projects share the global MCP servers, so
- * a change one of them makes to a global server reaches the others.
- */
-function createProjectOpener(
-  config: ResolvedNoesisConfig,
-  services: PiModelServices,
-  requests: ClientRequestStore,
-  builtInSkills: Awaited<ReturnType<typeof prepareNoesisBuiltInSkills>>,
-  enableMcp: boolean,
-): NonNullable<ApplicationRuntimeCompositionOptions["openProject"]> {
-  const integrations = new Set<ApplicationMcpIntegration>();
-  return (project, workspaceTrusted) => {
-    const skills = createPiSkillLibrary({
-      cwd: project.root,
-      agentDirectory: join(config.home, "agent"),
-      workspaceTrusted,
-      builtInSkills,
-    });
-    if (!enableMcp) return { skills };
-    const integration = createApplicationMcpIntegration({
-      home: config.home,
-      projectDirectory: project.root,
-      sampling: createPiMcpSamplingPort({
-        models: services.models,
-        provider: config.agent.provider,
-        model: config.agent.model,
-        reasoning: config.agent.thinkingLevel,
-      }),
-      requests,
-      workspaceTrusted,
-      onGlobalChange: (name) => {
-        // A server that does not come up there is shown as failed in that project's list.
-        for (const other of integrations)
-          if (other !== integration) void other.refreshGlobalServer(name).catch(() => undefined);
-      },
-      onClose: () => integrations.delete(integration),
-    });
-    integrations.add(integration);
-    return { skills, mcp: integration };
-  };
+  /** How long a session nobody follows stays in memory after its last use. */
+  readonly idleSessionMs?: number;
 }
 
 /**
@@ -84,10 +44,32 @@ export async function createApplicationHost(
   preparePiModelSelection(services.catalog, config.agents);
   const builtInSkills = await prepareNoesisBuiltInSkills(config.home);
   const requests = createClientRequestStore();
-  const openProject = createProjectOpener(config, services, requests, builtInSkills, options.enableMcp);
-  return await createApplicationRuntimeComposition({
+  const mcp = options.enableMcp
+    ? createApplicationMcp({
+        home: config.home,
+        directory: join(config.home, "workspace"),
+        sampling: createPiMcpSamplingPort({
+          models: services.models,
+          provider: config.agent.provider,
+          model: config.agent.model,
+          reasoning: config.agent.thinkingLevel,
+        }),
+        requests,
+      })
+    : undefined;
+  const base: ApplicationRuntimeCompositionOptions = {
     config,
-    openProject,
+    openProject: (project, trusted) =>
+      createConditionalObject({
+        skills: createPiSkillLibrary({
+          cwd: project.root,
+          agentDirectory: join(config.home, "agent"),
+          workspaceTrusted: trusted,
+          builtInSkills,
+        }),
+      })
+        .addOptional(mcp ? { mcp: mcp.openProject(project.root, trusted) } : undefined)
+        .finish(),
     recoverInterruptedOperations: options.recoverInterruptedOperations,
     createAgent: (codeExecution, skills) =>
       createPiAgentRuntime(config.home, services.models, {
@@ -118,5 +100,11 @@ export async function createApplicationHost(
         maxOutputTokens: selected.maxTokens,
       });
     },
-  });
+  };
+  return await createApplicationRuntimeComposition(
+    createConditionalObject(base)
+      .addOptional(mcp ? { closeSharedServices: mcp.close } : undefined)
+      .addOptional(options.idleSessionMs === undefined ? undefined : { idleSessionMs: options.idleSessionMs })
+      .finish(),
+  );
 }

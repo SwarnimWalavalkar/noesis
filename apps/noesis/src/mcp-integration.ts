@@ -14,7 +14,9 @@ import {
   createSecureMcpSecretCredentialStore,
   mcpSecretCredentialPath,
   type ScopedMcpServer,
-  loadMcpConfig,
+  globalMcpConfigPath,
+  projectMcpConfigPath,
+  readMcpConfig,
   mcpCredentialPath,
   normalizeMcpLocalServerConfig,
   parseMcpSamplingResult,
@@ -22,14 +24,13 @@ import {
   setMcpServerEnabled,
   validateMcpElicitationResult,
   writeMcpServer,
-  type LoadedMcpConfig,
   McpServerConfigSchema,
   type McpServerConfig,
   type McpConfigScope,
   type McpElicitRequest,
   type McpElicitResult,
-  type McpHostManager,
-  type McpServerDetail,
+  type McpHostConfig,
+  type McpServerAccess,
   type McpInvocationContext,
   createMcpConnectionLifecycleFailure,
   type McpOAuthCredential,
@@ -45,16 +46,8 @@ import {
   type JsonValue,
   toJsonValue,
 } from "@noesis/domain";
-/** The MCP servers one project has: the global ones and, when it is trusted, its own. */
-export interface ApplicationMcpIntegration {
-  readonly host: McpHostManager;
-  readonly start: () => Promise<void>;
-  readonly close: () => Promise<void>;
-  /** Lets the project's own servers connect from now on. */
-  readonly trustWorkspace: () => Promise<void>;
-  /** Picks up a change another project made to a global server. */
-  readonly refreshGlobalServer: (name: string) => Promise<void>;
-  readonly listMcpServers: () => Promise<readonly McpServerSummary[]>;
+/** What can be done with MCP servers, in either scope. */
+interface McpServerManagement {
   readonly inspectMcpServer: (
     scope: McpConfigScope,
     name: string,
@@ -77,8 +70,24 @@ export interface ApplicationMcpIntegration {
     server: { readonly scope: McpConfigScope; readonly name: string },
     callbacks: Pick<SignInCallbacks, "signal" | "notify">,
   ) => Promise<void>;
+}
+/** The MCP servers one project has: the global ones, shared with every project, and its own. */
+export interface ApplicationMcpIntegration extends McpServerManagement {
+  readonly host: McpServerAccess;
+  readonly start: () => Promise<void>;
+  /** Closes the project's own servers. */
+  readonly close: () => Promise<void>;
+  /** Connects the project's own servers. Changes nothing when their configuration cannot be read. */
+  readonly trustWorkspace: () => Promise<void>;
+  readonly listMcpServers: () => Promise<readonly McpServerSummary[]>;
   readonly setSamplingAuthorizer: (authorizer: ApplicationMcpSamplingAuthorizer) => void;
   readonly setLifecycleAuthorizer: (authorizer: ApplicationMcpLifecycleAuthorizer) => void;
+}
+/** The MCP servers of one runtime. A global server is one connection, whichever projects use it. */
+export interface ApplicationMcp {
+  readonly openProject: (directory: string, trusted: boolean) => ApplicationMcpIntegration;
+  /** Closes the global servers. */
+  readonly close: () => Promise<void>;
 }
 /** BOUNDARY: MCP sampling is SDK-owned until the authorizer executes and the result parser validates it. */
 export type ApplicationMcpSamplingAuthorizer = (input: {
@@ -99,29 +108,13 @@ type ApplicationMcpLifecycleIdentity =
     };
 export type ApplicationMcpLifecycleAuthorizer = (
   input: ApplicationMcpLifecycleIdentity & {
+    readonly scope: McpConfigScope;
     readonly effect: "write" | "execute" | "network";
     readonly resource: string;
     readonly request: JsonValue;
     readonly execute: () => Promise<JsonValue>;
   },
 ) => Promise<JsonValue>;
-function hostConfig(config: LoadedMcpConfig, workspaceTrusted: boolean): LoadedMcpConfig {
-  if (workspaceTrusted) return config;
-  // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
-  const servers = new Map(
-    Object.entries(config.global.servers).map(([name, serverConfig]) => [
-      name,
-      Object.freeze({
-        name,
-        scope: "global" as const,
-        sourcePath:
-          config.installed.find((entry) => entry.scope === "global" && entry.name === name)?.sourcePath ?? "",
-        config: serverConfig,
-      }),
-    ]),
-  );
-  return Object.freeze({ ...config, servers });
-}
 function formFields(
   request: Exclude<
     McpElicitRequest["params"],
@@ -286,11 +279,7 @@ async function presentElicitation(
       : { action: result.action };
   return validateMcpElicitationResult(request, response);
 }
-function clientConfig(
-  detail: McpServerDetail | undefined,
-  config: LoadedMcpConfig["installed"][number]["config"],
-): ClientMcpServerConfig {
-  void detail;
+function clientConfig(config: McpServerConfig): ClientMcpServerConfig {
   // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
   return config.type === "local"
     ? createConditionalObject({
@@ -321,26 +310,43 @@ function validatedRemoteUrl(value: string): string {
     throw new Error("MCP remote server URL must use http:// or https://");
   return url.href;
 }
-export function createApplicationMcpIntegration(input: {
+interface McpScopeInput {
   readonly home: string;
-  readonly projectDirectory: string;
+  /** Where its stdio servers run, and the root they see outside a session's call. */
+  readonly directory: string;
   readonly sampling: PiMcpSamplingPort;
   readonly requests: ClientRequestStore;
-  readonly workspaceTrusted: boolean;
-  /** A global server or its credentials changed here, which other projects also use. */
-  readonly onGlobalChange?: (name: string) => void;
-  readonly onClose?: () => void;
-}): ApplicationMcpIntegration {
-  let { workspaceTrusted } = input;
+}
+/** The configuration, credentials and connections of the servers in one scope. */
+function createScopeServers(
+  input: McpScopeInput & { readonly scope: McpConfigScope; readonly admitted: boolean },
+) {
+  const { scope } = input;
+  let { admitted } = input;
+  const configPath =
+    scope === "global" ? globalMcpConfigPath(input.home) : projectMcpConfigPath(input.directory);
+  const target = { home: input.home, projectDirectory: input.directory, scope } as const;
   const secretStore = createSecureMcpSecretCredentialStore(mcpSecretCredentialPath(input.home));
   /** Where the newest sign-in to each server sends the page its user has to see. */
   const signInPages = new Map<string, (url: string) => void>();
-  let configPromise = loadMcpConfig(input);
-  let eventConfig: LoadedMcpConfig | undefined;
-  let host: McpHostManager;
+  const loadConfig = async (): Promise<McpHostConfig> => {
+    const { servers } = await readMcpConfig(configPath);
+    return Object.freeze({
+      servers: new Map(
+        Object.entries(servers).map(([name, config]) => [
+          name,
+          Object.freeze({ name, scope, sourcePath: configPath, config }),
+        ]),
+      ),
+    });
+  };
+  /** Servers a project wants but that are not admitted yet stay out of the host. */
+  const admittedConfig = (config: McpHostConfig): McpHostConfig =>
+    admitted ? config : Object.freeze({ servers: new Map() });
+  let installed: McpHostConfig = Object.freeze({ servers: new Map() });
   let samplingAuthorizer: ApplicationMcpSamplingAuthorizer | undefined;
   let lifecycleAuthorizer: ApplicationMcpLifecycleAuthorizer | undefined;
-  const authorizeLifecycle = async (input: {
+  const authorizeLifecycle = async (request: {
     readonly operation: string;
     readonly operationId?: string;
     readonly connectionIdentity?: string;
@@ -350,15 +356,16 @@ export function createApplicationMcpIntegration(input: {
     readonly execute: () => Promise<JsonValue>;
   }): Promise<JsonValue> => {
     if (!lifecycleAuthorizer) throw new Error("MCP lifecycle authority is not available");
-    const identity: ApplicationMcpLifecycleIdentity = input.connectionIdentity
-      ? { connectionIdentity: input.connectionIdentity }
-      : { operationId: input.operationId ?? createId(`mcp-${input.operation}`) };
+    const identity: ApplicationMcpLifecycleIdentity = request.connectionIdentity
+      ? { connectionIdentity: request.connectionIdentity }
+      : { operationId: request.operationId ?? createId(`mcp-${request.operation}`) };
     return await lifecycleAuthorizer({
       ...identity,
-      effect: input.effect,
-      resource: input.resource,
-      request: input.request,
-      execute: input.execute,
+      scope,
+      effect: request.effect,
+      resource: request.resource,
+      request: request.request,
+      execute: request.execute,
     });
   };
   const authorizeCredentialStore = (store: McpOAuthCredentialStore): McpOAuthCredentialStore => {
@@ -392,8 +399,7 @@ export function createApplicationMcpIntegration(input: {
       readonly entries: readonly McpRecentError[];
     }
   >();
-  const scopedServerKey = (scope: "global" | "project", name: string): string => `${scope}:${name}`;
-  const serverIdentity = (server: LoadedMcpConfig["installed"][number]): string =>
+  const serverIdentity = (server: ScopedMcpServer): string =>
     canonicalJson({
       scope: server.scope,
       name: server.name,
@@ -401,17 +407,11 @@ export function createApplicationMcpIntegration(input: {
       config: server.config,
     });
   const rememberEventError = (serverName: string, operation: string, message: string): void => {
-    const effective = eventConfig?.servers.get(serverName);
-    if (!effective) return;
-    const key = scopedServerKey(effective.scope, serverName);
-    const identity = canonicalJson({
-      scope: effective.scope,
-      name: effective.name,
-      sourcePath: effective.sourcePath,
-      config: effective.config,
-    });
-    const previous = recentErrors.get(key);
-    recentErrors.set(key, {
+    const server = installed.servers.get(serverName);
+    if (!server) return;
+    const identity = serverIdentity(server);
+    const previous = recentErrors.get(serverName);
+    recentErrors.set(serverName, {
       identity,
       entries: [
         ...(previous?.identity === identity ? previous.entries : []),
@@ -419,167 +419,161 @@ export function createApplicationMcpIntegration(input: {
       ].slice(-20),
     });
   };
-  const hostPromise = configPromise.then((config) => {
-    const activeConfig = hostConfig(config, workspaceTrusted);
-    eventConfig = activeConfig;
-    host = createMcpHostManager({
-      home: input.home,
-      projectDirectory: input.projectDirectory,
-      config: activeConfig,
-      resolveEnvironment: async (server) => {
-        const saved = await secretStore.read(secretKey(server));
-        if (saved?.identityDigest === secretIdentity(server)) return { ...process.env, ...saved.values };
-        return process.env;
-      },
-      credentials: authorizeCredentialStore(
-        createSecureMcpOAuthCredentialStore(mcpCredentialPath(input.home)),
-      ),
-      handlers: {
-        connect: async ({ connectionIdentity, serverName, scope, transport, execute }) => {
-          let effectFailed = false;
-          let effectFailure: unknown;
-          try {
-            await authorizeLifecycle({
-              operation: "connect",
-              connectionIdentity,
-              effect: transport === "stdio" ? "execute" : "network",
-              resource: `server:${scope}:${serverName}:connection`,
-              request: toJsonValue({ connectionIdentity, serverName, scope }),
-              execute: async () => {
-                try {
-                  await execute();
-                } catch (error) {
-                  effectFailed = true;
-                  effectFailure = error;
-                  throw error;
-                }
-                return null;
-              },
-            });
-          } catch (error) {
-            if (effectFailed) throw effectFailure;
-            throw createMcpConnectionLifecycleFailure(
-              error instanceof Error ? error.message : String(error),
-              false,
-            );
-          }
-        },
-        sample: async (serverName, request, signal, invocation) => {
-          if (!invocation)
-            throw new Error("MCP sampling is allowed only during an admitted foreground invocation");
-          if (!samplingAuthorizer) throw new Error("MCP sampling authority is not available");
-          return parseMcpSamplingResult(
-            await samplingAuthorizer({
-              serverName,
-              request,
-              signal,
-              invocation,
-              execute: async () =>
-                await adaptMcpSamplingRequest(input.sampling, request, signal, invocation.route),
-            }),
-          );
-        },
-        elicit: async (serverName, request, signal) =>
-          await presentElicitation(serverName, request, input.requests, signal),
-        onOAuthRedirect: async ({ serverName, authorizationUrl }) => {
-          signInPages.get(serverName)?.(authorizationUrl.href);
-        },
-        onEvent: (event) => {
-          if (isJsonObject(event.payload)) {
-            const error = event.payload["error"];
-            const level = event.payload["level"];
-            if (typeof error === "string") rememberEventError(event.serverName, event.type, error);
-            else if (
-              event.type === "log" &&
-              typeof level === "string" &&
-              ["error", "critical", "alert", "emergency"].includes(level)
-            ) {
-              rememberEventError(event.serverName, `log:${level}`, JSON.stringify(event.payload));
-            }
-          }
-          if (event.type !== "elicitation_complete") return;
-          const elicitationId =
-            isJsonObject(event.payload) && "elicitationId" in event.payload
-              ? event.payload["elicitationId"]
-              : undefined;
-          if (typeof elicitationId === "string") input.requests.completeUrl(event.serverName, elicitationId);
-        },
-      },
-    });
-    return host;
-  });
-  // Configuration starts loading eagerly so the host is ready for the runtime. Observe an early
-  // rejection immediately while retaining the original promise for every later consumer.
-  void hostPromise.catch(() => undefined);
-  const currentHost = async (): Promise<McpHostManager> => await hostPromise;
-  const reload = async (only?: string): Promise<void> => {
-    configPromise = loadMcpConfig(input);
-    const config = await configPromise;
-    const activeConfig = hostConfig(config, workspaceTrusted);
-    eventConfig = activeConfig;
-    for (const [key, history] of recentErrors) {
-      const installed = config.installed.find((server) => scopedServerKey(server.scope, server.name) === key);
-      if (!installed || history.identity !== serverIdentity(installed)) recentErrors.delete(key);
-    }
-    await (await currentHost()).reload(activeConfig, only);
-  };
-  const globalChanged = (scope: McpConfigScope, name: string): void => {
-    if (scope === "global") input.onGlobalChange?.(name);
-  };
-  const listMcpServers: ApplicationMcpIntegration["listMcpServers"] = async () => {
-    const [config, manager] = await Promise.all([configPromise, currentHost()]);
-    const live = new Map(manager.listServers().map((server) => [server.name, server]));
-    return Object.freeze(
-      config.installed.map((installed): McpServerSummary => {
-        const projectBlocked = installed.scope === "project" && !workspaceTrusted;
-        const shadowed = workspaceTrusted && installed.shadowed;
-        const summary = shadowed || projectBlocked ? undefined : live.get(installed.name);
-        // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
-        return Object.freeze(
-          createConditionalObject({
-            name: installed.name,
-            scope: installed.scope,
-            sourcePath: installed.sourcePath,
-            enabled: !projectBlocked && installed.config.enabled !== false,
-            type: installed.config.type,
-            status: projectBlocked
-              ? "disabled"
-              : shadowed
-                ? "overridden"
-                : (summary?.status ?? (installed.config.enabled === false ? "disabled" : "failed")),
-            capabilityCounts: summary?.capabilityCounts ?? {
-              tools: 0,
-              prompts: 0,
-              resources: 0,
-              resourceTemplates: 0,
+  const host = createMcpHostManager({
+    home: input.home,
+    projectDirectory: input.directory,
+    config: installed,
+    resolveEnvironment: async (server) => {
+      const saved = await secretStore.read(secretKey(server));
+      if (saved?.identityDigest === secretIdentity(server)) return { ...process.env, ...saved.values };
+      return process.env;
+    },
+    credentials: authorizeCredentialStore(createSecureMcpOAuthCredentialStore(mcpCredentialPath(input.home))),
+    handlers: {
+      connect: async ({ connectionIdentity, serverName, scope, transport, execute }) => {
+        let effectFailed = false;
+        let effectFailure: unknown;
+        try {
+          await authorizeLifecycle({
+            operation: "connect",
+            connectionIdentity,
+            effect: transport === "stdio" ? "execute" : "network",
+            resource: `server:${scope}:${serverName}:connection`,
+            request: toJsonValue({ connectionIdentity, serverName, scope }),
+            execute: async () => {
+              try {
+                await execute();
+              } catch (error) {
+                effectFailed = true;
+                effectFailure = error;
+                throw error;
+              }
+              return null;
             },
-          } as const)
-            .addOptional(shadowed ? { shadowed: true } : undefined)
-            .add(
-              projectBlocked
-                ? { lastError: "Project MCP servers require a trusted workspace." }
-                : summary?.lastError
-                  ? { lastError: summary.lastError }
-                  : {},
-            )
-            .finish(),
+          });
+        } catch (error) {
+          if (effectFailed) throw effectFailure;
+          throw createMcpConnectionLifecycleFailure(
+            error instanceof Error ? error.message : String(error),
+            false,
+          );
+        }
+      },
+      sample: async (serverName, request, signal, invocation) => {
+        if (!invocation)
+          throw new Error("MCP sampling is allowed only during an admitted foreground invocation");
+        if (!samplingAuthorizer) throw new Error("MCP sampling authority is not available");
+        return parseMcpSamplingResult(
+          await samplingAuthorizer({
+            serverName,
+            request,
+            signal,
+            invocation,
+            execute: async () =>
+              await adaptMcpSamplingRequest(input.sampling, request, signal, invocation.route),
+          }),
         );
-      }),
-    );
+      },
+      elicit: async (serverName, request, signal) =>
+        await presentElicitation(serverName, request, input.requests, signal),
+      onOAuthRedirect: async ({ serverName, authorizationUrl }) => {
+        signInPages.get(serverName)?.(authorizationUrl.href);
+      },
+      onEvent: (event) => {
+        if (isJsonObject(event.payload)) {
+          const error = event.payload["error"];
+          const level = event.payload["level"];
+          if (typeof error === "string") rememberEventError(event.serverName, event.type, error);
+          else if (
+            event.type === "log" &&
+            typeof level === "string" &&
+            ["error", "critical", "alert", "emergency"].includes(level)
+          ) {
+            rememberEventError(event.serverName, `log:${level}`, JSON.stringify(event.payload));
+          }
+        }
+        if (event.type !== "elicitation_complete") return;
+        const elicitationId =
+          isJsonObject(event.payload) && "elicitationId" in event.payload
+            ? event.payload["elicitationId"]
+            : undefined;
+        if (typeof elicitationId === "string") input.requests.completeUrl(event.serverName, elicitationId);
+      },
+    },
+  });
+  let started: Promise<void> | undefined;
+  let applied: Promise<void> = Promise.resolve();
+  /** Applies one configuration at a time. A server whose definition did not change stays connected. */
+  const apply = async (load: () => Promise<McpHostConfig>): Promise<void> => {
+    const applying = applied.then(async () => {
+      installed = await load();
+      for (const [name, history] of recentErrors) {
+        const server = installed.servers.get(name);
+        if (!server || history.identity !== serverIdentity(server)) recentErrors.delete(name);
+      }
+      await host.reload(admittedConfig(installed));
+    });
+    applied = applying.catch(() => undefined);
+    await applying;
   };
-  const inspectMcpServer: ApplicationMcpIntegration["inspectMcpServer"] = async (scope, name) => {
-    const [config, manager] = await Promise.all([configPromise, currentHost()]);
-    const installed = config.installed.find((entry) => entry.scope === scope && entry.name === name);
-    if (!installed) return undefined;
-    const projectBlocked = installed.scope === "project" && !workspaceTrusted;
-    const shadowed = workspaceTrusted && installed.shadowed;
-    const live = projectBlocked || shadowed ? undefined : manager.inspectServer(name);
-    const summary = (await listMcpServers()).find((entry) => entry.scope === scope && entry.name === name);
-    if (!summary) return undefined;
+  const reload = async (): Promise<void> => await apply(loadConfig);
+  /** Reads the configuration and connects on first use. A configuration that cannot be read is read again next time. */
+  const start = async (): Promise<void> => {
+    started ??= reload().catch((cause: unknown) => {
+      started = undefined;
+      throw cause;
+    });
+    await started;
+  };
+  const list = async (shadowed: (name: string) => boolean): Promise<readonly McpServerSummary[]> => {
+    await start();
+    const live = new Map(host.listServers().map((server) => [server.name, server]));
+    return Array.from(installed.servers.values(), ({ name, sourcePath, config }): McpServerSummary => {
+      const isShadowed = shadowed(name);
+      const summary = isShadowed || !admitted ? undefined : live.get(name);
+      // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
+      return Object.freeze(
+        createConditionalObject({
+          name,
+          scope,
+          sourcePath,
+          enabled: admitted && config.enabled !== false,
+          type: config.type,
+          status: !admitted
+            ? "disabled"
+            : isShadowed
+              ? "overridden"
+              : (summary?.status ?? (config.enabled === false ? "disabled" : "failed")),
+          capabilityCounts: summary?.capabilityCounts ?? {
+            tools: 0,
+            prompts: 0,
+            resources: 0,
+            resourceTemplates: 0,
+          },
+        } as const)
+          .addOptional(isShadowed ? { shadowed: true } : undefined)
+          .add(
+            !admitted
+              ? { lastError: "Project MCP servers require a trusted workspace." }
+              : summary?.lastError
+                ? { lastError: summary.lastError }
+                : {},
+          )
+          .finish(),
+      );
+    });
+  };
+  const inspect = async (name: string, shadowed: boolean): Promise<ClientMcpServerDetail | undefined> => {
+    const summary = (await list(() => shadowed)).find((entry) => entry.name === name);
+    const server = installed.servers.get(name);
+    if (!summary || !server) return undefined;
+    const live = !admitted || shadowed ? undefined : host.inspectServer(name);
+    const history = recentErrors.get(name);
+    const errors = history?.identity === serverIdentity(server) ? history.entries : [];
     // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
     const detail: ClientMcpServerDetail = createConditionalObject({
       ...summary,
-      config: clientConfig(live, installed.config),
+      config: clientConfig(server.config),
     } as const)
       .addOptional(live?.instructions ? { instructions: live.instructions } : undefined)
       .add({
@@ -655,15 +649,8 @@ export function createApplicationMcpIntegration(input: {
             message: diagnostic.message,
             operation: diagnostic.toolName ? `${diagnostic.code}:${diagnostic.toolName}` : diagnostic.code,
           })),
-          ...(recentErrors.get(scopedServerKey(scope, name))?.identity === serverIdentity(installed)
-            ? (recentErrors.get(scopedServerKey(scope, name))?.entries ?? [])
-            : []),
-          ...(summary.lastError &&
-          !(
-            recentErrors.get(scopedServerKey(scope, name))?.identity === serverIdentity(installed)
-              ? (recentErrors.get(scopedServerKey(scope, name))?.entries ?? [])
-              : []
-          ).some((entry) => entry.message === summary.lastError)
+          ...errors,
+          ...(summary.lastError && !errors.some((entry) => entry.message === summary.lastError)
             ? [{ message: summary.lastError }]
             : []),
         ]),
@@ -671,22 +658,23 @@ export function createApplicationMcpIntegration(input: {
       .finish();
     return Object.freeze(detail);
   };
-  const usableServer = async (scope: McpConfigScope, name: string) => {
-    if (scope === "project" && !workspaceTrusted)
-      throw new Error("Project MCP servers require a trusted workspace");
-    const effective = hostConfig(await configPromise, workspaceTrusted).servers.get(name);
-    if (!effective || effective.scope !== scope)
-      throw new Error(`MCP server ${scope}/${name} is shadowed or not installed`);
-    return effective;
+  const requireAdmitted = (): void => {
+    if (!admitted) throw new Error("Project MCP servers require a trusted workspace");
+  };
+  const usableServer = async (name: string): Promise<ScopedMcpServer> => {
+    await start();
+    requireAdmitted();
+    const server = installed.servers.get(name);
+    if (!server) throw new Error(`MCP server ${scope}/${name} is not installed`);
+    return server;
   };
   /** Signs in through OAuth. `showPage` receives the page to open on the person's machine. */
   const signInWithOAuth = async (
-    { scope, name }: { readonly scope: McpConfigScope; readonly name: string },
+    name: string,
     signal: AbortSignal,
     showPage: (url: string) => void,
   ): Promise<void> => {
-    const manager = await currentHost();
-    const { config } = await usableServer(scope, name);
+    const { config } = await usableServer(name);
     if (config.type !== "remote" || config.oauth === false)
       throw new Error(`MCP server ${name} does not use OAuth`);
     signal.throwIfAborted();
@@ -699,26 +687,21 @@ export function createApplicationMcpIntegration(input: {
       execute: async () => {
         signInPages.set(name, showPage);
         try {
-          await manager.authenticate(name, { signal });
+          await host.authenticate(name, { signal });
           return null;
         } finally {
           if (signInPages.get(name) === showPage) signInPages.delete(name);
         }
       },
     });
-    globalChanged(scope, name);
   };
-  const signInMcp: ApplicationMcpIntegration["signInMcp"] = async (server, { signal, notify }) =>
-    await signInWithOAuth(server, signal, (url) => notify({ type: "auth_url", url }));
-  const mutateMcp: ApplicationMcpIntegration["mutateMcp"] = async (intent) => {
+  const mutate = async (
+    intent: Exclude<McpMutationIntent, { readonly type: "reload" }>,
+  ): Promise<McpMutationResult> => {
     const intentOperationId = createId(`mcp-${intent.type}`);
-    const manager = await currentHost();
-    if (intent.type === "reload") {
-      await reload();
-      return { message: "Reloaded MCP servers." };
-    }
+    await start();
     if (intent.type === "logout" || intent.type === "reconnect") {
-      const effective = await usableServer(intent.scope, intent.name);
+      const effective = await usableServer(intent.name);
       if (intent.type === "logout")
         await authorizeLifecycle({
           operation: "logout",
@@ -728,7 +711,7 @@ export function createApplicationMcpIntegration(input: {
           request: toJsonValue(intent),
           execute: async () => {
             await secretStore.delete(secretKey(effective));
-            await manager.logout(intent.name);
+            await host.logout(intent.name);
             return null;
           },
         });
@@ -740,11 +723,10 @@ export function createApplicationMcpIntegration(input: {
           resource: `server:${intent.scope}:${intent.name}:connection`,
           request: toJsonValue(intent),
           execute: async () => {
-            await manager.reconnect(intent.name);
+            await host.reconnect(intent.name);
             return null;
           },
         });
-      if (intent.type === "logout") globalChanged(intent.scope, intent.name);
       return {
         message: `${intent.type === "logout" ? "Logged out of" : "Reconnected"} ${intent.name}.`,
       };
@@ -757,11 +739,9 @@ export function createApplicationMcpIntegration(input: {
         resource: `config:${intent.scope}:${intent.name}`,
         request: toJsonValue(intent),
         execute: async () => {
-          const installed = (await configPromise).installed.find(
-            (server) => server.scope === intent.scope && server.name === intent.name,
-          );
-          if (installed) await secretStore.delete(secretKey(installed));
-          await removeMcpServer({ ...input, scope: intent.scope, name: intent.name });
+          const server = installed.servers.get(intent.name);
+          if (server) await secretStore.delete(secretKey(server));
+          await removeMcpServer({ ...target, name: intent.name });
           return null;
         },
       });
@@ -774,8 +754,7 @@ export function createApplicationMcpIntegration(input: {
         request: toJsonValue(intent),
         execute: async () => {
           await setMcpServerEnabled({
-            ...input,
-            scope: intent.scope,
+            ...target,
             name: intent.name,
             enabled: intent.enabled,
           });
@@ -783,9 +762,7 @@ export function createApplicationMcpIntegration(input: {
         },
       });
     } else if (intent.type === "add-local" || intent.type === "edit-local") {
-      const existing = (await configPromise).installed.find(
-        (entry) => entry.scope === intent.scope && entry.name === intent.name,
-      )?.config;
+      const existing = installed.servers.get(intent.name)?.config;
       await authorizeLifecycle({
         operation: "config-write-local",
         operationId: intentOperationId,
@@ -795,8 +772,7 @@ export function createApplicationMcpIntegration(input: {
         execute: async () => {
           // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
           await writeMcpServer({
-            ...input,
-            scope: intent.scope,
+            ...target,
             name: intent.name,
             config: normalizeMcpLocalServerConfig(
               createConditionalObject({} as const)
@@ -820,9 +796,7 @@ export function createApplicationMcpIntegration(input: {
       });
     } else if (intent.type === "add-remote" || intent.type === "edit-remote") {
       const url = validatedRemoteUrl(intent.url);
-      const existing = (await configPromise).installed.find(
-        (entry) => entry.scope === intent.scope && entry.name === intent.name,
-      )?.config;
+      const existing = installed.servers.get(intent.name)?.config;
       const oauth =
         intent.oauth &&
         intent.type === "edit-remote" &&
@@ -839,8 +813,7 @@ export function createApplicationMcpIntegration(input: {
         execute: async () => {
           // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
           await writeMcpServer({
-            ...input,
-            scope: intent.scope,
+            ...target,
             name: intent.name,
             config: createConditionalObject({} as const)
               .addOptional(
@@ -858,13 +831,12 @@ export function createApplicationMcpIntegration(input: {
       });
     } else throw new Error(`Unsupported MCP mutation ${intent.type}`);
     await reload();
-    globalChanged(intent.scope, intent.name);
     return { message: `${intent.type.replaceAll("-", " ")} ${"name" in intent ? intent.name : "MCP"}.` };
   };
-  const configureMcp: ApplicationMcpIntegration["configureMcp"] = async (scope, name, value, signal) => {
+  const configure = async (name: string, value: McpServerConfig, signal: AbortSignal): Promise<void> => {
     signal.throwIfAborted();
-    if (scope === "project" && !workspaceTrusted)
-      throw new Error("Project MCP servers require a trusted workspace");
+    await start();
+    requireAdmitted();
     const config = McpServerConfigSchema.parse(value);
     if (config.type === "remote") validatedRemoteUrl(config.url);
     await authorizeLifecycle({
@@ -874,21 +846,17 @@ export function createApplicationMcpIntegration(input: {
       request: toJsonValue({ scope, name, config }),
       execute: async () => {
         signal.throwIfAborted();
-        await writeMcpServer({ ...input, scope, name, config });
+        await writeMcpServer({ ...target, name, config });
         return null;
       },
     });
     await reload();
-    globalChanged(scope, name);
   };
-  const authenticateMcp: ApplicationMcpIntegration["authenticateMcp"] = async (scope, name, signal) => {
+  const authenticate = async (name: string, signal: AbortSignal): Promise<void> => {
     signal.throwIfAborted();
-    if (scope === "project" && !workspaceTrusted)
-      throw new Error("Project MCP servers require a trusted workspace");
-    const installed = hostConfig(await configPromise, workspaceTrusted).servers.get(name);
-    if (!installed || installed.scope !== scope || installed.config.enabled === false)
-      throw new Error(`MCP server ${scope}/${name} is disabled, shadowed, or not installed`);
-    const config = installed.config;
+    const server = await usableServer(name);
+    const { config } = server;
+    if (config.enabled === false) throw new Error(`MCP server ${scope}/${name} is disabled`);
     const references = config.type === "local" ? config.environment : config.headers;
     const secretNames = [
       ...new Set([
@@ -918,11 +886,8 @@ export function createApplicationMcpIntegration(input: {
         return { name, value };
       });
       // A concurrent edit must never redirect newly entered credentials to another server.
-      const current = hostConfig(await configPromise, workspaceTrusted).servers.get(name);
-      if (
-        !current ||
-        serverIdentity({ ...current, shadowed: false }) !== serverIdentity({ ...installed, shadowed: false })
-      )
+      const current = installed.servers.get(name);
+      if (!current || serverIdentity(current) !== serverIdentity(server))
         throw new Error("MCP configuration changed during authentication; inspect and try again");
       await authorizeLifecycle({
         operation: "credential-save",
@@ -931,63 +896,165 @@ export function createApplicationMcpIntegration(input: {
         request: toJsonValue({ scope, name, references: secretNames }),
         execute: async () => {
           signal.throwIfAborted();
-          await secretStore.write(secretKey(installed), {
-            identityDigest: secretIdentity(installed),
+          await secretStore.write(secretKey(server), {
+            identityDigest: secretIdentity(server),
             values: Object.fromEntries(values.map(({ name, value }) => [name, value])),
           });
           return null;
         },
       });
-      globalChanged(scope, name);
     }
     if (config.type === "remote" && config.oauth !== false) {
       // The page request is withdrawn when the sign-in ends, however it ends.
       const finished = new AbortController();
       const pageSignal = AbortSignal.any([signal, finished.signal]);
       try {
-        await signInWithOAuth({ scope, name }, signal, (url) => {
+        await signInWithOAuth(name, signal, (url) => {
           void input.requests.ask.openUrl({ source: name, url }, pageSignal);
         });
       } finally {
         finished.abort();
       }
-    } else await mutateMcp({ type: "reconnect", scope, name });
+    } else await mutate({ type: "reconnect", scope, name });
     signal.throwIfAborted();
-    if ((await currentHost()).inspectServer(name)?.status !== "connected")
+    if (host.inspectServer(name)?.status !== "connected")
       throw new Error("MCP authentication did not establish a connected server; inspect its status");
   };
   return Object.freeze({
-    get host() {
-      if (!host) throw new Error("MCP host has not initialized yet");
-      return host;
+    host,
+    start,
+    close: host.close,
+    /** Connects servers that were only listed so far, once their configuration is known to be readable. */
+    admit: async (): Promise<void> => {
+      if (admitted) return;
+      await apply(async () => {
+        const config = await loadConfig();
+        admitted = true;
+        return config;
+      });
     },
-    start: async () => await (await currentHost()).start(),
-    close: async () => {
-      input.onClose?.();
-      await (await currentHost()).close();
+    /** Whether a connected server of this scope hides a global one with the same name. */
+    serves: (name: string): boolean => admitted && installed.servers.has(name),
+    reload,
+    list,
+    inspect,
+    mutate,
+    configure,
+    authenticate,
+    signIn: signInWithOAuth,
+    readConfiguration: async (name: string): Promise<McpServerConfig | undefined> => {
+      await start();
+      return installed.servers.get(name)?.config;
     },
-    trustWorkspace: async () => {
-      if (workspaceTrusted) return;
-      workspaceTrusted = true;
-      await reload();
-    },
-    refreshGlobalServer: async (name: string) => await reload(name),
-    listMcpServers,
-    inspectMcpServer,
-    mutateMcp,
-    configureMcp,
-    authenticateMcp,
-    signInMcp,
-    readMcpConfiguration: async (scope: McpConfigScope, name: string) =>
-      (await configPromise).installed.find((server) => server.scope === scope && server.name === name)
-        ?.config,
-    setSamplingAuthorizer: (authorizer: ApplicationMcpSamplingAuthorizer) => {
-      if (samplingAuthorizer) throw new Error("MCP sampling authority is already configured");
+    setSamplingAuthorizer: (authorizer: ApplicationMcpSamplingAuthorizer): void => {
       samplingAuthorizer = authorizer;
     },
-    setLifecycleAuthorizer: (authorizer: ApplicationMcpLifecycleAuthorizer) => {
-      if (lifecycleAuthorizer) throw new Error("MCP lifecycle authority is already configured");
+    setLifecycleAuthorizer: (authorizer: ApplicationMcpLifecycleAuthorizer): void => {
       lifecycleAuthorizer = authorizer;
     },
+  });
+}
+type ScopeServers = ReturnType<typeof createScopeServers>;
+/** The servers a project can call: its own, and the global ones it does not shadow. */
+function projectServerAccess(
+  globalHost: McpServerAccess,
+  projectHost: McpServerAccess,
+  shadows: (name: string) => boolean,
+): McpServerAccess {
+  const hostOf = (name: string): McpServerAccess => (shadows(name) ? projectHost : globalHost);
+  const listTools: McpServerAccess["listTools"] = (serverName) =>
+    serverName === undefined
+      ? Object.freeze([
+          ...globalHost.listTools().filter((tool) => !shadows(tool.serverName)),
+          ...projectHost.listTools(),
+        ])
+      : hostOf(serverName).listTools(serverName);
+  const hostOfTool = (canonicalName: string): McpServerAccess => {
+    const tool = listTools().find((candidate) => candidate.canonicalName === canonicalName);
+    if (!tool) throw new Error(`Unknown MCP tool ${JSON.stringify(canonicalName)}`);
+    return hostOf(tool.serverName);
+  };
+  return Object.freeze<McpServerAccess>({
+    listServers: () =>
+      Object.freeze([
+        ...globalHost.listServers().filter((server) => !shadows(server.name)),
+        ...projectHost.listServers(),
+      ]),
+    inspectServer: (name) => hostOf(name).inspectServer(name),
+    refreshDiscovery: async (signal) => {
+      await Promise.all([globalHost.refreshDiscovery(signal), projectHost.refreshDiscovery(signal)]);
+    },
+    listTools,
+    callTool: async (name, ...rest) => await hostOfTool(name).callTool(name, ...rest),
+    startToolTask: async (name, ...rest) => await hostOfTool(name).startToolTask(name, ...rest),
+    getPrompt: async (server, ...rest) => await hostOf(server).getPrompt(server, ...rest),
+    readResource: async (server, ...rest) => await hostOf(server).readResource(server, ...rest),
+    complete: async (server, ...rest) => await hostOf(server).complete(server, ...rest),
+    subscribeResource: async (server, ...rest) => await hostOf(server).subscribeResource(server, ...rest),
+    unsubscribeResource: async (server, ...rest) => await hostOf(server).unsubscribeResource(server, ...rest),
+    setLoggingLevel: async (server, ...rest) => await hostOf(server).setLoggingLevel(server, ...rest),
+    listTasks: async (server, ...rest) => await hostOf(server).listTasks(server, ...rest),
+    getTask: async (server, ...rest) => await hostOf(server).getTask(server, ...rest),
+    getTaskResult: async (server, ...rest) => await hostOf(server).getTaskResult(server, ...rest),
+    cancelTask: async (server, ...rest) => await hostOf(server).cancelTask(server, ...rest),
+  });
+}
+function createProjectMcp(
+  global: ScopeServers,
+  input: McpScopeInput,
+  trusted: boolean,
+): ApplicationMcpIntegration {
+  const project = createScopeServers({ ...input, scope: "project", admitted: trusted });
+  /** A name this project gives to a server of its own cannot be used for the global one here. */
+  const usable = (scope: McpConfigScope, name: string): ScopeServers => {
+    if (scope === "project") return project;
+    if (project.serves(name)) throw new Error(`MCP server global/${name} is shadowed by this project's own`);
+    return global;
+  };
+  const scoped = (scope: McpConfigScope): ScopeServers => (scope === "global" ? global : project);
+  return Object.freeze<ApplicationMcpIntegration>({
+    host: projectServerAccess(global.host, project.host, project.serves),
+    start: async () => {
+      await Promise.all([global.start(), project.start()]);
+    },
+    close: project.close,
+    trustWorkspace: project.admit,
+    listMcpServers: async () =>
+      Object.freeze([...(await global.list(project.serves)), ...(await project.list(() => false))]),
+    inspectMcpServer: async (scope, name) =>
+      await scoped(scope).inspect(name, scope === "global" && project.serves(name)),
+    mutateMcp: async (intent) => {
+      if (intent.type === "reload") {
+        await Promise.all([global.reload(), project.reload()]);
+        return { message: "Reloaded MCP servers." };
+      }
+      const servers =
+        intent.type === "logout" || intent.type === "reconnect"
+          ? usable(intent.scope, intent.name)
+          : scoped(intent.scope);
+      return await servers.mutate(intent);
+    },
+    configureMcp: async (scope, name, config, signal) => await scoped(scope).configure(name, config, signal),
+    authenticateMcp: async (scope, name, signal) => await usable(scope, name).authenticate(name, signal),
+    signInMcp: async ({ scope, name }, { signal, notify }) =>
+      await usable(scope, name).signIn(name, signal, (url) => notify({ type: "auth_url", url })),
+    readMcpConfiguration: async (scope, name) => await scoped(scope).readConfiguration(name),
+    // Authority over the global servers is the same whichever project brings it.
+    setSamplingAuthorizer: (authorizer) => {
+      global.setSamplingAuthorizer(authorizer);
+      project.setSamplingAuthorizer(authorizer);
+    },
+    setLifecycleAuthorizer: (authorizer) => {
+      global.setLifecycleAuthorizer(authorizer);
+      project.setLifecycleAuthorizer(authorizer);
+    },
+  });
+}
+export function createApplicationMcp(input: McpScopeInput): ApplicationMcp {
+  const global = createScopeServers({ ...input, scope: "global", admitted: true });
+  return Object.freeze({
+    openProject: (directory: string, trusted: boolean) =>
+      createProjectMcp(global, { ...input, directory }, trusted),
+    close: global.close,
   });
 }

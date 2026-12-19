@@ -39,6 +39,8 @@ If a problem is unclear, Noesis thinks with you. If the outcome is clear, it doe
 
 - Work with local files and the shell, with streaming responses and visible tool activity.
 - Continue, resume, or fork sessions. Search earlier conversations with citations.
+- Close the terminal while Noesis works, and open the session again later or [from another device](docs/configuration.md#the-background-server).
+- Run one prompt from a script with `noesis run`.
 - Keep long sessions going with automatic compaction into continuity notes. Inspect them with `/context`.
 - Combine tools in JavaScript with `execute`, delegate to subagents, and save reusable scripts and workflows.
 - Connect local and remote MCP servers, including OAuth, from `/mcp`.

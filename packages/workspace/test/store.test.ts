@@ -1956,7 +1956,7 @@ describe("WorkspaceStore", () => {
     const inspection = new DatabaseSync(databasePath, { readOnly: true });
     expect(
       inspection.prepare("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get(),
-    ).toEqual({ version: 63 });
+    ).toEqual({ version: 64 });
     inspection.close();
   });
   test("aborts migration 33 when an older workspace contains a malformed workflow dependency digest", async () => {
@@ -2586,7 +2586,7 @@ describe("WorkspaceStore", () => {
     store.close();
     const upgraded = new DatabaseSync(join(root, "database", "noesis.sqlite"), { readOnly: true });
     expect(upgraded.prepare("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
-      version: 63,
+      version: 64,
     });
     expect(upgraded.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(
@@ -2675,7 +2675,7 @@ describe("WorkspaceStore", () => {
       child: "/work/one",
     });
     const recent = async (options: { readonly projectRoot?: string; readonly limit: number }) =>
-      (await store.operational.sessions.listRecent(options)).map(({ sessionId }) => sessionId);
+      (await store.operational.sessions.listRecent(options)).map(({ session }) => session.sessionId);
     await expect(recent({ projectRoot: "/work/one", limit: 2 })).resolves.toEqual(["fork-of-fork", "fork"]);
     await expect(recent({ limit: 10 })).resolves.toEqual([
       "unknown",
@@ -2684,9 +2684,13 @@ describe("WorkspaceStore", () => {
       "fork",
       "moved",
     ]);
+    // A recorded move is the one thing that changes it, and only for the session it names.
+    await store.operational.sessions.moveToProject("other", "/work/three", "2026-07-26T02:00:00.000Z");
+    await expect(recent({ projectRoot: "/work/three", limit: 2 })).resolves.toEqual(["other"]);
     store.close();
     const upgraded = new DatabaseSync(join(root, "database", "noesis.sqlite"));
-    expect(() => upgraded.exec("UPDATE sessions SET project_root = '/work/three'")).toThrow("immutable");
+    for (const root of ["/work/two", "/work/four"])
+      expect(() => upgraded.exec(`UPDATE sessions SET project_root = '${root}'`)).toThrow("recorded move");
     upgraded.close();
 
     const single = await temporary("session-projects-single");
@@ -2778,7 +2782,7 @@ describe("WorkspaceStore", () => {
     store.close();
     const upgraded = new DatabaseSync(join(root, "database", "noesis.sqlite"), { readOnly: true });
     expect(upgraded.prepare("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
-      version: 63,
+      version: 64,
     });
     expect(upgraded.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(
@@ -2929,7 +2933,7 @@ describe("WorkspaceStore", () => {
     store.close();
     const upgraded = new DatabaseSync(join(root, "database", "noesis.sqlite"));
     expect(upgraded.prepare("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
-      version: 63,
+      version: 64,
     });
     expect(upgraded.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     for (const table of [
@@ -3001,7 +3005,7 @@ describe("WorkspaceStore", () => {
     store.close();
     const upgraded = new DatabaseSync(join(root, "database", "noesis.sqlite"), { readOnly: true });
     expect(upgraded.prepare("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
-      version: 63,
+      version: 64,
     });
     expect(upgraded.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(
@@ -3170,7 +3174,7 @@ describe("WorkspaceStore", () => {
         ),
     ).toThrow(/action sequence is required/iu);
     database.close();
-    expect(versions.at(-1)).toBe(63);
+    expect(versions.at(-1)).toBe(64);
     expect(ownerTable).toBeDefined();
     expect(lineageTrigger).toMatchObject({
       name: "codemode_execution_lineage_immutable",

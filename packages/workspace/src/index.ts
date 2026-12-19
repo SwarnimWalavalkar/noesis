@@ -22,6 +22,7 @@ export type {
   SearchSessionScope,
   SearchSourceScope,
   Sensitivity,
+  RecentSessionRecord,
   SessionRecord,
   SessionStatus,
   AgentMailboxMessageRecord,

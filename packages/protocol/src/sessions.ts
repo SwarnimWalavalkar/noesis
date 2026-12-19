@@ -104,7 +104,7 @@ export interface StartTrailInput {
   readonly title: string;
   /**
    * The project to work in: an absolute directory on the runtime's machine. The session keeps it for
-   * good. Without one it works in the home's own workspace.
+   * as long as the directory exists. Without one it works in the home's own workspace.
    */
   readonly directory?: string;
   readonly provider?: string;

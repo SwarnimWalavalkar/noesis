@@ -12,7 +12,7 @@ import { createPiAgentRuntime, createPiAgentRoleRunner } from "@noesis/runtime-p
 import { createClientRequestStore } from "@noesis/runtime";
 import { presentClientRequests } from "@noesis/tui";
 import { afterEach, expect, test } from "vitest";
-import { createApplicationMcpIntegration } from "../src/mcp-integration.ts";
+import { createApplicationMcpIntegration } from "./support/mcp.ts";
 import { createApplicationRuntimeComposition } from "../src/runtime-composition.ts";
 import { createMcpManagementTools } from "../src/mcp-management-tools.ts";
 import {
@@ -199,9 +199,7 @@ test("same-turn adapter rejects stale identities and invalid native MCP input", 
   try {
     await integration.start();
     const definitions = createMcpManagementTools(integration, {
-      provider: "controlled",
-      model: "controlled",
-      reasoning: "medium",
+      modelRoute: { provider: "controlled", model: "controlled", reasoning: "medium" },
     });
     const invoke = definitions.find((tool) => tool.name === "mcp.call_tool");
     if (!invoke) throw new Error("Missing adapter");

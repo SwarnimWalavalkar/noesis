@@ -1,4 +1,5 @@
 import { statSync } from "node:fs";
+import { open } from "node:fs/promises";
 import { type IncomingMessage, request as openRequest } from "node:http";
 import { text } from "node:stream/consumers";
 import { setTimeout as delay } from "node:timers/promises";
@@ -10,10 +11,14 @@ import {
   clientPortError,
   hasErrorCode,
   INSTANCE_HEADER,
+  type InteractionDispatchResult,
   isLastFrame,
+  KEEP_ALIVE_MS,
+  MAX_REMOTE_ATTACHMENT_BYTES,
   type NoesisClientPort,
   PROTOCOL_VERSION,
   type ProtocolHandshake,
+  type ServerStatus,
   type SessionFrame,
   type SubAgentFrame,
   type WireReply,
@@ -22,6 +27,9 @@ import {
 /** How long to wait before each try to pick up a stream that broke off. */
 const RESUME_DELAYS_MS = [0, 250, 1_000];
 const LONGEST_RETRY_MS = 10_000;
+const CONNECT_TIMEOUT_MS = 10_000;
+/** Three missed signs of life. */
+const SILENCE_MS = 3 * KEEP_ALIVE_MS;
 /** A handshake does no work, so a server this slow to answer one is stuck. */
 const HANDSHAKE_TIMEOUT_MS = 5_000;
 
@@ -31,8 +39,12 @@ export interface NoesisConnection {
   readonly close: () => void;
 }
 
-const unreachable = (): Error =>
-  clientPortError("The Noesis server isn't answering. Start it again with `noesis serve`.", "unreachable");
+const unreachable = (): Error => clientPortError("The Noesis server isn't answering.", "unreachable");
+
+/** Where a server is: a socket on this machine, or another device that wants its token. */
+export type ServerAddress =
+  | string
+  | { readonly url: string; readonly token: string; readonly silenceMs?: number };
 
 /** There is no socket, or the program that made it is gone. */
 const nobodyListens = (cause: unknown): boolean =>
@@ -50,32 +62,124 @@ async function readReply<Result>(response: IncomingMessage): Promise<Result> {
   throw clientPortError(message, code === "unknown-route" || code === "server-restarted" ? "failed" : code);
 }
 
-/**
- * Attaches to the Noesis server on a Unix socket. Resolves to undefined when none is running, and
- * rejects when the one that answers speaks another version of the protocol.
- *
- * The connection outlives a restart of the server. The first call the new server sees is refused,
- * which makes this client shake hands again before it repeats the call.
- */
-export async function connectToServer(socketPath: string): Promise<NoesisConnection | undefined> {
-  // Asked first because Node throws, outside any promise, for a path too long to be a socket.
-  if (!statSync(socketPath, { throwIfNoEntry: false })?.isSocket()) return undefined;
-  const closing = new AbortController();
+type Send = (
+  method: string,
+  path: string,
+  signal: AbortSignal,
+  body?: string,
+  headers?: Readonly<Record<string, string>>,
+) => Promise<IncomingMessage>;
 
-  const send = async (
-    method: string,
-    name: string,
-    signal: AbortSignal,
-    body?: string,
-    headers: Readonly<Record<string, string>> = {},
-  ): Promise<IncomingMessage> =>
+const createSend = (address: ServerAddress): Send => {
+  const remote = typeof address === "string" ? undefined : new URL(address.url);
+  const target = remote
+    ? { host: remote.hostname.replace(/^\[|\]$/gu, ""), port: remote.port || 80 }
+    : { socketPath: String(address) };
+  const authorization = typeof address === "string" ? {} : { authorization: `Bearer ${address.token}` };
+  return async (method, path, signal, body, headers = {}) =>
     await new Promise((resolve, reject) => {
       // Without an agent each call has its own connection, and none is reused as the server closes it.
-      const outgoing = openRequest({ socketPath, method, path: `/${name}`, agent: false, signal, headers });
+      const outgoing = openRequest({
+        ...target,
+        method,
+        path: `/${path}`,
+        agent: false,
+        signal,
+        headers: { ...headers, ...authorization },
+      });
+      if (remote)
+        outgoing.once("socket", (socket) => {
+          // A call may rightly take long, so what is limited is how long the other device is gone.
+          socket.setKeepAlive(true, KEEP_ALIVE_MS);
+          const connecting = setTimeout(() => outgoing.destroy(unreachable()), CONNECT_TIMEOUT_MS);
+          socket.once("connect", () => clearTimeout(connecting));
+          socket.once("close", () => clearTimeout(connecting));
+        });
       outgoing.once("response", resolve);
       outgoing.on("error", reject);
       outgoing.end(body);
     });
+};
+
+const listens = (socketPath: string): boolean =>
+  // Asked first because Node throws, outside any promise, for a path too long to be a socket.
+  statSync(socketPath, { throwIfNoEntry: false })?.isSocket() ?? false;
+
+const askServer = async (
+  socketPath: string,
+  method: string,
+  path: string,
+): Promise<ServerStatus | undefined> => {
+  if (!listens(socketPath)) return undefined;
+  try {
+    const response = await createSend(socketPath)(method, path, AbortSignal.timeout(HANDSHAKE_TIMEOUT_MS));
+    return await readReply<ServerStatus>(response);
+  } catch (cause) {
+    if (nobodyListens(cause)) return undefined;
+    throw cause;
+  }
+};
+
+/** What runs on this socket, whatever protocol version it speaks. Undefined when nothing does. */
+export const readServerStatus = async (socketPath: string): Promise<ServerStatus | undefined> =>
+  await askServer(socketPath, "GET", "server");
+
+/** Asks the server on this socket to stop. It is gone once the returned process has ended. */
+export const requestServerStop = async (socketPath: string): Promise<ServerStatus | undefined> =>
+  await askServer(socketPath, "POST", "server/stop");
+
+type SubmittedCommand = Parameters<NoesisClientPort["interact"]>[1];
+
+/** Replaces the files a message names on this machine with their bytes, for a server that has another disk. */
+async function withFileBytes(command: SubmittedCommand): Promise<SubmittedCommand> {
+  if (!("attachments" in command) || !command.attachments) return command;
+  let total = 0;
+  const count = (bytes: number): void => {
+    total += bytes;
+    if (total > MAX_REMOTE_ATTACHMENT_BYTES)
+      throw clientPortError(
+        `Attachments sent to another device can be ${String(MAX_REMOTE_ATTACHMENT_BYTES / 1024 / 1024)} MB in total. Copy larger files to it first.`,
+        "invalid-request",
+      );
+  };
+  for (const attachment of command.attachments)
+    if ("sourcePath" in attachment) count(attachment.sourceSize);
+    else if ("data" in attachment) count(attachment.data.length * 0.75);
+  const attachments = await Promise.all(
+    command.attachments.map(async (attachment) => {
+      if (!("sourcePath" in attachment)) return attachment;
+      const { name, mimeType, sourcePath, sourceSize, sourceMtimeMs } = attachment;
+      const file = await open(sourcePath, "r");
+      try {
+        const { size, mtimeMs } = await file.stat();
+        if (size !== sourceSize || mtimeMs !== sourceMtimeMs)
+          throw new Error(`${name} changed since it was attached. Detach it and attach it again.`);
+        return { name, mimeType, data: await file.readFile("base64") };
+      } finally {
+        await file.close();
+      }
+    }),
+  );
+  return { ...command, attachments };
+}
+
+/**
+ * Attaches to a Noesis server. On this machine it resolves to undefined when none is running. It
+ * rejects when a server on another device does not answer, and when the one that answers refuses the
+ * token or speaks another version of the protocol.
+ *
+ * The connection outlives a restart of the server. The first call the new server sees is refused,
+ * which makes this client shake hands again before it repeats the call.
+ */
+export async function connectToServer(address: Exclude<ServerAddress, string>): Promise<NoesisConnection>;
+export async function connectToServer(address: ServerAddress): Promise<NoesisConnection | undefined>;
+export async function connectToServer(address: ServerAddress): Promise<NoesisConnection | undefined> {
+  const remote = typeof address !== "string";
+  const place = remote ? address.url : address;
+  if (!remote && !listens(address)) return undefined;
+  const closing = new AbortController();
+  const send = createSend(address);
+  const silenceMs = (remote ? address.silenceMs : undefined) ?? SILENCE_MS;
 
   /** Resolves to undefined when nobody listens. */
   const shakeHands = async (): Promise<ProtocolHandshake | undefined> => {
@@ -83,13 +187,18 @@ export async function connectToServer(socketPath: string): Promise<NoesisConnect
     const explain = (cause: unknown): never => {
       if (timeout.aborted)
         throw clientPortError(
-          `The Noesis server on ${socketPath} took the connection but didn't answer within ${String(HANDSHAKE_TIMEOUT_MS / 1_000)} seconds. Stop that process and start it again with \`noesis serve\`.`,
+          `The Noesis server on ${place} took the connection but didn't answer within ${String(HANDSHAKE_TIMEOUT_MS / 1_000)} seconds. Stop that process and start it again.`,
           "unreachable",
         );
       throw cause;
     };
     const response = await send("GET", "handshake", AbortSignal.any([timeout, closing.signal])).catch(
       (cause: unknown) => {
+        if (remote)
+          throw clientPortError(
+            `No Noesis server answers at ${place}. Check that it runs there with \`noesis serve --listen\` and that both devices are on the same tailnet.`,
+            "unreachable",
+          );
         if (nobodyListens(cause)) return undefined;
         return explain(unreachable());
       },
@@ -98,7 +207,7 @@ export async function connectToServer(socketPath: string): Promise<NoesisConnect
     const handshake = await readReply<ProtocolHandshake>(response).catch(explain);
     if (handshake.protocolVersion !== PROTOCOL_VERSION)
       throw clientPortError(
-        `The running Noesis server uses protocol version ${String(handshake.protocolVersion)} and this program uses ${String(PROTOCOL_VERSION)}. Stop the server and start it again with the version of Noesis you want.`,
+        `The running Noesis server uses protocol version ${String(handshake.protocolVersion)} and this program uses ${String(PROTOCOL_VERSION)}. Stop it with \`noesis server stop\` where it runs, and use the same release on both sides.`,
         "version-mismatch",
       );
     return Object.freeze(handshake);
@@ -170,10 +279,13 @@ export async function connectToServer(socketPath: string): Promise<NoesisConnect
     input: readonly unknown[],
     signal: AbortSignal,
     onFrame: (frame: Frame) => void,
+    onAlive?: () => void,
   ): Promise<boolean> => {
     const response = await post(name, input, signal);
     if (response.statusCode !== 200) await readReply(response);
     response.setEncoding("utf8");
+    // The server keeps a stream alive, so a silent one lost its other end without a word.
+    response.setTimeout(silenceMs, () => response.destroy());
     let unread = "";
     try {
       for await (const chunk of response) {
@@ -181,6 +293,8 @@ export async function connectToServer(socketPath: string): Promise<NoesisConnect
         unread = parts.pop() ?? "";
         for (const part of parts) {
           if (signal.aborted) return false;
+          onAlive?.();
+          if (part.startsWith(":")) continue;
           const frame: Frame = JSON.parse(part.slice("data: ".length));
           onFrame(frame);
           if (isLastFrame(frame)) return true;
@@ -232,11 +346,18 @@ export async function connectToServer(socketPath: string): Promise<NoesisConnect
       let failures = 0;
       do {
         // The read that follows a reset hears what is wrong, so the cause is not needed here.
-        const finished = await readFrames<Frame>(name, inputAfter(sequence), signal, (frame) => {
-          failures = 0;
-          if (frame.type === "event") sequence = frame.sequence;
-          emit(frame);
-        }).catch(() => false);
+        const finished = await readFrames<Frame>(
+          name,
+          inputAfter(sequence),
+          signal,
+          (frame) => {
+            if (frame.type === "event") sequence = frame.sequence;
+            emit(frame);
+          },
+          () => {
+            failures = 0;
+          },
+        ).catch(() => false);
         if (finished) return;
         const wait = RESUME_DELAYS_MS[failures];
         if (wait === undefined) break;
@@ -255,17 +376,26 @@ export async function connectToServer(socketPath: string): Promise<NoesisConnect
       trusted.add(directory);
     },
     startTrail: request("startTrail"),
+    listProjects: request("listProjects"),
     listTrailSummaries: request("listTrailSummaries"),
     getTrail: request("getTrail"),
     getTranscript: request("getTranscript"),
     resumeTrail: request("resumeTrail"),
+    moveTrail: request("moveTrail"),
     deleteTrail: request("deleteTrail"),
     discardTrailIfEmpty: request("discardTrailIfEmpty"),
     forkTrail: request("forkTrail"),
     setTrailThinkingLevel: request("setTrailThinkingLevel"),
     compact: request("compact"),
     inspectContext: request("inspectContext"),
-    interact: request("interact"),
+    interact: remote
+      ? async (trailId, command, options) =>
+          await request<Parameters<NoesisClientPort["interact"]>, InteractionDispatchResult>("interact")(
+            trailId,
+            await withFileBytes(command),
+            options,
+          )
+      : request("interact"),
     holdQueue: (sessionId, listener) =>
       stream(listener, async (signal, emit) => {
         // The hold ends with its connection, so there is nothing to resume.

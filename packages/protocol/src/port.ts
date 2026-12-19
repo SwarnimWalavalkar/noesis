@@ -80,6 +80,8 @@ export interface NoesisClientPort {
   readonly trustProject: (directory: string) => Promise<void>;
 
   readonly startTrail: (input: StartTrailInput) => Promise<TrailState>;
+  /** The directories the saved sessions work in that still exist, most recently used first. */
+  readonly listProjects: () => Promise<readonly string[]>;
   /** Sessions of one project, or of every project when no directory is given. Newest activity first. */
   readonly listTrailSummaries: (input?: ListTrailsInput) => Promise<readonly TrailSummary[]>;
   readonly getTrail: (trailId: string) => Promise<TrailState>;
@@ -87,9 +89,15 @@ export interface NoesisClientPort {
   readonly getTranscript: (trailId: string) => Promise<readonly RuntimeTranscriptEntry[]>;
   /**
    * Opens a session to continue it. One whose turn is running in this runtime opens as it is, so a
-   * second client can join. One left running by a process that died is refused.
+   * second client can join. One left running by a process that died is refused, and so is one whose
+   * directory is gone, with the code `directory-missing`.
    */
   readonly resumeTrail: (trailId: string) => Promise<TrailState>;
+  /**
+   * Continues a session in another directory because the one it worked in no longer exists, for
+   * example after the project was renamed. Its past turns keep the directory they ran in.
+   */
+  readonly moveTrail: (trailId: string, directory: string) => Promise<TrailState>;
   /** Removes an idle session from resumable/searchable history while preserving referenced audit evidence. */
   readonly deleteTrail: (trailId: string) => Promise<void>;
   /**
