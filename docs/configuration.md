@@ -49,7 +49,8 @@ Noesis stores local state under `~/.noesis/` by default. Set model options and t
     "maxDollarsPerHour": 5,
     "maxTokensPerHour": 5000000
   },
-  "server": {}
+  "server": {},
+  "webhooks": {}
 }
 ```
 
@@ -59,7 +60,7 @@ Noesis stores local state under `~/.noesis/` by default. Set model options and t
 
 `reflection.mode` selects how Noesis learns from past turns. `scheduled`, the default, reads all turns since the last time once a day. See [Reflection](#reflection). `per-turn` is the older way: one small model call for each turn, when you send your next message or after the session has been idle for `idleMinutes`. The two never run together. The other settings here count only for `per-turn`: `provider` and `model` select a smaller model, and reasoning defaults to `low`. A scheduled pass uses the model in `agent`. Changes apply when Noesis next starts. Reflections that still waited when it starts in `scheduled` mode do not run. The next pass reads their turns instead, and leaves out the ones that `per-turn` already learned from.
 
-`review` configures the model that checks the agent's actions. See [Review the agent's actions](#review-the-agents-actions). `unattended` limits what [triggers](#run-work-on-a-schedule) may spend. `server.listen` is the address on which the server answers [your other devices](#use-it-from-your-other-devices).
+`review` configures the model that checks the agent's actions. See [Review the agent's actions](#review-the-agents-actions). `unattended` limits what [triggers](#run-work-on-a-schedule) may spend. `server.listen` is the address on which the server answers [your other devices](#use-it-from-your-other-devices). `webhooks.listen` is the one on which it takes [webhooks](#run-work-when-a-webhook-arrives).
 
 Earlier versions also accepted `learning`, `autonomy`, and `experiments` sections. Noesis never applied them. Files that still contain them load normally, and the next configuration change removes them.
 
@@ -69,7 +70,7 @@ You can ask Noesis what it can change about itself, or ask for a specific change
 
 | Tool                     | What it does                                                                                                                                                                                                               |
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `config.inspect`         | Shows the stored settings, the effective values, where each foreground model value came from, and what each setting does.                                                                                                  |
+| `config.inspect`         | Shows the home directory, the address where the running server takes webhooks, the stored settings, the effective values, where each foreground model value came from, and what each setting does.                         |
 | `config.update`          | Validates and writes one change. `null` clears a field: foreground fields fall back to their defaults, subagent fields inherit the foreground route, and title, reflection, and review fields use the session's own model. |
 | `providers.list`         | Lists providers and their sign-in status. With a provider, lists its models and reasoning levels.                                                                                                                          |
 | `providers.authenticate` | Opens the same sign-in overlay as `/provider` and waits for you to finish.                                                                                                                                                 |
@@ -161,20 +162,20 @@ If no check fails, answer exactly [silent].
 
 | Setting    | What it does                                                                                                            |
 | ---------- | ----------------------------------------------------------------------------------------------------------------------- |
-| `source`   | Always `cron`.                                                                                                          |
+| `source`   | `cron`, or `webhook` for [work that starts on an event](#run-work-when-a-webhook-arrives).                              |
 | `schedule` | Five cron fields: minute, hour, day of the month, month, day of the week.                                               |
 | `timezone` | An IANA time zone. The default is the one of the computer that runs Noesis.                                             |
 | `session`  | `fresh`, the default, gives every run a new session. Any other name is one session that the runs of this trigger share. |
 | `project`  | The absolute directory the run works in. The default is `<home>/workspace`.                                             |
-| `enabled`  | `false` turns the trigger off. The default is `true`.                                                                   |
+| `enabled`  | `false` turns the trigger off and takes back its runs that wait. The default is `true`.                                 |
 
 The text below is the prompt. A change counts from the next second on. A file with a mistake does not run, and `/triggers` shows what is wrong with it. Files in a project folder are never triggers, so cloning a repository cannot schedule anything.
 
-| Command                          | What it does                                                                                                                             |
-| -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| `/triggers` or `noesis triggers` | Lists each trigger with its next run, its last run and result, and its file. `/triggers` also turns one on or off and opens its session. |
-| `/pause` or `noesis pause`       | Stops everything triggers started, takes their waiting runs back, and starts nothing more.                                               |
-| `/unpause` or `noesis resume`    | Lets them run again.                                                                                                                     |
+| Command                          | What it does                                                                                                                                            |
+| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/triggers` or `noesis triggers` | Lists each trigger with its next run or its webhook, its last run and result, and its file. `/triggers` also turns one on or off and opens its session. |
+| `/pause` or `noesis pause`       | Stops everything triggers started, takes their waiting runs back, and starts nothing more.                                                              |
+| `/unpause` or `noesis resume`    | Lets them run again.                                                                                                                                    |
 
 A run is an ordinary turn with the same permissions and the same [review of its actions](#review-the-agents-actions). Nobody has to be there. An action that needs your approval waits for you, and you get a notice at once. When a run has something to say or fails, every open `noesis` shows it until you open its session. A run that answers `[silent]` gives no notice. A trigger that cannot start, for example because its project is gone, gives one notice and not one at every due time. A run that Noesis's own stop cut off is reported as failed.
 
@@ -184,9 +185,67 @@ A run may send a message to another of your sessions. It appears there at once a
 
 A due time is skipped when the server was not running, the computer slept, triggers were paused, or the last run of the same trigger still goes. Skipped runs are not made up for, except a missed [reflection](#reflection). When the clocks go forward, the times they jump over come once, at the end of the jump: `30 2 * * *` and `15,45 2 * * *` both run once at 03:00. When they go back, a schedule with one time a day runs once, and one with several minutes or steps also runs in the repeated hour.
 
-At most two runs work at the same time, and they never hold up a turn you start. The same limits, and `/pause`, hold for every turn that no person started, such as one that a message from another session or from a subagent woke while its session was idle. The background server does not start by itself after a restart of the computer. Opening `noesis` starts it.
+At most two runs work at the same time, and they never hold up a turn you start. What you send to a session that runs of a trigger share goes ahead of the ones that wait there. Otherwise the run that waits longest is next. The same limits, and `/pause`, hold for every turn that no person started, such as one that a message from another session or from a subagent woke while its session was idle. The background server does not start by itself after a restart of the computer. Opening `noesis` starts it.
 
 `unattended.maxDollarsPerHour` is the most that triggers and the work they cause may spend in any hour. The default is $5, which is about 10 to 25 ordinary runs. Reaching it does what `/pause` does and says why, and resuming starts a new hour. Some models have no known price, such as those of a subscription. Their tokens count toward `unattended.maxTokensPerHour` instead, 5,000,000 by default. Calls of the action reviewer and of MCP servers that ask for a model count too, also when they fail. The amount is checked after each model call, so the last call can go over it.
+
+## Run work when a webhook arrives
+
+A trigger can also start when GitHub, Slack, or another service sends an event. Ask Noesis for it: "when a pull request is opened in my app repository, review it". Noesis writes the file. `~/.noesis/triggers/review-pr.md`:
+
+```markdown
+---
+source: webhook
+scheme: github
+secret: github
+filter:
+  header.x-github-event: pull_request
+  action: [opened, reopened]
+ignore:
+  sender.login: my-bot
+project: /Users/me/work/app
+---
+
+A pull request was opened. Read its diff with `gh` and look for bugs. Post nothing.
+If you find none, answer exactly [silent].
+```
+
+| Setting  | What it does                                                                                                                                                                           |
+| -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `scheme` | How the sender signs: `github`, `slack` (the Events API), or `standard` ([Standard Webhooks](https://www.standardwebhooks.com)).                                                       |
+| `secret` | The name under which Noesis keeps the signing secret. Never the secret itself.                                                                                                         |
+| `filter` | Optional. Every line must match. The left side is a place in the JSON body, or `header.` and a header's name. The right side is one value or a list of allowed ones, compared exactly. |
+| `ignore` | Optional. The same, and any line that matches drops the event.                                                                                                                         |
+
+A line compares one text, number, or true and false. It never matches a list or an object in the event: `labels: skip` does not match `"labels": ["skip"]`. Name a place in the list instead, such as `labels.0`.
+
+`session`, `project`, and `enabled` work as above.
+
+Three steps are left to you:
+
+1. Run `noesis triggers secret github` on the computer that runs Noesis. It asks for the secret without showing it, or reads it from standard input. Enter the same secret at the sender. Noesis keeps it in `~/.noesis/webhook-secrets.json`, which only your user can read. `--remove` deletes it. The environment variable `NOESIS_WEBHOOK_SECRET_GITHUB` of the server counts first, with the name in capitals and `_` for every other character.
+2. Run `noesis config set --webhooks 127.0.0.1:7790`, then `noesis server stop`. From its next start on, the server takes webhooks at that address. `noesis serve --webhooks 127.0.0.1:7790` does it for one server, and `off` turns it off. `noesis server status` shows the address.
+3. Make the port reachable with [Tailscale Funnel](https://tailscale.com/kb/1223/funnel): `tailscale funnel 7790`. At the sender, enter `https://YOUR-MACHINE.YOUR-TAILNET.ts.net/hooks/review-pr`. The last part is the name of the file. On GitHub, choose the content type `application/json`.
+
+The listener takes `POST /hooks/NAME` and nothing else. It is not the address for your other devices, and nothing of Noesis can be read or controlled through it. Every request needs a valid signature, so it may listen on any address. Use `127.0.0.1` all the same: Funnel reaches it there and nothing else has to.
+
+| Answer | When                                                                                                                                    |
+| ------ | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `202`  | The event is stored and gets a run.                                                                                                     |
+| `200`  | Nothing to do: a ping or test of the address, an event that `filter` or `ignore` dropped, one that came before, or triggers are paused. |
+| `400`  | The signature is right and the body is not JSON, or has no id.                                                                          |
+| `401`  | The signature is wrong. For `slack` and `standard`, also when it is more than 5 minutes old. Nothing is stored.                         |
+| `404`  | No such trigger, it is turned off, its file has a mistake, or its secret is not set or cannot be read. `/triggers` shows which.         |
+| `413`  | The body is larger than 5 MiB.                                                                                                          |
+| `503`  | 100 events of this trigger already wait.                                                                                                |
+
+The different answers for a wrong signature and a wrong name help you find a mistake at the sender. They also tell anyone who can reach the address whether a name they guess is a webhook that is turned on. They learn nothing else and can start nothing.
+
+Noesis stores an event before it answers, and the run starts after that. An event with an id that came before is dropped, also when you press "Redeliver" on GitHub, because that sends the same id. An event that never ran is the exception: when it came during a pause, when its trigger was turned off before its turn, or when its run could not start, for example because the project was gone, "Redeliver" runs it. A run that started and failed does not count as that. Ids are kept for 30 days. Events wait for their turn under the limit of two runs, and none is skipped because the last run still goes. While triggers are paused, events are dropped and not made up for, and so are those that wait when you turn their trigger off or delete its file.
+
+The agent sees your prompt and, in a block of its own that is marked as data from outside, the first 32,000 characters of the event. The whole event is a file it can read, under `~/.noesis/artifacts/webhooks/`. Others can write what is in an event, such as the title of a pull request. The second model that [reviews the agent's actions](#review-the-agents-actions) sees your prompt and never the event.
+
+**A trigger can start itself.** When a run comments on a pull request, GitHub sends an event for that comment too. Noesis cannot tell that the event came from its own action. Use `ignore` with the account it acts as, such as `sender.login: my-bot`, or a `filter` for events that the run does not cause. The hourly spending limit and `/pause` stop a loop, but only after it has cost something.
 
 ## Reflection
 
@@ -217,7 +276,7 @@ Change the schedule to have it more or less often, set `enabled: false` to turn 
 
 A dry run also prints what reflection after each turn recorded for the same turns, so that you can compare the two. The first part says how many of the turns the pass read. Then it lists its Capability decisions, each with the number of turns it cites, the ones a real pass would have been refused, the trigger files it would have written, and what else it would have done. The second part lists what was recorded at the time. The third compares the judgments of Capabilities: where both judged and differ, and what only one of them judged. Capabilities made since the window began are hidden from the pass, so it decides as if they did not exist. One that was changed since then is shown as it is today. A dry run spends money like a real pass.
 
-None of the decisions of a dry run is carried out, and every other tool that changes something is refused. The pass also runs code of its own. In a dry run that code can write no files and start no programs, because Node.js blocks both. Node.js does not keep it from using the network or from stopping a process that runs already. There only the [action review](#review-the-agents-actions) judges the code, when that is on. The comparison must be printed before the server restarts.
+None of the decisions of a dry run is carried out, and every other tool that changes something is refused. The pass also runs code of its own. In a dry run that code can write no files and start no programs, because Node.js blocks both. Node.js does not keep it from changing the times and permissions of files, from using the network, or from stopping a process that runs already. There only the [action review](#review-the-agents-actions) judges the code, when that is on. The comparison must be printed before the server restarts.
 
 ## Reopen a session
 

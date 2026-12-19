@@ -180,9 +180,15 @@ export function createSecureCredentialStore<Credential>(
         throw new Error(`${path}: credential file changed while opening`);
       }
       if ((opened.mode & 0o777) !== 0o600) await handle.chmod(0o600);
-      const raw: unknown = JSON.parse(await handle.readFile("utf8"));
-      const parsed = schema.parse(raw);
-      return parsed;
+      const text = await handle.readFile("utf8");
+      try {
+        return schema.parse(JSON.parse(text));
+      } catch {
+        // The error itself may quote a credential, so it goes no further.
+        throw new Error(
+          `${path}: this credential file is damaged. Repair it, or delete it and enter its credentials again.`,
+        );
+      }
     } finally {
       await handle.close();
     }

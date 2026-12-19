@@ -123,6 +123,7 @@ const CREDENTIAL_FILES = [
   "mcp-secrets.json",
   "server-token.json",
   "server-tokens.json",
+  "webhook-secrets.json",
 ];
 /** Shorter values in those files are names and states. Replacing them would garble ordinary text. */
 const MIN_SECRET_CHARACTERS = 16;

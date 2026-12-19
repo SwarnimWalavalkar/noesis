@@ -44,6 +44,8 @@ import { resolveListenAddress, serverUrl } from "./server-address.ts";
 import { createServerTokens } from "./server-tokens.ts";
 import { prepareNoesisBuiltInSkills } from "./noesis-skill.ts";
 import { readReflectionStatus } from "./reflection.ts";
+import { WebhookSecretNameSchema } from "./trigger-files.ts";
+import { createWebhookSecrets, webhookSecretVariable } from "./webhook-secrets.ts";
 import { checkForUpdate, NOESIS_VERSION, updateNoesis } from "./update.ts";
 import { type CliInput, parseArgs } from "./cli-args.ts";
 import { computeLearningReport, formatLearningReport } from "./learning-report.ts";
@@ -54,17 +56,19 @@ Usage:
   noesis [tui] --continue [--home PATH] [agent options]
   noesis [tui] --resume [SESSION_ID] [--home PATH] [agent options]
   noesis run ["PROMPT"] [--continue | --session SESSION_ID] [--home PATH] [agent options]
-  noesis serve [--listen HOST:PORT [--allow-any-address]] [--home PATH] [agent options]
+  noesis serve [--listen HOST:PORT [--allow-any-address]] [--webhooks HOST:PORT] [--home PATH] [agent options]
   noesis server status|stop [--home PATH]
   noesis server token [--new] [--home PATH]
   noesis server login URL [--home PATH]
   noesis triggers|pause|resume [--server URL] [--home PATH]
+  noesis triggers secret NAME [--remove] [--home PATH]
   noesis reflect [--dry-run [--since DATE]] [--server URL] [--home PATH]
   noesis onboard [--home PATH]
   noesis inspect|rebuild [--home PATH] [agent options]
   noesis config init [--home PATH]
   noesis config show|set [--home PATH] [agent options]
   noesis config set --listen HOST:PORT|off [--home PATH]
+  noesis config set --webhooks HOST:PORT|off [--home PATH]
   noesis auth status|login|logout [PROVIDER] [--home PATH]
   noesis skills list [--workspace] [--trust-workspace] [--home PATH]
   noesis skills install|remove SOURCE [--workspace] [--trust-workspace] [--home PATH]
@@ -99,11 +103,21 @@ Server:
   --standalone                 Run everything in this process, without a server
 
 Triggers:
-  noesis triggers              List what runs on a schedule, when it runs next and how it last went.
-                               Each one is a file in the home's triggers directory
+  noesis triggers              List what runs on a schedule or when a webhook arrives, when it runs
+                               next and how it last went. Each one is a file in the home's triggers
+                               directory
   noesis pause                 Stop everything triggers started, and start nothing more
   noesis resume                Let triggers run again
   Triggers run while the server does.
+
+Webhooks:
+  noesis config set --webhooks 127.0.0.1:PORT   Take webhooks there, from the next server start on.
+                               \`off\` forgets it. \`tailscale funnel PORT\` makes it reachable from the
+                               internet, and senders use https://YOUR-MACHINE/hooks/TRIGGER
+  noesis serve --webhooks HOST:PORT   The same for one server in this terminal
+  noesis triggers secret NAME  Ask for the secret that a trigger file names, or read it from standard
+                               input, and keep it. --remove forgets it. The environment variable
+                               NOESIS_WEBHOOK_SECRET_NAME of the server replaces it
 
 Reflection:
   noesis reflect               Look for lessons in the turns since the last reflection, now. It also
@@ -264,12 +278,16 @@ async function runConfig(input: CliInput): Promise<void> {
       const services = await createPiModelServices(input.home);
       preparePiModelSelection(services.catalog, selection);
     }
-    const listen = input.listen === "off" ? null : input.listen;
-    if (listen) await resolveListenAddress(listen, false);
-    const server = listen === undefined ? {} : { server: { listen } };
-    console.log(
-      JSON.stringify(await updateNoesisConfig(input.home, { agent: input.overrides, ...server }), null, 2),
+    const [listen, webhooks] = [input.listen, input.webhooks].map((value) =>
+      value === "off" ? null : value,
     );
+    if (listen) await resolveListenAddress(listen, false);
+    if (webhooks) await resolveListenAddress(webhooks, true);
+    const patch = createConditionalObject({ agent: input.overrides })
+      .addOptional(listen === undefined ? undefined : { server: { listen } })
+      .addOptional(webhooks === undefined ? undefined : { webhooks: { listen: webhooks } })
+      .finish();
+    console.log(JSON.stringify(await updateNoesisConfig(input.home, patch), null, 2));
     return;
   }
   throw new Error("Unknown config command. Use config show, config init, or config set.");
@@ -523,12 +541,40 @@ async function runTriggers(input: CliInput, notes: ClientNotes): Promise<void> {
     if (paused) console.log(`All triggers are paused. ${paused.reason} \`noesis resume\` goes on.\n`);
     console.log(
       triggers.length === 0
-        ? "There are no triggers. Ask Noesis to do something on a schedule."
+        ? "There are no triggers. Ask Noesis to do something on a schedule or when a webhook arrives."
         : triggers.map((trigger) => describeTrigger(trigger).join("\n")).join("\n\n"),
     );
   } finally {
     await close();
   }
+}
+/** Runs `noesis triggers secret`. Only this computer keeps the secret, and nothing prints it. */
+async function runTriggerSecret(input: CliInput): Promise<void> {
+  const name = WebhookSecretNameSchema.safeParse(input.secretName);
+  if (!name.success)
+    throw new Error(`The name of a secret ${name.error.issues[0]?.message ?? "is not valid"}.`);
+  const secrets = createWebhookSecrets(input.home);
+  if (input.remove) {
+    await secrets.remove(name.data);
+    console.log(`Forgot the secret ${name.data}.`);
+    return;
+  }
+  const save = async (given: string): Promise<void> => {
+    const secret = given.trim();
+    if (!secret) throw new Error("The secret is empty.");
+    await secrets.save(name.data, secret);
+  };
+  if (process.stdin.isTTY)
+    await runSetupSurface(async (surface) => await save(await surface.secret(`Secret ${name.data}`)), {
+      subtitle: "webhook secret",
+      cancelMessage: "Cancelled; no secret was kept.",
+      requiresTerminal: "This asks for the secret. Pipe it in to set it without a terminal.",
+    });
+  else await save(await text(process.stdin));
+  const variable = webhookSecretVariable(name.data);
+  console.log(
+    `Kept the secret ${name.data}. It counts from the next delivery on, unless the server was started with ${variable}.`,
+  );
 }
 const DRY_RUN_POLL_MS = 1_000;
 /** Runs `noesis reflect`. Only a dry run is waited for, because its result is what it prints. */
@@ -663,6 +709,7 @@ async function runServerCommand(input: CliInput): Promise<void> {
       `Noesis ${status.version} is serving ${home}`,
       `Process: ${String(status.pid)}, since ${status.startedAt}`,
       ...(status.url === undefined ? [] : [`Other devices: ${status.url}`]),
+      ...(status.webhooksUrl === undefined ? [] : [`Webhooks: ${status.webhooksUrl}/hooks/NAME`]),
     ].join("\n"),
   );
 }
@@ -732,6 +779,10 @@ async function main(): Promise<void> {
     await runClient(input, { startupNote, updateNotice });
     return;
   }
+  if (input.command === "triggers" && input.subcommand === "secret") {
+    await runTriggerSecret(input);
+    return;
+  }
   if (["triggers", "pause", "resume"].includes(input.command)) {
     await runTriggers(input, { startupNote, updateNotice });
     return;
@@ -755,11 +806,12 @@ async function main(): Promise<void> {
     cli: input.overrides,
   });
   if (input.command === "serve") {
-    const { listen, allowAnyAddress } = input;
+    const { listen, allowAnyAddress, webhooks } = input;
     await serve(
       config,
       createConditionalObject({ allowAnyAddress })
         .addOptional(listen === undefined ? undefined : { listen })
+        .addOptional(webhooks === undefined ? undefined : { webhooks })
         .finish(),
     );
     return;

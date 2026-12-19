@@ -2281,12 +2281,13 @@ function createOperationalRepositories(
         if (Number(withdrawn.changes) !== 1)
           throw new Error(`Source user intent ${source.intentId} changed during reroute`);
         db.prepare(`INSERT INTO user_intents(
-            intent_id, session_id, text, attachments_json, content_digest, delivery_mode, status, queue_sequence,
-            queued_behind_turn_id, target_turn_id, created_at, updated_at,
+            intent_id, session_id, source, text, attachments_json, content_digest, delivery_mode, status,
+            queue_sequence, queued_behind_turn_id, target_turn_id, created_at, updated_at,
             promoted_at, delivered_at, unresolved_at, withdrawn_at, attempt_count
-          ) VALUES (?, ?, ?, ?, ?, 'turn', 'pending', ?, NULL, NULL, ?, ?, NULL, NULL, NULL, NULL, 0)`).run(
+          ) VALUES (?, ?, ?, ?, ?, ?, 'turn', 'pending', ?, NULL, NULL, ?, ?, NULL, NULL, NULL, NULL, 0)`).run(
           destinationIntentId,
           destinationSessionId,
+          source.source,
           source.text,
           JSON.stringify(source.attachments ?? []),
           source.contentDigest,
@@ -2472,7 +2473,7 @@ function createOperationalRepositories(
         return undefined;
       const candidate = db
         .prepare(`SELECT intent_id FROM user_intents
-           WHERE session_id = ? AND status = 'pending' AND delivery_mode = 'turn'
+           WHERE session_id = ? AND status = 'pending' AND delivery_mode = 'turn' AND source = 'client'
            ORDER BY queue_sequence DESC LIMIT 1`)
         .get(request.sessionId);
       if (candidate === undefined) return undefined;
@@ -2582,9 +2583,10 @@ function createOperationalRepositories(
         .prepare(`SELECT intent_id
            FROM user_intents
            WHERE session_id = ? AND status = 'pending' AND delivery_mode = 'turn'
-           ORDER BY queue_sequence
+             AND (source = 'client' OR ?)
+           ORDER BY source != 'client', queue_sequence
            LIMIT 1`)
-        .get(request.sessionId);
+        .get(request.sessionId, request.onlyFromClients ? 0 : 1);
       if (candidate === undefined) return undefined;
       const intentId = requiredString(candidate, "intent_id");
       const collidingTarget = db
@@ -2621,7 +2623,7 @@ function createOperationalRepositories(
       const candidate = db
         .prepare(`SELECT intent_id
            FROM user_intents
-           WHERE session_id = ? AND status = 'pending' AND delivery_mode = 'turn'
+           WHERE session_id = ? AND status = 'pending' AND delivery_mode = 'turn' AND source = 'client'
            ORDER BY queue_sequence DESC
            LIMIT 1`)
         .get(request.sessionId);

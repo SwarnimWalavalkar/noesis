@@ -131,7 +131,7 @@ If you used Capabilities in Noesis 0.0.5 or earlier, see [bring back your Capabi
 | `/fork`                                               | Create a new session from the current session.                                               |
 | `/queue resume`                                       | Resume a queue that you paused.                                                              |
 | `/reflect`                                            | Reflect now on the turns since the last reflection.                                          |
-| `/triggers`                                           | See what runs on a schedule, turn it on or off, and open its session.                        |
+| `/triggers`                                           | See what runs on a schedule or on a webhook, turn it on or off, and open its session.        |
 | `/pause`, `/unpause`                                  | Stop everything that triggers started, or let them run again.                                |
 
 Press `?` in the terminal for the full command and keyboard reference.

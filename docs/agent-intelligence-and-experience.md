@@ -87,7 +87,7 @@ The pass reads `reflection.digest`, page by page. For each turn the digest has w
 
 The pass then decides. With hindsight it judges each use of a Capability as helped, hurt, or unclear, and `capabilities.record_outcomes` stores many judgments at once. A revision keeps its first judgment for a turn. Noesis pauses a revision on its own after two hurt results and no helped result. It may create, revise, pause, restore, or retarget Capabilities with `capabilities.refine`, and must cite the turns each decision rests on. It may save a Program and attach it, and it may change trigger files. Changing nothing is the normal result.
 
-`reflection_state` holds one row: how far the last completed pass read. A pass that failed or was stopped does not move it, so the next pass reads the same turns again. The turns of reflection itself are never part of the input.
+`reflection_state` holds one row: how far the last completed pass read. A pass that failed or was stopped does not move it, so the next pass reads the same turns again. A pass that ends while agents it started still work counts as one that was stopped. The turns of reflection itself are never part of the input. What anybody else says in the session of a pass starts an ordinary turn, which is.
 
 A dry run (`noesis reflect --dry-run`) is the same pass with its decisions checked and recorded instead of carried out. It prints them next to what reflection after each turn recorded for the same turns.
 

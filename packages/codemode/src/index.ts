@@ -199,12 +199,16 @@ export interface CreateCodeModeRuntimeOptions {
   readonly maxOutputBytes?: number;
   /**
    * The code itself can write no files and start no programs or threads. Node enforces that. It can
-   * still use the network and send signals, so this is no sandbox.
+   * still change the times and the permissions of a file that it can read, use the network, and send
+   * signals, so this is no sandbox.
    */
   readonly readOnly?: boolean;
 }
-/** Without the flags of this process, because a loader among them may need to start a program. */
-const READ_ONLY_FLAGS = ["--permission", "--allow-fs-read=*"];
+/**
+ * Without the flags of this process, because a loader among them may need to start a program. SQLite
+ * is left out, because it writes files without asking for the permission.
+ */
+const READ_ONLY_FLAGS = ["--permission", "--allow-fs-read=*", "--no-experimental-sqlite"];
 interface ActiveExecution {
   readonly child: ChildProcess;
   readonly controller: AbortController;

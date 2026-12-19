@@ -740,8 +740,9 @@ export async function readReflectionStatus(
   const trigger = (await createTriggerFolder(join(home, "triggers")).read()).find(
     ({ name }) => name === REFLECTION_TRIGGER,
   );
-  const runs =
-    mode === "scheduled" && trigger?.ok && trigger.settings.enabled && !(await triggers.getPause());
+  const settings = trigger?.ok ? trigger.settings : undefined;
+  const schedule =
+    mode === "scheduled" && settings?.enabled && !(await triggers.getPause()) ? settings : undefined;
   const lastPass = state?.lastPass;
   const session = lastPass && (await foregroundTurns.get(lastPass.turnId))?.sessionId;
   // The user may have gone on in the session, so only what the pass itself said last counts.
@@ -755,7 +756,7 @@ export async function readReflectionStatus(
           )
           ?.content.trim();
   return createConditionalObject({ mode, newTurns })
-    .addOptional(runs ? { nextRun: nextDue(trigger.settings, now)?.toISOString() } : undefined)
+    .addOptional(schedule?.source === "cron" ? { nextRun: nextDue(schedule, now)?.toISOString() } : undefined)
     .addOptional(
       lastPass && session !== undefined
         ? {

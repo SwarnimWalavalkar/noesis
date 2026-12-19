@@ -28,6 +28,8 @@ export interface ConfigurationPort {
   readonly providerAuthStatus?: NonNullable<NoesisClientPort["providerAuthStatus"]>;
   readonly disconnectProvider?: NonNullable<NoesisClientPort["disconnectProvider"]>;
   readonly interactions?: Pick<ClientRequestStore["ask"], "authenticateProvider">;
+  /** Where the running server takes webhooks, if it does. */
+  readonly webhooksUrl?: () => string | undefined;
 }
 
 const FOREGROUND_ROUTE_TIMING =
@@ -176,6 +178,13 @@ const SETTINGS = Object.freeze([
       "HOST:PORT on which the server also serves the user's other devices, such as this computer's Tailscale address. null serves this computer only.",
     appliesWhen: NEXT_SERVER,
   },
+  {
+    key: "webhooks.listen",
+    overriddenBy: "noesis serve --webhooks",
+    description:
+      "HOST:PORT on which the server takes webhooks for trigger files with `source: webhook`, and nothing else. Normally 127.0.0.1 and a port that Tailscale Funnel forwards to. null takes none. `webhooksUrl` says where the running server takes them.",
+    appliesWhen: NEXT_SERVER,
+  },
 ]);
 
 const AGENT_KEYS = ["provider", "model", "thinkingLevel"] as const;
@@ -216,6 +225,7 @@ const effective = (config: ResolvedNoesisConfig) => ({
     maxTokensPerHour: config.unattended.maxTokensPerHour,
   },
   server: { listen: config.server.listen ?? null },
+  webhooks: { listen: config.webhooks.listen ?? null },
 });
 
 type Route = ResolvedNoesisConfig["agent"];
@@ -390,6 +400,7 @@ const EffectiveSchema = z.strictObject({
   }),
   unattended: z.strictObject({ maxDollarsPerHour: z.number(), maxTokensPerHour: z.number() }),
   server: z.strictObject({ listen: z.string().nullable() }),
+  webhooks: z.strictObject({ listen: z.string().nullable() }),
 });
 const ConfigSourceSchema = z.enum(["cli", "environment", "config", "default"]);
 const AgentDefaultSourceSchema = z.enum(["configured", "foreground"]);
@@ -410,11 +421,14 @@ const AppliesWhenSchema = z.strictObject({
   review: z.string(),
   unattended: z.string(),
   server: z.string(),
+  webhooks: z.string(),
 });
 
 const ConfigInspectOutputSchema = z.strictObject({
   home: z.string(),
   path: z.string(),
+  /** Where the running server takes webhooks now, as `noesis server status` shows it. Null when it takes none. */
+  webhooksUrl: z.string().nullable(),
   /** The config.json contents, or null before the file exists. */
   stored: JsonValueSchema,
   effective: EffectiveSchema,
@@ -537,7 +551,7 @@ export function createConfigurationTools(port: ConfigurationPort, session: Route
       name: "config.inspect",
       label: "Inspect Noesis configuration",
       description:
-        "Read Noesis's effective configuration, the stored config.json contents, where each foreground value came from, and what every setting does and when it applies. agent.* is only the default for new sessions; session.inspect reports the model the current session is running. Use config.update to change settings.",
+        "Read Noesis's home directory, where the running server takes webhooks, the effective configuration, the stored config.json contents, where each foreground value came from, and what every setting does and when it applies. agent.* is only the default for new sessions; session.inspect reports the model the current session is running. Use config.update to change settings.",
       inputSchema: z.strictObject({}),
       outputSchema: ConfigInspectOutputSchema,
       effect: () => ({ effect: "read", resource: "config:noesis", estimatedCost: 0 }),
@@ -547,6 +561,7 @@ export function createConfigurationTools(port: ConfigurationPort, session: Route
         if (!stored.ok) throw stored.error;
         return {
           home: config.home,
+          webhooksUrl: port.webhooksUrl?.() ?? null,
           path: config.configPath,
           stored: toJsonValue(stored.value.config ?? null),
           effective: effective(config),
@@ -559,7 +574,7 @@ export function createConfigurationTools(port: ConfigurationPort, session: Route
       name: "config.update",
       label: "Update Noesis configuration",
       description:
-        "Change Noesis's configuration with one partial patch of agent, agents, context, titles, reflection, review, unattended, and server fields. null clears a field so its default applies; for agents it inherits the foreground route, for the provider and model of titles and review it uses the session's own, and for reflection the foreground route. A change to review always asks the user. Provider and model IDs are checked against providers.list. Returns the previous and new effective values, fields still overridden by command-line or environment settings, and provider sign-in status for routes that need it.",
+        "Change Noesis's configuration with one partial patch of agent, agents, context, titles, reflection, review, unattended, server, and webhooks fields. null clears a field so its default applies; for agents it inherits the foreground route, for the provider and model of titles and review it uses the session's own, and for reflection the foreground route. A change to review always asks the user. Provider and model IDs are checked against providers.list. Returns the previous and new effective values, fields still overridden by command-line or environment settings, and provider sign-in status for routes that need it.",
       inputSchema: NoesisConfigPatchSchema,
       outputSchema: ConfigUpdateOutputSchema,
       effect: () => ({ effect: "write", resource: "config:noesis", estimatedCost: 0 }),
@@ -580,6 +595,7 @@ export function createConfigurationTools(port: ConfigurationPort, session: Route
         if (!sameRoute(routes.review, routes.reviewBefore))
           await validateRoute("review", routes.review, context.signal);
         if (patch.server?.listen) await resolveListenAddress(patch.server.listen, false);
+        if (patch.webhooks?.listen) await resolveListenAddress(patch.webhooks.listen, true);
         context.signal.throwIfAborted();
         const after = await port.update(patch);
         const overridden = AGENT_KEYS.filter(
@@ -618,6 +634,7 @@ export function createConfigurationTools(port: ConfigurationPort, session: Route
             review: NEXT_ACTION,
             unattended: NEXT_ACTION,
             server: NEXT_SERVER,
+            webhooks: NEXT_SERVER,
           },
         };
       },

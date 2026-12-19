@@ -89,6 +89,38 @@ async function readInput(incoming: IncomingMessage, maxBytes: number): Promise<u
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
 
+/** Makes an HTTP server listen, and gives back how to end it. `onClose` ends what would hold it open. */
+export async function startListening(
+  server: Server,
+  listen: (listening: () => void) => void,
+  log: (line: string) => void,
+  onClose: () => void = () => undefined,
+): Promise<ClientServer> {
+  const closed = new Promise<void>((resolve) => {
+    server.once("close", resolve);
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    listen(() => {
+      server.off("error", reject);
+      server.on("error", () => log("A listener reported an error"));
+      resolve();
+    });
+  });
+  // Closing also removes the file of a Unix socket.
+  const stopAccepting = (): void => void (server.listening && server.close());
+  return Object.freeze({
+    stopAccepting,
+    async close() {
+      stopAccepting();
+      onClose();
+      const grace = setTimeout(() => server.closeAllConnections(), CLOSE_GRACE_MS);
+      await closed;
+      clearTimeout(grace);
+    },
+  });
+}
+
 interface Refusal {
   readonly status: number;
   readonly code: WireErrorCode;
@@ -204,30 +236,14 @@ async function serveClients(port: NoesisClientPort, options: ListenerOptions): P
       response.destroy();
     });
   });
-  const closed = new Promise<void>((resolve) => {
-    server.once("close", resolve);
-  });
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    options.listen(server, () => {
-      server.off("error", reject);
-      server.on("error", () => log("A listener reported an error"));
-      resolve();
-    });
-  });
-
-  // Closing also removes the file of a Unix socket.
-  const stopAccepting = (): void => void (server.listening && server.close());
-  return Object.freeze({
-    stopAccepting,
-    async close() {
-      stopAccepting();
+  return await startListening(
+    server,
+    (listening) => options.listen(server, listening),
+    log,
+    () => {
       for (const end of Array.from(openStreams)) end();
-      const grace = setTimeout(() => server.closeAllConnections(), CLOSE_GRACE_MS);
-      await closed;
-      clearTimeout(grace);
     },
-  });
+  );
 }
 
 /**
@@ -259,7 +275,7 @@ export async function listenForClients(
 
 const digest = (value: string): Buffer => createHash("sha256").update(value).digest();
 /** How a `Host` header names this place, with the default port left out as clients do. */
-const authority = (host: string, port: number | string): string | undefined => {
+export const authority = (host: string, port: number | string): string | undefined => {
   const url = `http://${isIPv6(host) ? `[${host}]` : host}:${String(port)}`;
   return URL.canParse(url) ? new URL(url).host : undefined;
 };
