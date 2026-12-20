@@ -1,6 +1,6 @@
 {
   "name": "noesisai",
-  "version": "0.0.7",
+  "version": "0.0.8",
   "description": "The self-evolving agent harness for tinkerers.",
   "keywords": [
     "agent",
