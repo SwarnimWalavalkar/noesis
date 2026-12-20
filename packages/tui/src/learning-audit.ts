@@ -22,7 +22,6 @@ import {
   navigableRecords,
   nextGroupFilter,
   PAGE_STEP,
-  pad,
   paneRule,
   reflectionLine,
   previewDocument,
@@ -33,32 +32,8 @@ import {
   WIDE_LAYOUT_MIN,
   wrapDocument,
 } from "./learning-audit-view.ts";
+import { normalizedWidth, overlayRow, overlayRule } from "./overlay-frame.ts";
 import { ANSI, elideText, safeTerminalText, styled } from "./theme.ts";
-
-function overlayEdge(text: string, colorEnabled: boolean): string {
-  return styled(colorEnabled, ANSI.dim, text);
-}
-
-function normalizedWidth(width: number): number {
-  return Math.max(0, Math.floor(width));
-}
-
-function overlayRule(outerWidth: number, colorEnabled: boolean, left: string, right: string): string {
-  const width = normalizedWidth(outerWidth);
-  if (width === 0) return "";
-  if (width === 1) return overlayEdge(left, colorEnabled);
-  return overlayEdge(`${left}${"─".repeat(width - 2)}${right}`, colorEnabled);
-}
-
-function overlayRow(inner: string, outerWidth: number, colorEnabled: boolean): string {
-  const width = normalizedWidth(outerWidth);
-  if (width === 0) return "";
-  if (width === 1) return overlayEdge("│", colorEnabled);
-  if (width === 2) return overlayEdge("││", colorEnabled);
-  if (width === 3) return overlayEdge("│ │", colorEnabled);
-  const innerWidth = width - 4;
-  return `${overlayEdge("│", colorEnabled)} ${pad(elideText(inner, innerWidth), innerWidth)} ${overlayEdge("│", colorEnabled)}`;
-}
 
 type AuditScreen =
   | { readonly kind: "list" }

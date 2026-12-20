@@ -34,8 +34,16 @@ const SILENCE_MS = 3 * KEEP_ALIVE_MS;
 /** A handshake does no work, so a server this slow to answer one is stuck. */
 const HANDSHAKE_TIMEOUT_MS = 5_000;
 
+/**
+ * Whether the server is there, as this connection last saw it: it answers, it said that it stops, or
+ * it went away without a word.
+ */
+export type ServerPresence = "connected" | "stopped" | "lost";
+
 export interface NoesisConnection {
   readonly port: NoesisClientPort;
+  /** Says how the server is now, and again after every change, until the returned function is called. */
+  readonly followPresence: (listener: (presence: ServerPresence) => void) => () => void;
   /** Stops every stream and drops every waiting request. The server goes on. */
   readonly close: () => void;
 }
@@ -220,15 +228,34 @@ export async function connectToServer(address: ServerAddress): Promise<NoesisCon
   /** What this client was told to trust. A server forgets it when it stops. */
   const trusted = new Set<string>();
 
+  let presence: ServerPresence = "connected";
+  const presenceListeners = new Set<(presence: ServerPresence) => void>();
+  /** Ends every wait between two tries, because the server is back. */
+  let returned = Promise.withResolvers<void>();
+  const observe = (next: ServerPresence): void => {
+    // A server that said it stops is then also unreachable, which says less.
+    if (presence === next || (presence === "stopped" && next === "lost") || closing.signal.aborted) return;
+    presence = next;
+    if (next === "connected") {
+      returned.resolve();
+      returned = Promise.withResolvers<void>();
+    }
+    for (const listener of Array.from(presenceListeners)) listener(next);
+  };
+
   const call = async (
     name: ClientPortRequest | ClientPortStream,
     body: string,
     signal: AbortSignal,
     instanceId: string,
-  ): Promise<IncomingMessage> =>
-    await send("POST", name, signal, body, { [INSTANCE_HEADER]: instanceId }).catch(() => {
+  ): Promise<IncomingMessage> => {
+    const response = await send("POST", name, signal, body, { [INSTANCE_HEADER]: instanceId }).catch(() => {
+      if (!signal.aborted) observe("lost");
       throw unreachable();
     });
+    observe("connected");
+    return response;
+  };
 
   let reconnecting: Promise<void> | undefined;
   const reconnect = async (): Promise<void> => {
@@ -297,6 +324,8 @@ export async function connectToServer(address: ServerAddress): Promise<NoesisCon
           onAlive?.();
           if (part.startsWith(":")) continue;
           const frame: Frame = JSON.parse(part.slice("data: ".length));
+          if (!Array.isArray(frame) && "type" in frame && frame.type === "ended" && frame.reason === "closed")
+            observe("stopped");
           onFrame(frame);
           if (isLastFrame(frame)) return true;
         }
@@ -304,6 +333,7 @@ export async function connectToServer(address: ServerAddress): Promise<NoesisCon
     } catch {
       // The connection was lost, which the caller handles like a stream that just stopped.
     }
+    if (!signal.aborted) observe("lost");
     return false;
   };
 
@@ -330,7 +360,7 @@ export async function connectToServer(address: ServerAddress): Promise<NoesisCon
   /** Keeps the program alive: it still has to hear whether the server came back. Closing ends the wait. */
   const pause = async (milliseconds: number, signal: AbortSignal): Promise<void> => {
     signal.throwIfAborted();
-    await delay(milliseconds, undefined, { signal });
+    await Promise.race([delay(milliseconds, undefined, { signal }), returned.promise]);
   };
 
   /**
@@ -441,6 +471,8 @@ export async function connectToServer(address: ServerAddress): Promise<NoesisCon
       follow("followSubAgents", (sequence) => [sessionId, sequence], listener, after),
     listTriggers: request("listTriggers"),
     setTriggerEnabled: request("setTriggerEnabled"),
+    runTrigger: request("runTrigger"),
+    markTriggerRead: request("markTriggerRead"),
     pauseUnattended: request("pauseUnattended"),
     resumeUnattended: request("resumeUnattended"),
     followUnattended: (listener) => followWhole<UnattendedState>("followUnattended", [], listener),
@@ -472,5 +504,13 @@ export async function connectToServer(address: ServerAddress): Promise<NoesisCon
     inspectMcpServer: request("inspectMcpServer"),
     mutateMcp: request("mutateMcp"),
   };
-  return Object.freeze({ port: Object.freeze(port), close: () => closing.abort() });
+  return Object.freeze({
+    port: Object.freeze(port),
+    followPresence: (listener: (presence: ServerPresence) => void) => {
+      presenceListeners.add(listener);
+      listener(presence);
+      return () => void presenceListeners.delete(listener);
+    },
+    close: () => closing.abort(),
+  });
 }

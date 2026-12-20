@@ -6,6 +6,7 @@ import type {
 } from "@noesis/protocol";
 import { visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { highlightCode } from "./syntax.ts";
+import { pad } from "./overlay-frame.ts";
 import { ANSI, elideText, safeTerminalText, styled } from "./theme.ts";
 
 export type AuditFilter = "noteworthy" | "all" | LearningPrimitiveGroup;
@@ -39,10 +40,6 @@ const TONE_PRESENTATION = Object.freeze({
 
 export const safeScalar = (value: string): string =>
   safeTerminalText(value).replaceAll("\t", " ").replaceAll("\n", " ");
-
-export function pad(line: string, width: number): string {
-  return `${line}${" ".repeat(Math.max(0, width - visibleWidth(line)))}`;
-}
 
 const GROUP_GLYPH: Readonly<Record<LearningPrimitiveGroup, string>> = Object.freeze({
   capabilities: "◆",

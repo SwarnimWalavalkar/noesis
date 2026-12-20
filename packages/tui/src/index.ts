@@ -11,6 +11,7 @@ import {
 } from "@noesis/protocol";
 import { lastContentEntryIndex, tuiUserInputAction } from "./timeline-adapter.ts";
 import { errorMessage, keepsFailing, retryWhile } from "./retry.ts";
+import { randomUUID } from "node:crypto";
 import { createConditionalObject } from "@noesis/domain";
 import {
   Container,
@@ -50,6 +51,7 @@ import {
   createSubagentsView,
 } from "./rendering.ts";
 import { createSafeEditor, createSelectTheme, enrichEditorSkills } from "./safe-editor.ts";
+import { createServerLink, wasUnanswered } from "./server-link.ts";
 import { createTuiSelectionOrchestration } from "./selection-orchestration.ts";
 import { resolveTuiSessionRequest, resumableTrail, type TuiStartOptions } from "./session-picker.ts";
 import {
@@ -67,6 +69,11 @@ import { createTranscriptInputHandler } from "./transcript-input.ts";
 import { createTuiStreamBuffers } from "./turn-stream-buffers.ts";
 import { startWorkingAnimation } from "./working-animation.ts";
 export * from "./public-surface.ts";
+type SubmitCommand = Extract<InteractionCommand, { type: "submit" }>;
+const isSameMessage = (left: SubmitCommand, right: SubmitCommand): boolean =>
+  left.text === right.text &&
+  (left.attachments?.length ?? 0) === (right.attachments?.length ?? 0) &&
+  (left.attachments ?? []).every((attachment, index) => attachment === right.attachments?.[index]);
 const stopVisibleInteraction = (turnId?: string): InteractionCommand =>
   turnId ? { type: "interrupt", turnId } : { type: "pause-queue" };
 export async function startNoesisTui(
@@ -110,6 +117,22 @@ export async function startNoesisTui(
     view.dispatch({ type: "notification-shown", text: safeTerminalText(text), tone: "attention" });
     tui.requestRender();
   };
+  /** For work that goes on trying by itself: while there is no server, the status line says so. */
+  const notifyWhileServed = (text: string): void => {
+    if (!serverLink.isGone()) notify(text);
+  };
+  const serverLink = createServerLink({
+    server: options.server,
+    show: (text) => {
+      view.dispatch(text === undefined ? { type: "server-returned" } : { type: "server-gone", text });
+      tui.requestRender();
+    },
+    attach: async () => {
+      const { trailId } = view.state;
+      if (phase === "main" && trailId !== undefined) await attachSession(trailId);
+    },
+    report: notify,
+  });
   const notifications = createNotificationExpiry({ view, requestRender: () => tui.requestRender() });
   const reportLearningDiagnostic = (cause: unknown): void => {
     view.dispatch({ type: "system-message", text: learningDiagnosticNotice(cause) });
@@ -197,7 +220,10 @@ export async function startNoesisTui(
   });
   const attentionView = createAttentionView(colorEnabled, () => {
     const actions = waitingActionsNotice(interactions.waitingActions(), view.state.trailId);
-    return [...(actions === undefined ? [] : [actions]), ...unattendedNotices(unattended)];
+    return [
+      ...(actions === undefined ? [] : [{ tone: "attention" as const, text: actions }]),
+      ...unattendedNotices(unattended),
+    ];
   });
   let phase: "picker" | "main" | "stopped" = session.mode === "pick" ? "picker" : "main";
   let exclusiveCommands: ExclusiveCommandBarrier | undefined;
@@ -298,6 +324,7 @@ export async function startNoesisTui(
       removeSubAgentListener();
       stopFollowing();
       stopFollowingUnattended();
+      serverLink.dispose();
       notifications.dispose();
       tui.requestRender();
       await waitForClosingFeedback();
@@ -359,7 +386,7 @@ export async function startNoesisTui(
     tui,
     height: () => terminal.rows,
     attached: options.attached ?? false,
-    notify,
+    notify: notifyWhileServed,
     reportFailure,
   });
   removeSubAgentListener = subAgents.dispose;
@@ -390,6 +417,12 @@ export async function startNoesisTui(
         : executionForInteractionPhase(view.state.execution, snapshot.phase);
     if (execution) view.dispatch({ type: "execution-changed", execution });
     tui.requestRender(snapshot.phase === "interrupting");
+  };
+  /** Counts the elapsed time from the start of the turn, not from when this terminal saw it. */
+  const syncTurnClock = (): void => {
+    const startedAt = view.state.interaction.active?.startedAt;
+    if (startedAt !== undefined)
+      view.dispatch({ type: "turn-clock-synced", elapsedMs: Date.now() - Date.parse(startedAt) });
   };
   const reconcileSettledTurn = (
     trailId: string,
@@ -444,10 +477,13 @@ export async function startNoesisTui(
         interactionEvent.turnId,
         interactionEvent.attachments,
       );
-      if (!echoed)
+      if (!echoed) {
         view.dispatch(
           tuiUserInputAction("prompt-submitted", interactionEvent.text, interactionEvent.attachments),
         );
+        // It may have started long before this terminal came.
+        syncTurnClock();
+      }
       tui.requestRender();
       return;
     }
@@ -551,6 +587,7 @@ export async function startNoesisTui(
     optimisticPrompts.clear();
     view.dispatch({ type: "transcript-hydrated", trailId: sessionId, transcript: session.transcript });
     applyInteractionSnapshot(session.interaction);
+    syncTurnClock();
     followedSessionId = sessionId;
     if (enteredSessionId !== sessionId) {
       enteredSessionId = sessionId;
@@ -574,7 +611,7 @@ export async function startNoesisTui(
           void replaceSession(sessionId);
           return;
         }
-        if (frame.type === "ended") notify("Noesis stopped.");
+        if (frame.type === "ended") notifyWhileServed("Noesis stopped.");
         // A server that stopped may start again.
         if (frame.type === "reset" || options.attached) void attachSession(sessionId);
       },
@@ -600,7 +637,7 @@ export async function startNoesisTui(
     const isWanted = (): boolean => phase === "main" && view.state.trailId === goneSessionId;
     try {
       const trail = await retryWhile(isWanted, startSession, (cause, failures) => {
-        if (keepsFailing(failures)) notify(`Can't start a new session. ${errorMessage(cause)}`);
+        if (keepsFailing(failures)) notifyWhileServed(`Can't start a new session. ${errorMessage(cause)}`);
       });
       if (!trail) return;
       if (!isWanted()) {
@@ -627,7 +664,7 @@ export async function startNoesisTui(
       async () => await runtime.readSession(sessionId),
       (cause, failures) => {
         firstTry.resolve();
-        if (keepsFailing(failures)) notify(`This session isn't updating. ${errorMessage(cause)}`);
+        if (keepsFailing(failures)) notifyWhileServed(`This session isn't updating. ${errorMessage(cause)}`);
       },
     )
       .then((session) => {
@@ -656,9 +693,32 @@ export async function startNoesisTui(
     if (!trailId) throw new Error("No active session is available for this interaction.");
     return await interactWithSession(trailId, command);
   };
-  const submitPrompt = async (command: Extract<InteractionCommand, { type: "submit" }>): Promise<void> => {
+  const sendAgain = async (trailId: string, command: InteractionCommand): Promise<void> => {
+    try {
+      await interactWithSession(trailId, command);
+    } catch (cause) {
+      // An empty session ends with its server, and then another one has taken its place.
+      const current = view.state.trailId;
+      if (!hasErrorCode(cause, "not-found") || !current || current === trailId) throw cause;
+      await interactWithSession(current, command);
+    }
+  };
+  /** The message whose sending failed. It may have arrived, so sending it again has to count once. */
+  let unsent: { readonly trailId: string; readonly command: SubmitCommand } | undefined;
+  /**
+   * Sends what the user wrote. It goes out under one id, so when the server went away before it
+   * answered, the same message can go to the next server without the risk that it runs twice.
+   */
+  const submitPrompt = async (prompt: SubmitCommand): Promise<void> => {
+    // Waiting only when there is something to wait for: a quit right behind a message must not overtake it.
+    const waiting = serverLink.ready();
+    if (waiting) await waiting;
     const trailId = view.state.trailId;
     if (!trailId) throw new Error("No active session is available for this interaction.");
+    const command =
+      unsent?.trailId === trailId && isSameMessage(unsent.command, prompt)
+        ? unsent.command
+        : { ...prompt, intentId: `client:${randomUUID()}` };
     const optimisticId = optimisticPrompts.echoIfIdle(
       view.state.interaction,
       trailId,
@@ -666,8 +726,14 @@ export async function startNoesisTui(
       command.attachments,
     );
     try {
-      await interactWithSession(trailId, command);
+      await interactWithSession(trailId, command).catch(async (cause: unknown) => {
+        if (!wasUnanswered(cause) || !serverLink.canStart()) throw cause;
+        await serverLink.ready();
+        await sendAgain(trailId, command);
+      });
+      unsent = undefined;
     } catch (error) {
+      unsent = { trailId, command };
       if (optimisticId) optimisticPrompts.reject(optimisticId);
       throw error;
     }
@@ -778,8 +844,28 @@ export async function startNoesisTui(
     }
     return undefined;
   });
+  /** Keeps what was typed while there is no server, and goes on with it once there is one. */
+  const submitWhenServed = (text: string): void => {
+    notify("Your message goes out when Noesis is back.");
+    void Promise.resolve(serverLink.ready()).then(
+      () => {
+        if (phase === "main") submitText(text);
+      },
+      (cause: unknown) => {
+        if (phase !== "main") return;
+        const draft = editor.getText();
+        editor.setText(draft ? `${text}\n${draft}` : text);
+        notify(`Not sent; your draft is kept. ${errorMessage(cause)}`);
+      },
+    );
+  };
   editor.onSubmit = (text) => {
     if (composer.handleSubmission(text)) return;
+    if (serverLink.isGone() && serverLink.canStart() && text.trim() && text.trim() !== "/quit")
+      submitWhenServed(text);
+    else submitText(text);
+  };
+  const submitText = (text: string): void => {
     const submittedTrailId = view.state.trailId;
     let ownedTrailId = submittedTrailId;
     const normalizedInput = text.trim();

@@ -5,7 +5,7 @@ import { createTuiProviderAuthOrchestration } from "./provider-auth.ts";
 import { createTuiProviderPickerOrchestration } from "./provider-picker.ts";
 import { createTuiRoutePickerOrchestration } from "./route-picker.ts";
 import { createTuiSessionPickerOrchestration } from "./session-picker.ts";
-import { createTuiTriggersOrchestration } from "./triggers.ts";
+import { createTuiTriggersOrchestration } from "./triggers-view.ts";
 
 export function createTuiSelectionOrchestration(options: {
   readonly runtime: NoesisClientPort;

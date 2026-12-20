@@ -208,6 +208,11 @@ function colorStatusLine(state: NoesisTuiState, fields: readonly string[]): stri
 }
 
 export function renderStatusLine(state: NoesisTuiState, width: number, height = 30): string {
+  if (state.serverGone !== undefined && state.execution !== "closing")
+    return elideText(
+      `${styled(state.colorEnabled, `${ANSI.bold}${ANSI.red}`, "● NO SERVER")} · ${safeTerminalText(state.serverGone)}`,
+      width,
+    );
   const layout = createTuiLayout(width, height);
   const fields = createStatusFields(state, layout);
   // The turn count is the least essential field; it gives way before the model name is shortened.
@@ -632,16 +637,23 @@ export function createQueuedInputsView(view: NoesisView, height: () => number): 
 }
 
 /** What needs a person, whatever session is open. It stays until it is dealt with, at any height. */
-export function createAttentionView(colorEnabled: boolean, lines: () => readonly string[]): Component {
+/** The lines that stay above the composer. What needs the user warns, and news does not. */
+export function createAttentionView(
+  colorEnabled: boolean,
+  lines: () => readonly { readonly tone: "attention" | "info"; readonly text: string }[],
+): Component {
   return {
     invalidate() {},
     render: (width) =>
-      lines().map((line) =>
-        elideText(
-          styled(colorEnabled, `${ANSI.bold}${ANSI.yellow}`, `! ${safeTerminalText(line)}`),
+      lines().map(({ tone, text }) => {
+        const line = safeTerminalText(text);
+        return elideText(
+          tone === "info"
+            ? `${styled(colorEnabled, ANSI.cyan, "◆")} ${line}`
+            : styled(colorEnabled, `${ANSI.bold}${ANSI.yellow}`, `! ${line}`),
           Math.max(0, width),
-        ),
-      ),
+        );
+      }),
   };
 }
 

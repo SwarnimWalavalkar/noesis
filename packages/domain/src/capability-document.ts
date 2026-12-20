@@ -120,9 +120,17 @@ export function capabilityDocumentInFolderFormat(folderName: string, text: strin
 function parseFrontmatter(
   block: string,
 ):
-  | { readonly ok: true; readonly fields: ReadonlyMap<string, string> }
+  | { readonly ok: true; readonly fields: ReadonlyMap<string, string>; readonly repeated?: string }
   | { readonly ok: false; readonly error: string } {
   const fields = new Map<string, string>();
+  const named = new Set<string>();
+  let repeated: string | undefined;
+  const set = (key: string, value: string): void => {
+    const name = key.replace(/["']/gu, "");
+    if (named.has(name)) repeated ??= name;
+    named.add(name);
+    fields.set(key, value);
+  };
   let section: string | undefined;
   for (const line of block.split("\n")) {
     if (line.trim().length === 0) continue;
@@ -134,23 +142,27 @@ function parseFrontmatter(
     if (/^\s/u.test(line)) {
       if (!section)
         return { ok: false, error: `Frontmatter line "${line.trim()}" is indented with nothing above it` };
-      fields.set(`${section}.${key}`, value);
+      set(`${section}.${key}`, value);
       continue;
     }
     section = value.length === 0 ? key : undefined;
-    fields.set(key, value);
+    set(key, value);
   }
-  return { ok: true, fields };
+  return repeated === undefined ? { ok: true, fields } : { ok: true, fields, repeated };
 }
 
 /**
  * Splits a Markdown file into the fields of its frontmatter and its body. Each field is one line.
- * `frontmatterValue` takes the quotes off its value.
+ * `frontmatterValue` takes the quotes off its value. When a field is there twice the last one is in
+ * `fields` and `repeated` names it, for a reader that does not want to guess which one was meant.
  */
-export function readFrontmatter(
-  text: string,
-):
-  | { readonly ok: true; readonly fields: ReadonlyMap<string, string>; readonly body: string }
+export function readFrontmatter(text: string):
+  | {
+      readonly ok: true;
+      readonly fields: ReadonlyMap<string, string>;
+      readonly repeated?: string;
+      readonly body: string;
+    }
   | { readonly ok: false; readonly error: string } {
   const normalized = text.replaceAll("\r\n", "\n");
   if (!normalized.startsWith("---\n"))
@@ -159,7 +171,7 @@ export function readFrontmatter(
   if (close < 0) return { ok: false, error: "The frontmatter needs a closing --- line" };
   const frontmatter = parseFrontmatter(normalized.slice(4, close));
   if (!frontmatter.ok) return frontmatter;
-  return { ok: true, fields: frontmatter.fields, body: normalized.slice(close + 5) };
+  return { ...frontmatter, body: normalized.slice(close + 5) };
 }
 
 /** Reads the editable part of a Capability file, in either format. This checks syntax only. */

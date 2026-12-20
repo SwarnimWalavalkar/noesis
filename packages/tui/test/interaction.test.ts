@@ -1,3 +1,5 @@
+import { stripVTControlCharacters } from "node:util";
+import { visibleWidth } from "@earendil-works/pi-tui";
 import type { FormElicitationResult, UnattendedState } from "@noesis/protocol";
 import type { JsonValue } from "@noesis/domain";
 import type { NoesisAgentRuntime } from "@noesis/agent-types";
@@ -449,7 +451,7 @@ describe("TUI elicitation requests", () => {
     await running;
   });
 
-  test("/triggers lists them, turns one off, opens its session, and shows what is paused or new", async () => {
+  test("/triggers shows them in a frame, reads what is new, turns one off, runs it, and opens its session", async () => {
     const base = createInMemoryTestRuntime(
       {
         name: "triggers-scripted",
@@ -478,6 +480,8 @@ describe("TUI elicitation requests", () => {
       listener?.(state);
     };
     const read: string[] = [];
+    const actions: string[] = [];
+    const longName = "a-name-as-long-as-a-trigger-file-may-have-".padEnd(64, "x");
     const terminal = createTestTerminal();
     const running = startNoesisTui(
       {
@@ -504,7 +508,27 @@ describe("TUI elicitation requests", () => {
             },
             lastRun: { at: "2026-03-02T08:00:00.000Z", state: "completed", sessionId: trailId },
           },
+          {
+            name: longName,
+            path: `/home/triggers/${longName}.md`,
+            enabled: true,
+            prompt: "Say what changed. ".repeat(30),
+            webhook: { path: `/hooks/${longName}`, scheme: "github", secret: "KEY", secretIsSet: true },
+            lastRun: {
+              at: "2026-03-02T08:00:00.000Z",
+              state: "completed",
+              detail: "A long result with wide text 変更 that goes on. ".repeat(8),
+            },
+          },
         ],
+        runTrigger: async (name) => {
+          actions.push(`run ${name}`);
+          return { status: "started", sessionId: trailId };
+        },
+        markTriggerRead: async (name) => {
+          actions.push(`read ${name}`);
+          change({ ...state, unread: state.unread.filter(({ trigger }) => trigger !== name) });
+        },
         setTriggerEnabled: async (_name, next) => void (enabled = next),
         pauseUnattended: async () =>
           change({ ...state, paused: { reason: "You paused it.", at: "2026-03-02T09:00:00.000Z" } }),
@@ -520,7 +544,7 @@ describe("TUI elicitation requests", () => {
     );
     const shows = async (text: string, since = 0) =>
       await vi.waitFor(() => expect(terminal.output.slice(since)).toContain(text));
-    await shows("! /triggers · morning: 3 new issues");
+    await shows("◆ 1 new trigger result · /triggers · morning: 3 new issues");
     terminal.type("/pause");
     terminal.send(ENTER);
     await shows("! Triggers are paused · /unpause to resume · You paused it.");
@@ -528,15 +552,38 @@ describe("TUI elicitation requests", () => {
     terminal.type("/triggers");
     terminal.send(ENTER);
     await shows("schedule: no such time");
+    await shows("paused: You paused it");
+    expect(actions).toEqual([]);
     terminal.send("\u001b[B");
     await shows("/home/triggers/morning.md");
     await shows("every weekday at 09:00");
+    // Selecting the row reads its result, which stays marked as new while the row is selected.
+    await vi.waitFor(() => expect(actions).toEqual(["read morning"]));
     let seen = terminal.output.length;
-    terminal.type("t");
+    terminal.type(" ");
     await vi.waitFor(() => expect(enabled).toBe(false));
-    await shows("morning              off", seen);
+    await shows("› ○ ◆ morning", seen);
     terminal.type("p");
     await vi.waitFor(() => expect(state.paused).toBeUndefined());
+    terminal.type("r");
+    await shows("morning runs now", seen);
+    expect(actions).toEqual(["read morning", "run morning"]);
+
+    terminal.send("\u001b[B");
+    for (const columns of [80, 120]) {
+      seen = terminal.output.length;
+      terminal.resize(columns, 40);
+      await shows("A long result", seen);
+      const panel = stripVTControlCharacters(terminal.output.slice(seen))
+        .split(/\r?\n/u)
+        .filter((line) => /^[╭├│╰]/u.test(line));
+      expect(panel.length).toBeGreaterThan(15);
+      for (const line of panel) {
+        expect(visibleWidth(line)).toBe(columns);
+        expect(line).toMatch(/[╮┤│╯]$/u);
+      }
+    }
+    terminal.send("\u001b[A");
     seen = read.length;
     terminal.send(ENTER);
     await vi.waitFor(() => expect(read.slice(seen)).toEqual([trailId]));

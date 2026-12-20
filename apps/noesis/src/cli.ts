@@ -11,6 +11,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
   initializeNoesisConfig,
   readNoesisConfig,
+  type ResolvedNoesisConfig,
   resolveNoesisConfig,
   updateNoesisConfig,
 } from "@noesis/config";
@@ -31,6 +32,7 @@ import {
   pickStartupNote,
   runNoesisOnboardingTui,
   startNoesisTui,
+  type TuiServer,
 } from "@noesis/tui";
 import { createBrowserUrlOpener } from "./browser-auth.ts";
 import { runFirstLaunchOnboarding, shouldAutoOnboard } from "./onboarding.ts";
@@ -347,17 +349,32 @@ interface OpenedPort {
   readonly close: () => Promise<void>;
   /** The server goes on without this program. */
   readonly attached: boolean;
+  /** That server, for a terminal that has to notice when it goes away. */
+  readonly server?: TuiServer;
 }
 async function connectToOtherDevice(home: string, url: string, given?: string): Promise<OpenedPort> {
   const token = given ?? (await createServerTokens(home).read(url));
   if (!token) throw new Error(`Run \`noesis server login ${url}\` once to use this server.`);
-  const { port, close } = await connectToServer({ url, token }).catch((cause: unknown) => {
+  const { port, close, followPresence } = await connectToServer({ url, token }).catch((cause: unknown) => {
     if (!hasErrorCode(cause, "unauthorized")) throw cause;
     throw new Error(
       `${url} doesn't accept this token. \`noesis server token\` prints the right one there, and \`noesis server login ${url}\` keeps it here.`,
     );
   });
-  return { port, close: async () => close(), attached: true };
+  return { port, close: async () => close(), attached: true, server: { followPresence } };
+}
+/** Starts the server of this home with what this terminal was given. */
+async function startHomeServer(
+  input: CliInput,
+  config: ResolvedNoesisConfig,
+): Promise<Awaited<ReturnType<typeof startServer>>> {
+  const { provider, model, thinkingLevel } = config.agent;
+  return await startServer(
+    input.home,
+    (await hasConfig(input.home))
+      ? []
+      : ["--provider", provider, "--model", model, "--thinking-level", thinkingLevel],
+  );
 }
 /** Finds the runtime this program uses: a server elsewhere, the one of this home, or its own. */
 async function openPort(input: CliInput, notes: ClientNotes): Promise<OpenedPort> {
@@ -377,13 +394,11 @@ async function openPort(input: CliInput, notes: ClientNotes): Promise<OpenedPort
     );
   }
   if (!server) {
-    let configExists = await hasConfig(input.home);
-    if (!configExists && !hasExplicitAgentSettings(input)) {
+    if (!(await hasConfig(input.home)) && !hasExplicitAgentSettings(input)) {
       const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY);
-      if (!shouldAutoOnboard({ ...input, configExists, interactive, hasExplicitAgentSettings: false }))
+      if (!shouldAutoOnboard({ ...input, configExists: false, interactive, hasExplicitAgentSettings: false }))
         throw noConfigError();
       await runOnboarding(input, notes.startupNote, notes.updateNotice);
-      configExists = true;
     }
     const config = await resolveNoesisConfig({ home: input.home, cli: input.overrides });
     if (standalone) {
@@ -391,14 +406,15 @@ async function openPort(input: CliInput, notes: ClientNotes): Promise<OpenedPort
       const host = await createApplicationHost(config, { triggers: { fire: input.command === "tui" } });
       return { port: host, close: host.shutdown, attached: false };
     }
-    const { provider, model, thinkingLevel } = config.agent;
-    server = await startServer(
-      input.home,
-      configExists ? [] : ["--provider", provider, "--model", model, "--thinking-level", thinkingLevel],
-    );
+    server = await startHomeServer(input, config);
   }
-  const { port, close } = server;
-  return { port, close: async () => close(), attached: true };
+  const { port, close, followPresence } = server;
+  const start = async (): Promise<void> => {
+    const config = await resolveNoesisConfig({ home: input.home, cli: input.overrides });
+    // The connection this terminal already has finds the new server by itself.
+    ((await findServer(input.home)) ?? (await startHomeServer(input, config))).close();
+  };
+  return { port, close: async () => close(), attached: true, server: { followPresence, start } };
 }
 /** What can differ between this terminal and a server that started before it. */
 async function serverNotice(
@@ -449,7 +465,7 @@ async function readPipedInput(): Promise<string> {
 async function runClient(input: CliInput, notes: ClientNotes): Promise<void> {
   const prompt = input.command === "run" ? await readPrompt(input.prompt) : undefined;
   const remote = input.server !== undefined;
-  const { port, close, attached } = await openPort(input, notes);
+  const { port, close, attached, server } = await openPort(input, notes);
   try {
     const here = remote ? undefined : process.cwd();
     if (input.workspaceTrusted && here !== undefined) await port.trustProject(here);
@@ -514,6 +530,7 @@ async function runClient(input: CliInput, notes: ClientNotes): Promise<void> {
       })
         .addOptional(directory === undefined ? undefined : { directory })
         .addOptional(attached ? undefined : { onShutdown: close })
+        .addOptional(server === undefined ? undefined : { server })
         .finish(),
     );
   } finally {
@@ -536,7 +553,7 @@ async function runTriggers(input: CliInput, notes: ClientNotes): Promise<void> {
     }
     const state = Promise.withResolvers<UnattendedState>();
     const unfollow = port.followUnattended(state.resolve);
-    const { paused } = await state.promise.finally(unfollow);
+    const { paused, unread } = await state.promise.finally(unfollow);
     const triggers = await port.listTriggers();
     if (paused) console.log(`All triggers are paused. ${paused.reason} \`noesis resume\` goes on.\n`);
     console.log(
@@ -544,6 +561,9 @@ async function runTriggers(input: CliInput, notes: ClientNotes): Promise<void> {
         ? "There are no triggers. Ask Noesis to do something on a schedule or when a webhook arrives."
         : triggers.map((trigger) => describeTrigger(trigger).join("\n")).join("\n\n"),
     );
+    // A run that could not even open a session has nothing else to read than what is printed here.
+    for (const { sessionId, trigger } of unread)
+      if (sessionId === undefined && trigger !== undefined) await port.markTriggerRead(trigger);
   } finally {
     await close();
   }

@@ -55,6 +55,8 @@ export interface InteractionPendingIntent {
 export interface InteractionActiveTurn {
   readonly intentId: string;
   readonly turnId: string;
+  /** When the turn began, by the runtime's clock. */
+  readonly startedAt: string;
   readonly text: string;
   readonly attachments?: readonly ComposerAttachment[];
   readonly mode: "turn" | "steer";

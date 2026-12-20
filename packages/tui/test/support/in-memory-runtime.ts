@@ -38,6 +38,7 @@ interface TestInteractionState {
     readonly turnId: string;
     readonly text: string;
     readonly mode: "turn" | "steer";
+    readonly startedAt: string;
   };
   readonly pending: InteractionPendingIntent[];
   drain?: Promise<void>;
@@ -428,6 +429,7 @@ export function createInMemoryTestRuntime(
           turnId,
           text: intent.text,
           mode: intent.mode,
+          startedAt: timestamp(),
         };
         state.phase = "running";
         emitInteractionState(trailId, state);
@@ -654,6 +656,8 @@ export function createInMemoryTestRuntime(
     answerRequest: requests.answerRequest,
     listTriggers: async () => [],
     setTriggerEnabled: async () => undefined,
+    runTrigger: async () => ({ status: "nothing_new" }),
+    markTriggerRead: async () => undefined,
     pauseUnattended: async () => undefined,
     resumeUnattended: async () => undefined,
     followUnattended: (listener) => {

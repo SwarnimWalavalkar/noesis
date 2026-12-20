@@ -457,6 +457,7 @@ export function createTurnInteractionController(
     const active: InteractionActiveTurn = Object.freeze({
       intentId: `collaboration:${turnId}`,
       turnId,
+      startedAt: now(),
       text: collaboration.text,
       mode: "turn" as const,
       origin: "collaboration" as const,
@@ -576,6 +577,7 @@ export function createTurnInteractionController(
       const active = Object.freeze({
         intentId: claimed.intentId,
         turnId,
+        startedAt: claim.claimedAt,
         text: intentText(claimed),
         ...createConditionalObject({})
           .addOptional(claimed.attachments?.length ? { attachments: claimed.attachments } : undefined)

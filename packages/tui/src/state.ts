@@ -19,6 +19,7 @@ import {
   withLocalNotes,
 } from "./timeline-adapter.ts";
 import { numberField } from "./record-fields.ts";
+import { WORKING_ANIMATION_INTERVAL_MS } from "./working-animation.ts";
 import {
   mergeDurableTimeline,
   moveActionCursor,
@@ -113,6 +114,7 @@ export interface TuiInteractionView {
     readonly intentId: string;
     readonly turnId: string;
     readonly text: string;
+    readonly startedAt: string;
   };
   readonly queuedInputs: readonly TuiQueuedInput[];
 }
@@ -202,6 +204,8 @@ export interface NoesisTuiState {
     readonly tone: "info" | "success" | "attention" | "learning";
   }>;
   readonly animationFrame: number;
+  /** Set while the server is away: what happens next, said in place of the status. */
+  readonly serverGone?: string;
 }
 export type NoesisTuiAction =
   | {
@@ -383,6 +387,18 @@ export type NoesisTuiAction =
     }
   | {
       readonly type: "animation-tick";
+    }
+  | {
+      /** How long the turn already ran, for a turn this terminal did not see start. */
+      readonly type: "turn-clock-synced";
+      readonly elapsedMs: number;
+    }
+  | {
+      readonly type: "server-gone";
+      readonly text: string;
+    }
+  | {
+      readonly type: "server-returned";
     }
   | {
       readonly type: "reasoning-level-changed";
@@ -946,6 +962,17 @@ export function reduceTui(state: NoesisTuiState, action: NoesisTuiAction): Noesi
       return state.execution === "idle" || state.execution === "error"
         ? state
         : { ...state, animationFrame: state.animationFrame + 1 };
+    case "turn-clock-synced":
+      return {
+        ...state,
+        animationFrame: Math.floor(Math.max(0, action.elapsedMs) / WORKING_ANIMATION_INTERVAL_MS),
+      };
+    case "server-gone":
+      return { ...state, serverGone: action.text };
+    case "server-returned": {
+      const { serverGone: _serverGone, ...rest } = state;
+      return rest;
+    }
     case "reasoning-level-changed":
       return { ...state, reasoningLevel: action.reasoningLevel };
     case "session-settings-synced":

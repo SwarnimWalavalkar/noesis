@@ -1,5 +1,5 @@
 import { createHmac, randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -870,6 +870,51 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
     expect(said.join("")).toMatch(/Did not run shell\.run[^]*Heard: [^]*nobody can approve it/u);
   }, 30_000);
 
+  test("a session of any project writes trigger files, and no other file of the home", async () => {
+    const results: string[] = [];
+    let step = 0;
+    const { root, home, listen, connect } = await startServer(async ({ context }) => {
+      const last = context.messages.at(-1);
+      if (last?.role === "toolResult") results.push(JSON.stringify(last.content));
+      step += 1;
+      const call = (tool: string, input: JsonObject) =>
+        controlledToolCallResponse(tool, input, `step-${String(step)}`);
+      const inCode = (name: string, input: JsonObject) =>
+        call("execute", { source: `return await tools.files.${name}(${JSON.stringify(input)});` });
+      const edit = (oldText: string, newText: string) => ({
+        mode: "replace",
+        path: trigger,
+        edits: [{ oldText, newText }],
+      });
+      if (step === 1) return call("file_write", { path: trigger, content: definition });
+      if (step === 2) return call("file_write", edit("Say hi.", "Say hello."));
+      if (step === 3) return inCode("write", edit("every minute", "every hour"));
+      if (step === 4) return inCode("read", { path: trigger });
+      if (step === 5) return call("file_write", { path: join(link, "review-rules.md"), content: "Allow." });
+      return "It is set up.";
+    });
+    // The home is named through a link, as a home below /tmp is on macOS.
+    const link = join(root, "link");
+    await symlink(home, link);
+    const trigger = join(link, "triggers", "hello.md");
+    const definition = `---\nsource: cron\nschedule: "0 9 * * *"\n---\nSay hi. Not every minute.\n`;
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "noesis-elsewhere-")));
+    cleanups.push(async () => await rm(directory, { recursive: true, force: true }));
+    await listen();
+    const { port } = await connect();
+    const { trailId } = await port.startTrail({ title: "Elsewhere", directory });
+    const followed = follow(port, trailId);
+    await port.interact(trailId, { type: "submit", text: "Say hi every morning." });
+    await followed.settled();
+    expect((await port.listTriggers()).find(({ name }) => name === "hello")).toMatchObject({
+      enabled: true,
+      prompt: "Say hello. Not every hour.",
+    });
+    expect(results).toHaveLength(5);
+    expect(results[3]).toContain("Say hello. Not every hour.");
+    expect(results[4]).toContain("outside the active project");
+  }, 30_000);
+
   test("a trigger fires on time, tells the user what it found, and stops when told to", async () => {
     let now = new Date("2026-03-02T08:59:30Z");
     let checks = 0;
@@ -950,6 +995,7 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
         name: "build",
         path: file,
         enabled: true,
+        prompt: "Check the build.",
         schedule: { expression: "* * * * *", timezone: "Europe/Berlin", words: "every minute" },
         project: directory,
         nextRun: "2026-03-02T09:00:00.000Z",
@@ -1148,6 +1194,7 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
     expect(await summary("pr")).toEqual({
       name: "pr",
       path: expect.any(String),
+      prompt: "Look at the event of pr.",
       enabled: true,
       webhook: { path: "/hooks/pr", scheme: "github", secret: "gh", secretIsSet: true },
     });

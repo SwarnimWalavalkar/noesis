@@ -169,15 +169,15 @@ If no check fails, answer exactly [silent].
 | `project`  | The absolute directory the run works in. The default is `<home>/workspace`.                                             |
 | `enabled`  | `false` turns the trigger off and takes back its runs that wait. The default is `true`.                                 |
 
-The text below is the prompt. A change counts from the next second on. A file with a mistake does not run, and `/triggers` shows what is wrong with it. Files in a project folder are never triggers, so cloning a repository cannot schedule anything.
+The text below is the prompt. A change counts from the next second on. A file with a mistake, such as a setting that is there twice, does not run, and `/triggers` shows what is wrong with it. Files in a project folder are never triggers, so cloning a repository cannot schedule anything.
 
-| Command                          | What it does                                                                                                                                            |
-| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `/triggers` or `noesis triggers` | Lists each trigger with its next run or its webhook, its last run and result, and its file. `/triggers` also turns one on or off and opens its session. |
-| `/pause` or `noesis pause`       | Stops everything triggers started, takes their waiting runs back, and starts nothing more.                                                              |
-| `/unpause` or `noesis resume`    | Lets them run again.                                                                                                                                    |
+| Command                          | What it does                                                                                                                                                                                                                    |
+| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/triggers` or `noesis triggers` | Lists each trigger with its next run or its webhook, its last run and result, and its file. In `/triggers`, Space turns one on or off, `r` runs it now, Enter opens the session of its last run, and `p` pauses or resumes all. |
+| `/pause` or `noesis pause`       | Stops everything triggers started, takes their waiting runs back, and starts nothing more.                                                                                                                                      |
+| `/unpause` or `noesis resume`    | Lets them run again.                                                                                                                                                                                                            |
 
-A run is an ordinary turn with the same permissions and the same [review of its actions](#review-the-agents-actions). Nobody has to be there. An action that needs your approval waits for you, and you get a notice at once. When a run has something to say or fails, every open `noesis` shows it until you open its session. A run that answers `[silent]` gives no notice. A trigger that cannot start, for example because its project is gone, gives one notice and not one at every due time. A run that Noesis's own stop cut off is reported as failed.
+A run is an ordinary turn with the same permissions and the same [review of its actions](#review-the-agents-actions). Nobody has to be there. An action that needs your approval waits for you, and you get a notice at once. When a run has something to say or fails, every open `noesis` shows it until you select the trigger in `/triggers` or open its session. `r` in `/triggers` also runs a trigger that is off. It starts nothing while triggers are paused or while the last run still goes, and a webhook trigger is told that no delivery came with the run. A run that answers `[silent]` gives no notice. A trigger that cannot start, for example because its project is gone, gives one notice and not one at every due time. A run that Noesis's own stop cut off is reported as failed.
 
 `/resume` and `--continue` offer the sessions you started. Press Tab in the list to see those of triggers. The session of a run that had nothing to say is removed 7 days after its last use, when you never wrote there, nothing was forked from it, and it left nothing unread. What learning or the history cites is kept.
 
@@ -321,14 +321,14 @@ If the turn needs an answer from a person, an open `noesis` of the same home sho
 
 ## The background server
 
-`noesis` and `noesis run` start a server in the background when none is running for their home, and attach to it. A home has one server, which holds all its projects and sessions, so a session goes on when you close its terminal. A question from Noesis appears in every attached terminal, and the first answer counts.
+`noesis` and `noesis run` start a server in the background when none is running for their home, and attach to it. A home has one server, which holds all its projects and sessions, so a session goes on when you close its terminal. When the server crashes, an open terminal starts it again. A question from Noesis appears in every attached terminal, and the first answer counts.
 
-| Command                | What it does                                                              |
-| ---------------------- | ------------------------------------------------------------------------- |
-| `noesis server status` | Shows whether a server runs. It exits with 1 when none does.              |
-| `noesis server stop`   | Stops it and ends its running turns. The next `noesis` starts a new one.  |
-| `noesis serve`         | Runs the server in this terminal instead, until Ctrl+C or SIGTERM.        |
-| `noesis --standalone`  | Runs everything in this process, without a server. Closing it stops work. |
+| Command                | What it does                                                                                                  |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `noesis server status` | Shows whether a server runs. It exits with 1 when none does.                                                  |
+| `noesis server stop`   | Stops it and ends its running turns. The next `noesis`, or the next message in an open one, starts a new one. |
+| `noesis serve`         | Runs the server in this terminal instead, until Ctrl+C or SIGTERM.                                            |
+| `noesis --standalone`  | Runs everything in this process, without a server. Closing it stops work.                                     |
 
 A session belongs to the directory it was started from. Its files, shell, project Programs, project Capabilities, project skills, and project MCP servers come from there, whichever terminal opens it. Sessions created before Noesis recorded this belong to the directory of their last turn. A session without a directory works in `<home>/workspace`. Older sessions whose directory Noesis can't tell also run there. Open them with `noesis --resume SESSION_ID`.
 

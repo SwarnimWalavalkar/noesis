@@ -10,6 +10,7 @@ import { routeSubmission } from "./submission-routing.ts";
 import { paginateInspectorText } from "./lifecycle-utils.ts";
 import type { AgentThinkingLevel } from "@noesis/agent-types";
 import type { NoesisTuiAction } from "./state.ts";
+import { errorMessage } from "./retry.ts";
 import { resumableTrail } from "./session-picker.ts";
 
 export interface TuiRoutePickerIntent {
@@ -65,7 +66,7 @@ export const HELP_LINES = [
   "/skill NAME inspects a skill · /skill:NAME [instructions] runs one that shares a command's name",
   "/program MODE NAME · /run ID",
   "/reflect looks for lessons in the turns since the last reflection",
-  "/triggers lists what runs on a schedule · /pause stops all of it · /unpause lets it go on",
+  "/triggers shows what starts by itself · /pause stops all of it · /unpause lets it go on",
   "/resume · /fork · /compact [FOCUS] · /steer [MESSAGE] · /queue resume",
   "enter queues while busy · alt+↑ edits the newest queued · esc esc interrupts",
   "shift+enter newline · ctrl+g external editor",
@@ -549,16 +550,23 @@ export async function runSlashCommand(text: string, context: SlashCommandContext
   }
 
   if (command === "/reflect") {
-    const started = await runtime.reflect();
-    dispatch({
-      type: "notification-shown",
-      text:
-        started.status === "nothing_new"
-          ? "There is nothing new to reflect on"
-          : `Reflecting on ${String(started.turns)} ${started.turns === 1 ? "turn" : "turns"} · /triggers opens its session`,
-      tone: "success",
-    });
-    requestRender();
+    const say = (text: string, tone: "info" | "success" | "attention"): void => {
+      dispatch({ type: "notification-shown", text, tone });
+      requestRender();
+    };
+    // Finding the turns to read can take a while, and until then nothing else shows that it began.
+    say("Starting a reflection…", "info");
+    try {
+      const started = await runtime.reflect();
+      if (started.status === "nothing_new") say("There is nothing new to reflect on", "info");
+      else
+        say(
+          `Reflecting on ${String(started.turns)} ${started.turns === 1 ? "turn" : "turns"} · /triggers opens its session`,
+          "success",
+        );
+    } catch (cause) {
+      say(`The reflection did not start. ${errorMessage(cause)}`, "attention");
+    }
     return true;
   }
 

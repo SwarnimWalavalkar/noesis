@@ -16,6 +16,7 @@ import {
   type SelectListTheme,
   type TUI,
 } from "@earendil-works/pi-tui";
+import type { TuiServer } from "./server-link.ts";
 import { ANSI, elideText, safeTerminalText, styled } from "./theme.ts";
 
 export interface TuiStartOptions {
@@ -35,6 +36,8 @@ export interface TuiStartOptions {
    * Quitting then leaves a running turn alone. Otherwise quitting stops everything.
    */
   readonly attached?: boolean;
+  /** The server of an attached TUI, so it can say that it is gone and start it again. */
+  readonly server?: TuiServer;
   /** Application cleanup runs before the closing surface relinquishes the terminal. */
   readonly onShutdown?: () => Promise<void>;
   /** Overrides $VISUAL/$EDITOR for Ctrl+G composer editing. */
