@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import type { AgentMessage } from "@noesis/agent-types";
 import { createConditionalObject, isJsonObject, type JsonObject } from "@noesis/domain";
@@ -27,6 +27,7 @@ const DENIED_ARGUMENT_CHARACTERS = 1_000;
 const ACTION_CHARACTERS = 160_000;
 const RECORDED_ARGUMENT_CHARACTERS = 4_000;
 const FAILURE_CHARACTERS = 300;
+const OWN_RULES_HEADING = "## My own rules";
 
 export const DEFAULT_REVIEW_RULES = `# What Noesis asks you about
 
@@ -46,7 +47,7 @@ Ask me before an action that:
 Do not ask me about ordinary work that I can undo, such as editing files in the project, running
 tests and builds, installing the project's dependencies, or looking things up.
 
-## My own rules
+${OWN_RULES_HEADING}
 
 `;
 
@@ -55,6 +56,14 @@ export const ReviewVerdictSchema = z.strictObject({
   reason: z.string().trim().min(1).max(500),
 });
 export type ReviewVerdict = z.infer<typeof ReviewVerdictSchema>;
+export const ReviewRuleSchema = z.strictObject({ rule: z.string().min(1).max(500) });
+
+/** The sentence on one line, so that it stays one entry of the list in the file. */
+export function ruleLine(rule: string): string {
+  const line = rule.replace(/\s+/gu, " ").trim();
+  if (!line) throw new Error("The sentence is empty.");
+  return line;
+}
 
 /** How much the reviewer's model must be able to take in: one action, and the other messages around it. */
 export const REVIEW_INPUT_LIMITS = Object.freeze({
@@ -160,6 +169,43 @@ async function readRules(home: string): Promise<string> {
   if (rules.length > RULES_CHARACTERS)
     throw new Error(`${path} is longer than ${String(RULES_CHARACTERS)} characters`);
   return rules;
+}
+
+/** What the reviewer needs to write a rule that lets a trigger do this again. */
+export function ruleMessages(trigger: string, action: ActionApprovalRequest): readonly AgentMessage[] {
+  const { tool, project, workingDirectory, program, reason } = action;
+  const described = JSON.stringify({
+    tool,
+    project,
+    workingDirectory,
+    arguments: action.arguments,
+    ...(program ? { savedCode: program.source } : undefined),
+  });
+  if (described.length > ACTION_CHARACTERS) throw new Error("The action is too long for the reviewer.");
+  return [
+    message("task", JSON.stringify({ kind: "write_rule", trigger, flaggedBecause: reason })),
+    message("action", described),
+  ];
+}
+
+/** Adds a rule at the end of the user's own ones. Only their decision on the approval screen calls it. */
+export async function keepReviewRule(home: string, rule: string): Promise<void> {
+  const path = join(home, REVIEW_RULES_FILE);
+  const lines = (await readRules(home)).trimEnd().split("\n");
+  let heading = lines.findIndex((line) => line.trim() === OWN_RULES_HEADING);
+  if (heading < 0) heading = lines.push("", OWN_RULES_HEADING) - 1;
+  const next = lines.findIndex((line, index) => index > heading && /^#{1,2} /u.test(line));
+  let end = next < 0 ? lines.length : next;
+  while (end > heading + 1 && !lines[end - 1]?.trim()) end -= 1;
+  const written = `- ${rule}`;
+  if (lines.slice(heading + 1, end).includes(written)) return;
+  lines.splice(end, 0, ...(end === heading + 1 ? ["", written] : [written]));
+  const text = `${lines.join("\n")}\n`;
+  if (text.length > RULES_CHARACTERS)
+    throw new Error(`${path} has no room for another rule. Shorten it first.`);
+  const temporary = `${path}.${randomUUID()}.tmp`;
+  await writeFile(temporary, text, { mode: 0o600 });
+  await rename(temporary, await realpath(path));
 }
 
 /** Where writing to a path ends up, through links and whether or not the file exists yet. */
@@ -442,7 +488,7 @@ export function createActionReviews(options: ActionReviewOptions) {
 }
 
 /** Rejects when the signal aborts, for a model call that does not notice. */
-async function aborted(signal: AbortSignal): Promise<never> {
+export async function aborted(signal: AbortSignal): Promise<never> {
   return await new Promise<never>((_resolve, reject) => {
     const fail = (): void => reject(new Error("The review was stopped"));
     if (signal.aborted) fail();

@@ -197,13 +197,15 @@ The settings are:
 - `ignore` (optional, for `webhook`): the same, and any match drops the event
 - `session`: `fresh` for a new session on each event, or the name of one session that this trigger keeps
 - `project` (optional): the absolute directory the turn works in, by default the home workspace
+- `description` (optional): one line about what the trigger is for
+- `notify`: `always`, the default, `failures`, or `never`. It says which runs leave an unread result. The history holds every run
 - `enabled`: by default true
 
 There are no settings for the model, the budget, permissions, or overlapping runs.
 
 The file is the whole trigger. The server reads the folder again when a file changes. There are no revisions and no `triggers.*` tools. The agent creates and changes triggers with its ordinary file write tool, and the built-in `noesis` skill teaches it the format. The user edits the same files in any editor. A file that does not parse, or that has the same setting twice, is listed with its error and does not run. The file tools reach this folder from a session of any project, and through any path that leads to it, but no other part of the home.
 
-SQLite holds only what happened: the last due time of each trigger and how it ended, the results nobody has read, and which webhook deliveries came in the last 30 days. The inbox item keeps the prompt text that was used, so the history of a run stays true after the file is edited.
+SQLite holds only what happened: one row for each run or skipped due time of the last 30 days and how it ended, the results nobody has read, which webhook deliveries came, and how many requests were refused and why. The last run of a trigger stays for as long as its file does. The inbox item keeps the prompt text that was used, so the history of a run stays true after the file is edited.
 
 Elo's numbers are the reason the agent writes most triggers: 15% adoption when users built triggers by hand, and 80% when the agent chose its own.
 
@@ -318,7 +320,11 @@ Still to do: run `noesis reflect --dry-run --since DATE` with a real model over 
 
 **Phase 6. Webhooks (built 2026-12-20).** `apps/noesis/src/webhooks.ts` holds the listener, the three signature checks, `filter` and `ignore`, and the block the model sees. `apps/noesis/src/unattended.ts` stores and admits deliveries, and `webhook_deliveries` records them. `apps/noesis/src/webhook-secrets.ts` keeps the secrets. The way in from the internet was decided on 2026-12-20: Tailscale Funnel to the local port. Slack Socket Mode and an always-on host were not chosen.
 
-**Later, when there is a need.** Peer agents, A2A and ACP adapters, service install for launchd and systemd, and mid-turn resume.
+**Phase 7. Server commands and past results (built 2026-12-20).** `apps/noesis/src/server-commands.ts` holds `noesis server start`, `stop`, `restart`, `status`, `logs`, `install`, `uninstall`, and `invite`. `apps/noesis/src/server-service.ts` writes the launchd agent or the systemd user unit. The service manager starts a server again only after a failure, so a server that was told to stop stays stopped. Loading the service was not tried on a real launchd or systemd.
+
+Migration 70 gives `trigger_runs` one row for each run or skip, and adds `webhook_refusals`. The port has these new members: `readServerState`, `listTriggerRuns`, `updateTrigger`, `checkTrigger`, and `proposeReviewRule`. `markTriggerRead` takes a run, or nothing for all. An approval may carry `keepRule`, and the server then adds the proposed sentence to `review-rules.md`. The reviewer writes that sentence and keeps judging from the text of the file. No code compares actions with rules.
+
+**Later, when there is a need.** Peer agents, A2A and ACP adapters, and mid-turn resume.
 
 Phases 1 and 2 are the client-server experiment and can be judged before any trigger work starts. Phase 5 does not depend on Phase 3, so the two can be built in either order.
 

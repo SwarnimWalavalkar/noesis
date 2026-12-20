@@ -55,6 +55,8 @@ export interface SlashCommandContext {
   readonly ensureProviderAuthenticated?: (providerId: string, providerName: string) => Promise<boolean>;
   readonly selectSession?: () => Promise<string | undefined>;
   readonly openTriggers?: () => Promise<string | undefined>;
+  /** Opens the session the user left for a trigger's. Undefined when there is none. */
+  readonly reopenOwnSession?: () => Promise<TrailState | undefined>;
 }
 
 // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
@@ -66,7 +68,8 @@ export const HELP_LINES = [
   "/skill NAME inspects a skill · /skill:NAME [instructions] runs one that shares a command's name",
   "/program MODE NAME · /run ID",
   "/reflect looks for lessons in the turns since the last reflection",
-  "/triggers shows what starts by itself · /pause stops all of it · /unpause lets it go on",
+  "/triggers shows what starts by itself · /back returns from a trigger's session to yours",
+  "/pause stops all triggers · /unpause lets them go on",
   "/resume · /fork · /compact [FOCUS] · /steer [MESSAGE] · /queue resume",
   "enter queues while busy · alt+↑ edits the newest queued · esc esc interrupts",
   "shift+enter newline · ctrl+g external editor",
@@ -578,6 +581,25 @@ export async function runSlashCommand(text: string, context: SlashCommandContext
       text: pauses ? "Triggers are paused, and what they were doing has stopped" : "Triggers run again",
       tone: "success",
     });
+    requestRender();
+    return true;
+  }
+
+  if (command === "/back") {
+    const trail = await context.reopenOwnSession?.();
+    if (!trail || trail.trailId === trailId) {
+      dispatch({
+        type: "notification-shown",
+        text: trail
+          ? "This is already your own session"
+          : "There is no session to go back to. /resume opens one",
+        tone: "info",
+      });
+      requestRender();
+      return true;
+    }
+    await context.prepareTrailSelection?.(trail.trailId);
+    dispatch({ type: "trail-selected", trail });
     requestRender();
     return true;
   }

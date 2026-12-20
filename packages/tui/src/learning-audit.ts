@@ -34,6 +34,7 @@ import {
 } from "./learning-audit-view.ts";
 import { normalizedWidth, overlayRow, overlayRule } from "./overlay-frame.ts";
 import { ANSI, elideText, safeTerminalText, styled } from "./theme.ts";
+import { describeTriggerRun } from "./triggers.ts";
 
 type AuditScreen =
   | { readonly kind: "list" }
@@ -48,7 +49,9 @@ type AuditScreen =
       readonly gateRequestId: string;
       readonly input: Input;
       readonly back: Extract<AuditScreen, { readonly kind: "detail" }>;
-    };
+    }
+  /** What the last reflection reported, whole. */
+  | { readonly kind: "report"; readonly lines: readonly string[] };
 
 export interface LearningAuditOverlay extends Component {
   readonly dispose: () => void;
@@ -57,7 +60,8 @@ export interface LearningAuditOverlay extends Component {
 }
 
 export interface CreateLearningAuditOverlayOptions {
-  readonly runtime: Pick<NoesisClientPort, "inspectLearningAudit" | "manageCapability">;
+  readonly runtime: Pick<NoesisClientPort, "inspectLearningAudit" | "manageCapability"> &
+    Partial<Pick<NoesisClientPort, "listTriggerRuns">>;
   readonly sessionId: string;
   readonly colorEnabled: boolean;
   readonly height: () => number;
@@ -103,14 +107,14 @@ export function createLearningAuditOverlay(options: CreateLearningAuditOverlayOp
 
   const collapseFailures = (): boolean => filter === "noteworthy" || filter === "all";
 
-  const filteredRecords = (): readonly LearningPrimitive[] => {
+  const filteredRecords = (shown: AuditFilter = filter): readonly LearningPrimitive[] => {
     const scoped = scopedRecords();
-    if (filter === "noteworthy") return scoped.filter(isNoteworthy);
-    if (filter === "all") return scoped;
+    if (shown === "noteworthy") return scoped.filter(isNoteworthy);
+    if (shown === "all") return scoped;
     return scoped.filter(
       (record) =>
-        record.group === filter &&
-        !(options.activeOnly && filter === "capabilities" && record.capabilityState !== "active"),
+        record.group === shown &&
+        !(options.activeOnly && shown === "capabilities" && record.capabilityState !== "active"),
     );
   };
 
@@ -168,8 +172,15 @@ export function createLearningAuditOverlay(options: CreateLearningAuditOverlayOp
     try {
       const next = await options.runtime.inspectLearningAudit(options.sessionId);
       if (disposed || generation !== request) return;
+      const isFirst = snapshot === undefined;
       snapshot = next;
       busy = "";
+      // Without anything to show in the first view it opens on all that is recent.
+      if (isFirst && !options.activeOnly)
+        filter =
+          (["capabilities", "noteworthy"] as const).find(
+            (candidate) => filteredRecords(candidate).length > 0,
+          ) ?? "all";
       cursor = Math.min(cursor, Math.max(0, visibleRecords().length - 1));
       if (pendingFocusId) {
         const focused = applyFocus(pendingFocusId);
@@ -182,6 +193,38 @@ export function createLearningAuditOverlay(options: CreateLearningAuditOverlayOp
       notice = error instanceof Error ? error.message : String(error);
       render();
     }
+  };
+
+  const openReport = async (listTriggerRuns: NoesisClientPort["listTriggerRuns"]): Promise<void> => {
+    busy = "Reading the last reflection…";
+    render();
+    try {
+      const last = (await listTriggerRuns("reflect")).find(({ state }) => state === "completed");
+      if (disposed) return;
+      if (last)
+        screen = {
+          kind: "report",
+          lines: [...describeTriggerRun(last), ...(last.text === undefined ? ["  It changed nothing."] : [])],
+        };
+      else notice = "No reflection has completed yet. /reflect starts one.";
+      scroll = 0;
+    } catch (error) {
+      notice = error instanceof Error ? error.message : String(error);
+    }
+    busy = "";
+    render();
+  };
+
+  const handleReport = (data: string): void => {
+    if (matchesKey(data, "escape")) {
+      screen = { kind: "list" };
+      scroll = 0;
+    } else if (matchesKey(data, "up")) scroll -= 1;
+    else if (matchesKey(data, "down")) scroll += 1;
+    else if (matchesKey(data, "pageUp") || data === "b") scroll -= PAGE_STEP;
+    else if (matchesKey(data, "pageDown") || data === " ") scroll += PAGE_STEP;
+    else return;
+    render();
   };
 
   const mutateCapability = async (
@@ -330,6 +373,10 @@ export function createLearningAuditOverlay(options: CreateLearningAuditOverlayOp
     }
     if (data === "r") {
       void refresh();
+      return;
+    }
+    if (data === "l" && options.runtime.listTriggerRuns) {
+      void openReport(options.runtime.listTriggerRuns);
       return;
     }
     if (!matchesKey(data, "enter") && !(wideLayout && matchesKey(data, "tab"))) return;
@@ -486,8 +533,8 @@ export function createLearningAuditOverlay(options: CreateLearningAuditOverlayOp
     const failed = failedCount() > 0 ? " · x failed" : "";
     return navHint(
       wideLayout
-        ? `↑/↓ move · enter open · esc close · tab details · a all · f group · s session${failed} · r refresh · pgup/pgdn scroll`
-        : `↑/↓ move · enter open · esc close · a all · f group · s session${failed} · r refresh · pgup/pgdn scroll`,
+        ? `↑/↓ move · enter open · esc close · tab details · a all · f group · s session${failed} · l last reflection · r refresh · pgup/pgdn scroll`
+        : `↑/↓ move · enter open · esc close · a all · f group · s session${failed} · l last reflection · r refresh · pgup/pgdn scroll`,
     );
   };
 
@@ -537,6 +584,7 @@ export function createLearningAuditOverlay(options: CreateLearningAuditOverlayOp
       }
       if (screen.kind === "change") return screen.input.handleInput(data);
       if (screen.kind === "list") return handleList(data);
+      if (screen.kind === "report") return handleReport(data);
       return handleDetail(data, screen);
     },
     render(outerWidth) {
@@ -561,7 +609,11 @@ export function createLearningAuditOverlay(options: CreateLearningAuditOverlayOp
           "",
           ...screen.input.render(width),
         ];
-      else {
+      else if (screen.kind === "report") {
+        const text = screen.lines.flatMap((line) => (line ? wrapTextWithAnsi(line, width) : [""]));
+        scroll = Math.max(0, Math.min(scroll, text.length - bodyRows));
+        body = text.slice(scroll, scroll + bodyRows);
+      } else {
         const records = visibleRecords();
         const scoped = scopedRecords();
         const routineCount = scoped.filter(isRoutine).length;
@@ -728,13 +780,17 @@ export function createLearningAuditOverlay(options: CreateLearningAuditOverlayOp
           ? "capabilities"
           : screen.kind === "change"
             ? "change capability"
-            : safeScalar(detailRecord()?.kind ?? "record").replaceAll("_", " ");
+            : screen.kind === "report"
+              ? "last reflection"
+              : safeScalar(detailRecord()?.kind ?? "record").replaceAll("_", " ");
       const hint =
         screen.kind === "list"
           ? listHint()
           : screen.kind === "change"
             ? `${mutationHint("enter submit")}${navHint(" · esc back")}`
-            : detailHint(detailRecord());
+            : screen.kind === "report"
+              ? navHint("↑/↓ space/b scroll · esc back")
+              : detailHint(detailRecord());
       return [
         overlayRule(outerWidth, options.colorEnabled, "╭", "╮"),
         overlayRow(

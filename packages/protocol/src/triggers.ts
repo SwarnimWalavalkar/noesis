@@ -1,3 +1,9 @@
+/**
+ * Which of its runs tell the user something. `failures` leaves out those that completed, and `never`
+ * leaves out all of them. A run that waits for the user is told in both of the first two.
+ */
+export type TriggerNotify = "always" | "failures" | "never";
+
 /** One trigger file of the home, with what happened to it last. */
 export interface TriggerSummary {
   /** The file's name without `.md`. */
@@ -10,6 +16,14 @@ export interface TriggerSummary {
    */
   readonly error?: string;
   readonly enabled: boolean;
+  /** Noesis wrote this file itself, so it keeps its name. */
+  readonly builtIn?: true;
+  /** The file is gone, and what is here is what its runs left. */
+  readonly deleted?: true;
+  /** One line about what it is for. */
+  readonly description?: string;
+  /** Missing when it is `always`. */
+  readonly notify?: Exclude<TriggerNotify, "always">;
   /** The start of its prompt. */
   readonly prompt?: string;
   /** When it fires, as the file says it and in words. Missing when something else than time starts it. */
@@ -39,6 +53,47 @@ export interface TriggerSummary {
   };
   /** The last due time or delivery it did not run for, when that is later than its last run. */
   readonly skipped?: { readonly at: string; readonly reason: string };
+  /** The last request to its webhook that was not taken, and how many there were for that reason. */
+  readonly refused?: {
+    readonly at: string;
+    readonly reason: "signature" | "timestamp" | "id" | "size";
+    readonly count: number;
+  };
+}
+
+/** One change to a trigger's file. A new name goes to its runs and unread results as well. */
+export type TriggerChange =
+  | { readonly name: string }
+  /** An empty one takes the line out of the file. */
+  | { readonly description: string }
+  | { readonly notify: TriggerNotify };
+
+/** One time a trigger was due, sent something, or started by hand, and what came of it. */
+export interface TriggerRun {
+  /** Higher for a later one. */
+  readonly runId: number;
+  readonly at: string;
+  readonly startedBy: "schedule" | "webhook" | "user";
+  /** `approval` runs and waits for the user. `stopped` ended without a result. */
+  readonly state: "queued" | "running" | "approval" | "completed" | "failed" | "stopped" | "skipped";
+  /** Missing when there is no session to open. */
+  readonly sessionId?: string;
+  readonly startedAt?: string;
+  readonly finishedAt?: string;
+  /** Its whole last message, why it failed, or why it was skipped. */
+  readonly text?: string;
+  readonly unread?: true;
+}
+/** How many runs `listTriggerRuns` gives when it is not told, and at most. */
+export const TRIGGER_RUNS_LIMIT = 50;
+export const MAX_TRIGGER_RUNS = 500;
+
+/** One step from a trigger's file to a run, in order. After one that failed, the rest is not tried. */
+export interface TriggerCheckStep {
+  readonly ok: boolean;
+  readonly text: string;
+  /** The command or the change that puts it right. */
+  readonly fix?: string;
 }
 
 /** A run of the built-in reflection does not start when there is nothing for it to read. */

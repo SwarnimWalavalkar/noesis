@@ -1,24 +1,36 @@
 import {
+  Input,
   matchesKey,
   type Component,
   type OverlayHandle,
   type TUI,
   visibleWidth,
-  wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
-import type { NoesisClientPort, TriggerSummary, UnattendedState, UnreadResult } from "@noesis/protocol";
-import { overlayRow, overlayRule, pad } from "./overlay-frame.ts";
+import type {
+  NoesisClientPort,
+  TriggerCheckStep,
+  TriggerNotify,
+  TriggerRun,
+  TriggerSummary,
+  UnattendedState,
+  UnreadResult,
+} from "@noesis/protocol";
+import { pad } from "./overlay-frame.ts";
+import { around, createPanelFrame, type PanelLayout } from "./panel-frame.ts";
 import { errorMessage } from "./retry.ts";
-import { ANSI, elideText, styled } from "./theme.ts";
-import { localTime, oneLine } from "./triggers.ts";
+import { ANSI, elideText } from "./theme.ts";
+import { renderTriggerRunsPanel } from "./trigger-runs-view.ts";
+import {
+  describeCheck,
+  distance,
+  localTime,
+  notifyInWords,
+  oneLine,
+  refusalInWords,
+  since,
+} from "./triggers.ts";
 
 const REFRESH_MS = 2_000;
-const MAX_FRAME_WIDTH = 120;
-/** The share of the terminal's height the panel may take. */
-const HEIGHT_SHARE = 0.9;
-/** The frame, the header, the two rules around the details, and the hint. */
-const CHROME_ROWS = 6;
-const LABEL_WIDTH = 10;
 /** How many rows the prompt and the result may take, from roomy to tight. */
 const DETAIL_BUDGETS = [
   { prompt: 3, result: 8 },
@@ -27,21 +39,12 @@ const DETAIL_BUDGETS = [
   { prompt: 1, result: 1 },
 ] as const;
 const MAX_OTHER_RESULTS = 3;
+const NOTIFY_ORDER = ["always", "failures", "never"] as const satisfies readonly TriggerNotify[];
 
-/** How far away a time is, in its largest unit. */
-function distance(milliseconds: number): string {
-  const seconds = Math.max(0, Math.round(milliseconds / 1000));
-  if (seconds < 60) return `${String(seconds)}s`;
-  const minutes = Math.round(seconds / 60);
-  if (minutes < 60) return `${String(minutes)}m`;
-  const hours = Math.round(minutes / 60);
-  return hours < 48 ? `${String(hours)}h` : `${String(Math.round(hours / 24))}d`;
-}
 const until = (iso: string, now: number): string => {
   const left = Date.parse(iso) - now;
   return left <= 0 ? "now" : `in ${distance(left)}`;
 };
-const since = (iso: string, now: number): string => `${distance(now - Date.parse(iso))} ago`;
 
 const SCHEMES: Readonly<Record<string, string>> = Object.freeze({
   github: "GitHub webhook",
@@ -69,7 +72,7 @@ function lastDelivery({ lastRun, skipped }: TriggerSummary): string | undefined 
 function keyTime(trigger: TriggerSummary, paused: boolean, now: number): string {
   if (trigger.lastRun?.state === "running") return "running";
   if (trigger.lastRun?.state === "queued") return "waiting";
-  if (trigger.webhook) {
+  if (trigger.webhook || trigger.deleted) {
     const at = lastDelivery(trigger);
     return at === undefined ? "never" : since(at, now);
   }
@@ -85,14 +88,20 @@ const sameResult = (left: UnreadResult, right: UnreadResult): boolean =>
   left.sessionId === right.sessionId && left.finishedAt === right.finishedAt;
 
 export interface TriggersPanel {
+  /** Those whose file is gone come last. */
   readonly triggers: readonly TriggerSummary[];
   readonly unattended: UnattendedState;
   /** What was new when the selected row was reached. It is read by now and still shown as new. */
   readonly opened: readonly UnreadResult[];
   readonly selectedName?: string | undefined;
-  readonly notice?: { readonly text: string; readonly tone: "info" | "attention" } | undefined;
+  /** What a check of the selected trigger found, in place of its details. */
+  readonly check?: readonly TriggerCheckStep[] | "running" | undefined;
+  /** Lines above the keys, such as a question with its input. */
+  readonly notes?: readonly string[];
   /** The folder of the trigger files on the runtime's machine. */
   readonly folder: string;
+  /** The files are on this machine, so one can be opened here. */
+  readonly local?: boolean;
   /** The rows it had before, so it does not jump while the selection moves. */
   readonly rows?: number;
 }
@@ -100,17 +109,13 @@ export interface TriggersPanel {
 /** Draws the panel. Every row is `width` wide, so nothing behind it shows through or beside it. */
 export function renderTriggersPanel(
   panel: TriggersPanel,
-  layout: { readonly width: number; readonly height: number; readonly colorEnabled: boolean },
+  layout: PanelLayout,
   now: number,
 ): readonly string[] {
-  const { colorEnabled } = layout;
-  const { triggers, unattended, opened } = panel;
+  const frame = createPanelFrame(layout);
+  const { inner, paint, dim, wrapped, field } = frame;
+  const { triggers, unattended, opened, notes = [] } = panel;
   const { paused, unread } = unattended;
-  const paint = (codes: string, text: string): string => styled(colorEnabled, codes, text);
-  const dim = (text: string): string => paint(ANSI.dim, text);
-  const frameWidth = Math.min(Math.max(1, layout.width), MAX_FRAME_WIDTH);
-  const inner = Math.max(1, frameWidth - 4);
-  const limit = Math.max(CHROME_ROWS + 2, Math.floor(layout.height * HEIGHT_SHARE));
   const selectedIndex = Math.max(
     0,
     triggers.findIndex(({ name }) => name === panel.selectedName),
@@ -132,21 +137,12 @@ export function renderTriggersPanel(
     return paint(`${ANSI.bold}${failed ? ANSI.red : needsUser ? ANSI.yellow : ANSI.cyan}`, "◆");
   };
 
-  const wrapped = (text: string, width: number, rows: number): readonly string[] => {
-    const lines = wrapTextWithAnsi(text, Math.max(1, width));
-    const shown =
-      lines.length <= rows
-        ? lines
-        : [...lines.slice(0, rows - 1), elideText(`${lines[rows - 1] ?? ""}…`, Math.max(1, width))];
-    // A colour that goes on over several rows must not reach the frame.
-    return shown.map((line) => (line.includes("\u001b[") ? `${line}${ANSI.reset}` : line));
-  };
   const unreadCount = triggers.filter((trigger) => newResults(trigger).length > 0).length;
   const reason = paused && oneLine(paused.reason).replace(/\.$/u, "");
   const title = (state: string): string =>
     [
       paint(`${ANSI.bold}${ANSI.cyan}`, "Triggers"),
-      dim(String(triggers.length)),
+      dim(String(triggers.filter(({ deleted }) => !deleted).length)),
       state,
       ...(unreadCount > 0
         ? [`${paint(`${ANSI.bold}${ANSI.cyan}`, "◆")} ${String(unreadCount)} with new results`]
@@ -165,15 +161,25 @@ export function renderTriggersPanel(
       ? paint(`${ANSI.bold}${ANSI.red}`, "✗")
       : trigger.enabled
         ? paint(ANSI.green, "●")
-        : dim("○");
+        : dim(trigger.deleted ? "–" : "○");
   const nameWidth = Math.min(
     Math.max(8, Math.floor(inner / 3)),
     Math.max(0, ...triggers.map(({ name }) => visibleWidth(name))),
   );
-  const times = triggers.map((trigger) => keyTime(trigger, paused !== undefined, now));
-  const timeWidth = Math.max(0, ...times.map((time) => visibleWidth(time)));
-  const row = (trigger: TriggerSummary, index: number): string => {
-    const isSelected = index === selectedIndex;
+  const times = new Map(
+    triggers.map((trigger) => [trigger.name, keyTime(trigger, paused !== undefined, now)] as const),
+  );
+  const timeWidth = Math.max(0, ...[...times.values()].map((time) => visibleWidth(time)));
+  const about = (trigger: TriggerSummary): string =>
+    trigger.deleted
+      ? oneLine(trigger.lastRun?.detail ?? "")
+      : [
+          startInWords(trigger),
+          ...(trigger.builtIn ? ["built in"] : []),
+          ...(trigger.description === undefined ? [] : [dim(oneLine(trigger.description))]),
+        ].join(" · ");
+  const row = (trigger: TriggerSummary): string => {
+    const isSelected = trigger === selected;
     const name = pad(elideText(trigger.name, nameWidth), nameWidth);
     const start = `${isSelected ? paint(`${ANSI.bold}${ANSI.cyan}`, "›") : " "} ${stateMark(trigger)} ${newMark(newResults(trigger))} ${isSelected ? paint(ANSI.bold, name) : name}  `;
     // The marks, the name, and the gap in front of the time.
@@ -181,21 +187,22 @@ export function renderTriggersPanel(
     if (trigger.error !== undefined)
       return `${start}${paint(ANSI.red, elideText(oneLine(trigger.error), room))}`;
     const wordsWidth = Math.max(0, room - timeWidth - 2);
-    const words = pad(elideText(startInWords(trigger), wordsWidth), wordsWidth);
-    const time = times[index] ?? "";
+    const words = pad(elideText(about(trigger), wordsWidth), wordsWidth);
+    const time = times.get(trigger.name) ?? "";
     const rest = `${words}  ${" ".repeat(Math.max(0, timeWidth - visibleWidth(time)))}${time}`;
     return `${start}${trigger.enabled ? rest : dim(rest)}`;
   };
+  const firstDeleted = triggers.findIndex(({ deleted }) => deleted);
+  const rows = triggers.flatMap((trigger, index) => [
+    ...(index === firstDeleted ? [dim("deleted triggers")] : []),
+    row(trigger),
+  ]);
 
-  const field = (label: string, value: string, rows = 1): readonly string[] =>
-    wrapped(value, inner - LABEL_WIDTH, rows).map(
-      (line, index) => `${dim((index === 0 ? label : "").padEnd(LABEL_WIDTH))}${line}`,
-    );
   const details = (
     trigger: TriggerSummary,
     budget: { readonly prompt: number; readonly result: number },
   ): readonly string[] => {
-    const { error, webhook, schedule, nextRun, lastRun, skipped, prompt } = trigger;
+    const { error, webhook, schedule, nextRun, lastRun, skipped, refused, prompt, deleted } = trigger;
     const results = newResults(trigger);
     const unreadIn = (sessionId: string | undefined): readonly UnreadResult[] =>
       results.filter((result) => result.sessionId === sessionId);
@@ -206,12 +213,14 @@ export function renderTriggersPanel(
       found.length > 0 ? `${newMark(found)} ${text}` : text;
     const isReadable = schedule !== undefined || webhook !== undefined;
     return [
+      ...(deleted ? field("deleted", "Its file is gone. What its runs left stays for 30 days.", 2) : []),
       ...(error === undefined
         ? []
         : [
             ...field("problem", paint(ANSI.red, oneLine(error)), 4),
             ...(isReadable ? [] : field("to fix", "Edit the file below. Noesis reads it again at once.", 2)),
           ]),
+      ...(trigger.description === undefined ? [] : field("about", oneLine(trigger.description), 2)),
       ...(prompt ? field("does", oneLine(prompt), budget.prompt) : []),
       ...(schedule
         ? [
@@ -234,6 +243,7 @@ export function renderTriggersPanel(
             ...field("secret", `${oneLine(webhook.secret)} ${webhook.secretIsSet ? "is set" : "is not set"}`),
           ]
         : []),
+      ...(refused ? field("refused", paint(ANSI.yellow, `last ${refusalInWords(refused, now)}`), 2) : []),
       ...(lastRun
         ? [
             ...field(
@@ -260,7 +270,7 @@ export function renderTriggersPanel(
           ),
         ),
       ...(others.length > MAX_OTHER_RESULTS
-        ? field("", `${String(others.length - MAX_OTHER_RESULTS)} more: /resume, then tab`)
+        ? field("", `${String(others.length - MAX_OTHER_RESULTS)} more: enter shows its runs`)
         : []),
       ...(skipped
         ? field(
@@ -271,6 +281,7 @@ export function renderTriggersPanel(
         : []),
       ...(isReadable
         ? [
+            ...field("alerts", `${notifyInWords(trigger)} (notify: ${trigger.notify ?? "always"})`),
             ...field(
               "session",
               trigger.session === undefined
@@ -280,47 +291,45 @@ export function renderTriggersPanel(
             ...field("project", oneLine(trigger.project ?? "the workspace of the Noesis home"), 2),
           ]
         : []),
-      ...field("file", oneLine(trigger.path), 3),
+      ...(deleted ? [] : field("file", oneLine(trigger.path), 3)),
     ];
   };
+  const checked = (check: NonNullable<TriggersPanel["check"]>, name: string): readonly string[] =>
+    check === "running"
+      ? [`Checking ${name}…`]
+      : [
+          dim(`What ${name} needs to run:`),
+          ...describeCheck(check).flatMap((line) => wrapped(line, inner, 4)),
+        ];
 
-  const gone = unread.filter(
-    (result) =>
-      result.sessionId !== undefined &&
-      isEnded(result) &&
-      result.trigger !== undefined &&
-      !triggers.some(({ name }) => name === result.trigger),
-  ).length;
-  const notes = [
-    ...(gone > 0 ? [dim(`${String(gone)} new from a trigger that was deleted · /resume, then tab`)] : []),
-    ...(panel.notice
-      ? wrapped(
-          panel.notice.tone === "attention" ? paint(ANSI.yellow, panel.notice.text) : panel.notice.text,
-          inner,
-          2,
-        )
-      : []),
-  ];
   const pauseHint = `p ${paused ? "resume" : "pause"} all`;
-  const hint = selected
-    ? `↑/↓ move · enter open · space on/off · r run now · ${pauseHint} · esc close`
-    : `${pauseHint} · esc close`;
-
-  const frameRow = (line: string): string => overlayRow(line, frameWidth, colorEnabled);
-  const divider = overlayRule(frameWidth, colorEnabled, "├", "┤");
-  const body = Math.max(2, limit - CHROME_ROWS - header.length - notes.length);
+  const isFile = selected !== undefined && !selected.deleted;
+  const canEdit = isFile && (selected.schedule !== undefined || selected.webhook !== undefined);
+  const hints = frame.hints([
+    ...(selected ? ["↑/↓ move", "enter its runs"] : []),
+    ...(isFile ? ["space on/off", "r run now", "c check"] : []),
+    ...(isFile && !selected.builtIn ? ["n rename"] : []),
+    ...(canEdit ? ["d describe", "a alerts"] : []),
+    ...(isFile && panel.local ? ["e open file"] : []),
+    ...(selected ? ["m mark all read"] : []),
+    pauseHint,
+    "esc close",
+  ]);
+  // Both borders, the two or three rules, and the rest that is always there.
+  const fixed = 2 + header.length + notes.length + hints.length;
+  const body = Math.max(2, frame.limit - fixed - 3);
   let listed: readonly string[];
   let detail: readonly string[] = [];
   if (selected) {
-    const budgets = DETAIL_BUDGETS.map((budget) => details(selected, budget));
-    const listMinimum = Math.min(triggers.length, 3);
+    const found = panel.check && checked(panel.check, selected.name);
+    const budgets = found ? [found] : DETAIL_BUDGETS.map((budget) => details(selected, budget));
+    const listMinimum = Math.min(rows.length, 3);
     detail =
       budgets.find((lines) => lines.length + listMinimum <= body) ??
       budgets.at(-1)?.slice(0, Math.max(1, body - listMinimum)) ??
       [];
-    const room = Math.max(1, body - detail.length);
-    const first = Math.max(0, Math.min(selectedIndex - Math.floor(room / 2), triggers.length - room));
-    listed = triggers.slice(first, first + room).map((trigger, index) => row(trigger, first + index));
+    const position = selectedIndex + (firstDeleted >= 0 && selectedIndex >= firstDeleted ? 1 : 0);
+    listed = around(rows, position, Math.max(1, body - detail.length));
   } else
     listed = [
       "There are no triggers yet.",
@@ -332,23 +341,20 @@ export function renderTriggersPanel(
       "",
       ...field("folder", oneLine(panel.folder), 3),
     ];
-  const taken =
-    CHROME_ROWS + header.length + listed.length + notes.length + (detail.length > 0 ? detail.length : -1);
-  const spare = Math.max(0, Math.min(limit, panel.rows ?? 0) - taken);
-  const lines = [
-    overlayRule(frameWidth, colorEnabled, "╭", "╮"),
-    ...header.map(frameRow),
-    divider,
-    ...listed.map(frameRow),
-    ...(detail.length > 0 ? [divider, ...detail.map(frameRow)] : []),
-    ...Array.from({ length: spare }, () => frameRow("")),
-    ...notes.map(frameRow),
-    ...(detail.length > 0 ? [divider] : [frameRow("")]),
-    frameRow(dim(hint)),
-    overlayRule(frameWidth, colorEnabled, "╰", "╯"),
-  ];
-  const left = " ".repeat(Math.floor((layout.width - frameWidth) / 2));
-  return lines.map((line) => pad(`${left}${line}`, layout.width));
+  const taken = fixed + 2 + listed.length + (detail.length > 0 ? detail.length + 1 : 0);
+  const spare = Array.from({ length: Math.max(0, Math.min(frame.limit, panel.rows ?? 0) - taken) }, () => "");
+  return frame.draw([
+    header,
+    detail.length > 0 ? listed : [...listed, ...spare],
+    detail.length > 0 ? [...detail, ...spare] : [],
+    [...notes, ...hints],
+  ]);
+}
+
+/** A question the panel asks in its own last lines. */
+interface PanelQuestion {
+  readonly label: string;
+  readonly input: Input;
 }
 
 /** The list of triggers. Resolves with the session the user chose to open, if any. */
@@ -357,6 +363,9 @@ export function createTuiTriggersOrchestration(input: {
     NoesisClientPort,
     | "handshake"
     | "listTriggers"
+    | "listTriggerRuns"
+    | "updateTrigger"
+    | "checkTrigger"
     | "setTriggerEnabled"
     | "runTrigger"
     | "markTriggerRead"
@@ -367,8 +376,13 @@ export function createTuiTriggersOrchestration(input: {
   readonly tui: TUI;
   readonly colorEnabled: boolean;
   readonly height: () => number;
+  /**
+   * Opens a file in the user's editor and resolves when it is closed, to what went wrong if anything.
+   * Left out when the files are on another machine.
+   */
+  readonly editFile?: ((path: string) => Promise<string | undefined>) | undefined;
 }) {
-  const { runtime, tui, colorEnabled } = input;
+  const { runtime, tui, colorEnabled, editFile } = input;
   let handle: OverlayHandle | undefined;
   let close: ((sessionId?: string) => void) | undefined;
 
@@ -377,7 +391,13 @@ export function createTuiTriggersOrchestration(input: {
     let unattended: UnattendedState = { unread: [] };
     let selectedName = triggers[0]?.name;
     let opened: readonly UnreadResult[] = [];
-    let notice: TriggersPanel["notice"];
+    let notice: { readonly text: string; readonly tone: "info" | "attention" } | undefined;
+    let check: TriggersPanel["check"];
+    let question: PanelQuestion | undefined;
+    /** The runs of the selected trigger, while they are on the screen in place of the list. */
+    let history: { runs?: readonly TriggerRun[]; selectedId?: number; offset: number } | undefined;
+    let openedRuns: ReadonlySet<number> = new Set();
+    let scrolling = { page: 1, lastOffset: 0 };
     let rows = 0;
     const result = Promise.withResolvers<string | undefined>();
     const attempt = (work: () => Promise<void>): void => {
@@ -386,30 +406,53 @@ export function createTuiTriggersOrchestration(input: {
         tui.requestRender();
       });
     };
-    /** Seeing a result is reading it, so what is new in the selected row is marked read. */
+    /** Seeing a result is reading it. The details show the last run's, so that one is marked read. */
     const readSelected = (): void => {
-      const name = selectedName;
-      const fresh = unattended.unread.filter(
-        (candidate) =>
-          candidate.trigger === name &&
-          isEnded(candidate) &&
-          !opened.some((seen) => sameResult(seen, candidate)),
+      const trigger = triggers.find(({ name }) => name === selectedName);
+      const newest = unattended.unread.find(
+        (candidate) => candidate.trigger === selectedName && isEnded(candidate),
       );
-      if (name === undefined || fresh.length === 0) return;
-      opened = [...fresh, ...opened];
+      if (!trigger || !newest || history || opened.some((seen) => sameResult(seen, newest))) return;
+      if (newest.sessionId !== undefined && newest.sessionId !== trigger.lastRun?.sessionId) return;
+      opened = [newest, ...opened];
       // The result itself says now what the notice of a started run promised.
       if (notice?.tone === "info") notice = undefined;
-      attempt(async () => await runtime.markTriggerRead(name));
+      attempt(async () => await runtime.markTriggerRead(trigger.name));
     };
     const select = (name: string | undefined): void => {
       if (name === selectedName) return;
       selectedName = name;
       opened = [];
+      check = undefined;
       readSelected();
+    };
+    const selectedRun = (): TriggerRun | undefined =>
+      history?.runs?.find(({ runId }) => runId === history?.selectedId);
+    const readRun = (): void => {
+      const run = selectedRun();
+      const name = selectedName;
+      if (!run?.unread || name === undefined || openedRuns.has(run.runId)) return;
+      if (run.state === "approval" || run.state === "running") return;
+      openedRuns = new Set([...openedRuns, run.runId]);
+      attempt(async () => await runtime.markTriggerRead(name, run.runId));
+    };
+    const refreshRuns = async (): Promise<void> => {
+      const name = selectedName;
+      if (!history || name === undefined) return;
+      const runs = await runtime.listTriggerRuns(name);
+      if (!history || name !== selectedName) return;
+      const isKnown = runs.some(({ runId }) => runId === history?.selectedId);
+      history = { ...history, runs };
+      if (!isKnown && runs[0]) history = { ...history, selectedId: runs[0].runId, offset: 0 };
+      readRun();
     };
     const refresh = async (): Promise<void> => {
       triggers = await runtime.listTriggers();
-      if (!triggers.some(({ name }) => name === selectedName)) select(triggers[0]?.name);
+      if (!triggers.some(({ name }) => name === selectedName)) {
+        history = undefined;
+        select(triggers[0]?.name);
+      } else readSelected();
+      await refreshRuns();
       tui.requestRender();
     };
     const timer = setInterval(() => attempt(refresh), REFRESH_MS);
@@ -428,61 +471,199 @@ export function createTuiTriggersOrchestration(input: {
       tui.requestRender();
       result.resolve(sessionId);
     };
+    const act = (work: () => Promise<string | undefined>): void => {
+      notice = undefined;
+      attempt(async () => {
+        const said = await work();
+        if (said !== undefined) notice = { text: said, tone: "info" };
+        await refresh();
+      });
+    };
+    const ask = (
+      label: string,
+      value: string,
+      answer: (value: string) => Promise<string | undefined>,
+    ): void => {
+      const field = new Input();
+      field.setValue(value);
+      // To the end of what is there, so that typing goes on from it.
+      field.handleInput("\u0005");
+      field.focused = true;
+      field.onEscape = () => {
+        question = undefined;
+      };
+      field.onSubmit = (next) => {
+        question = undefined;
+        if (next.trim() !== value) act(async () => await answer(next.trim()));
+      };
+      notice = undefined;
+      question = { label, input: field };
+    };
+    const rename = ({ name, webhook }: TriggerSummary): void =>
+      ask("New name", name, async (next) => {
+        await runtime.updateTrigger(name, { name: next });
+        // It is the same trigger, so it stays selected before the list is read again.
+        triggers = triggers.map((trigger) => (trigger.name === name ? { ...trigger, name: next } : trigger));
+        if (selectedName === name) selectedName = next;
+        return webhook
+          ? `${name} is now ${next}, and its address is now /hooks/${next}. Change it where the sender is set up.`
+          : `${name} is now ${next}.`;
+      });
+    const runCheck = (name: string): void => {
+      check = "running";
+      notice = undefined;
+      attempt(async () => {
+        const found = await runtime.checkTrigger(name).catch((cause: unknown) => {
+          check = undefined;
+          throw cause;
+        });
+        if (selectedName === name) check = found;
+        tui.requestRender();
+      });
+    };
+    const openFile = ({ path }: TriggerSummary): void => {
+      if (!editFile) return;
+      act(async () => {
+        const problem = await editFile(path);
+        if (problem !== undefined) throw new Error(problem);
+        return undefined;
+      });
+    };
+    const handleRuns = (data: string, shown: NonNullable<typeof history>): void => {
+      const runs = shown.runs ?? [];
+      const index = runs.findIndex(({ runId }) => runId === shown.selectedId);
+      const scroll = (by: number): void => {
+        history = { ...shown, offset: Math.max(0, Math.min(scrolling.lastOffset, shown.offset + by)) };
+      };
+      if (matchesKey(data, "escape")) {
+        history = undefined;
+        readSelected();
+      } else if (matchesKey(data, "up") || matchesKey(data, "down")) {
+        notice = undefined;
+        const next = runs[index + (matchesKey(data, "up") ? -1 : 1)];
+        if (next) history = { ...shown, selectedId: next.runId, offset: 0 };
+        readRun();
+      } else if (matchesKey(data, "space") || matchesKey(data, "pageDown")) scroll(scrolling.page);
+      else if (data === "b" || matchesKey(data, "pageUp")) scroll(-scrolling.page);
+      else if (data === "o") {
+        const run = runs[index];
+        if (run?.sessionId !== undefined) return close?.(run.sessionId);
+        notice = { text: "This run has no session to open.", tone: "info" };
+      }
+    };
+    const handleList = (data: string): void => {
+      const index = triggers.findIndex(({ name }) => name === selectedName);
+      const selected = triggers[index];
+      if (matchesKey(data, "escape")) {
+        if (check === undefined) return close?.();
+        check = undefined;
+      } else if (data === "p")
+        act(async () => {
+          await (unattended.paused ? runtime.resumeUnattended() : runtime.pauseUnattended());
+          return undefined;
+        });
+      else if (!selected) return;
+      else if (matchesKey(data, "up") || matchesKey(data, "down")) {
+        notice = undefined;
+        const next = index + (matchesKey(data, "up") ? -1 : 1);
+        select(triggers[Math.max(0, Math.min(triggers.length - 1, next))]?.name);
+      } else if (matchesKey(data, "enter")) {
+        notice = undefined;
+        check = undefined;
+        openedRuns = new Set();
+        history = { offset: 0 };
+        attempt(async () => {
+          await refreshRuns();
+          tui.requestRender();
+        });
+      } else if (data === "m")
+        act(async () => {
+          await runtime.markTriggerRead();
+          opened = [];
+          return "Every result is marked as read.";
+        });
+      else if (selected.deleted) return;
+      else if (matchesKey(data, "space") || data === "t")
+        act(async () => {
+          await runtime.setTriggerEnabled(selected.name, !selected.enabled);
+          return undefined;
+        });
+      else if (data === "r")
+        act(async () => {
+          const started = await runtime.runTrigger(selected.name);
+          return started.status === "started"
+            ? `${selected.name} runs now. Its result shows up here.`
+            : "There is nothing new to reflect on.";
+        });
+      else if (data === "c") runCheck(selected.name);
+      else if (data === "n") {
+        if (selected.builtIn)
+          notice = { text: `${selected.name} is built in and keeps its name.`, tone: "info" };
+        else rename(selected);
+      } else if (data === "d")
+        ask("What it is for (empty removes it)", selected.description ?? "", async (description) => {
+          await runtime.updateTrigger(selected.name, { description });
+          return undefined;
+        });
+      else if (data === "a") {
+        const at = NOTIFY_ORDER.indexOf(selected.notify ?? "always");
+        const notify = NOTIFY_ORDER[(at + 1) % NOTIFY_ORDER.length] ?? "always";
+        act(async () => {
+          await runtime.updateTrigger(selected.name, { notify });
+          return undefined;
+        });
+      } else if (data === "e") openFile(selected);
+    };
     const overlay: Component = {
       invalidate() {},
       handleInput(data) {
-        const index = triggers.findIndex(({ name }) => name === selectedName);
-        const selected = triggers[index];
-        const act = (work: () => Promise<string | undefined>): void => {
-          notice = undefined;
-          attempt(async () => {
-            const said = await work();
-            if (said !== undefined) notice = { text: said, tone: "info" };
-            await refresh();
-          });
-        };
-        if (matchesKey(data, "escape")) return close?.();
-        if (data === "p")
-          act(async () => {
-            await (unattended.paused ? runtime.resumeUnattended() : runtime.pauseUnattended());
-            return undefined;
-          });
-        else if (!selected) return;
-        else if (matchesKey(data, "up") || matchesKey(data, "down")) {
-          notice = undefined;
-          const next = index + (matchesKey(data, "up") ? -1 : 1);
-          select(triggers[Math.max(0, Math.min(triggers.length - 1, next))]?.name);
-        } else if (matchesKey(data, "enter")) {
-          const sessionId = selected.lastRun?.sessionId;
-          if (sessionId !== undefined) return close?.(sessionId);
-          notice = { text: "It has not run yet, so it has no session to open.", tone: "info" };
-        } else if (matchesKey(data, "space") || data === "t")
-          act(async () => {
-            await runtime.setTriggerEnabled(selected.name, !selected.enabled);
-            return undefined;
-          });
-        else if (data === "r")
-          act(async () => {
-            const started = await runtime.runTrigger(selected.name);
-            return started.status === "started"
-              ? `${selected.name} runs now. Its result shows up here.`
-              : "There is nothing new to reflect on.";
-          });
-        else return;
+        if (question) question.input.handleInput(data);
+        else if (history) handleRuns(data, history);
+        else handleList(data);
         tui.requestRender();
       },
       render(width) {
+        const layout = { width, height: input.height(), colorEnabled };
+        const { wrapped, inner, paint, dim } = createPanelFrame(layout);
+        const notes = question
+          ? [
+              `${question.label}: ${question.input.render(Math.max(8, inner - question.label.length - 2)).join("")}`,
+              dim("enter save · esc cancel"),
+            ]
+          : notice
+            ? wrapped(notice.tone === "attention" ? paint(ANSI.yellow, notice.text) : notice.text, inner, 3)
+            : [];
+        if (history && selectedName !== undefined) {
+          const drawn = renderTriggerRunsPanel(
+            {
+              trigger: selectedName,
+              runs: history.runs,
+              selectedId: history.selectedId,
+              opened: openedRuns,
+              offset: history.offset,
+              notes,
+              rows,
+            },
+            layout,
+            Date.now(),
+          );
+          scrolling = drawn;
+          rows = Math.max(rows, drawn.lines.length);
+          return [...drawn.lines];
+        }
         const lines = renderTriggersPanel(
           {
             triggers,
             unattended,
             opened,
             selectedName,
-            notice,
+            check,
+            notes,
             folder: `${runtime.handshake.home}/triggers`,
+            local: editFile !== undefined,
             rows,
           },
-          { width, height: input.height(), colorEnabled },
+          layout,
           Date.now(),
         );
         rows = lines.length;

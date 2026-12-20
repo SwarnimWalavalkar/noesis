@@ -32,8 +32,11 @@ function completionText(body) {
   return `Controlled Pi completion for: ${messageText(lastUser)}`;
 }
 
+const realFetch = globalThis.fetch;
 globalThis.fetch = async (input, init) => {
   const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+  // A server may ask its own listener.
+  if (new URL(url).hostname === "127.0.0.1") return await realFetch(input, init);
   const openAiCompletions = url.startsWith("https://openrouter.ai/api/v1/chat/completions");
   const anthropicMessages = url.startsWith("https://openrouter.ai/api/v1/messages");
   if (!openAiCompletions && !anthropicMessages)

@@ -654,7 +654,14 @@ export function createInMemoryTestRuntime(
     listRequests: requests.listRequests,
     followRequests: requests.followRequests,
     answerRequest: requests.answerRequest,
+    proposeReviewRule: async () => ({ status: "unavailable", message: "There is no reviewer." }),
+    readServerState: async () => {
+      throw new Error("There is no server.");
+    },
     listTriggers: async () => [],
+    listTriggerRuns: async () => [],
+    updateTrigger: async () => undefined,
+    checkTrigger: async () => [],
     setTriggerEnabled: async () => undefined,
     runTrigger: async () => ({ status: "nothing_new" }),
     markTriggerRead: async () => undefined,

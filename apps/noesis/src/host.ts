@@ -27,7 +27,7 @@ export interface ApplicationHostOptions {
   /** How long a session nobody follows stays in memory after its last use. */
   readonly idleSessionMs?: number;
   readonly triggers?: NonNullable<ApplicationRuntimeCompositionOptions["triggers"]>;
-  readonly webhooksUrl?: NonNullable<ApplicationRuntimeCompositionOptions["webhooksUrl"]>;
+  readonly server?: NonNullable<ApplicationRuntimeCompositionOptions["server"]>;
 }
 
 /**
@@ -100,7 +100,7 @@ export async function createApplicationHost(
     createConditionalObject({ ...base, closeSharedServices: mcp.close })
       .addOptional(options.idleSessionMs === undefined ? undefined : { idleSessionMs: options.idleSessionMs })
       .addOptional(options.triggers === undefined ? undefined : { triggers: options.triggers })
-      .addOptional(options.webhooksUrl === undefined ? undefined : { webhooksUrl: options.webhooksUrl })
+      .addOptional(options.server === undefined ? undefined : { server: options.server })
       .finish(),
   );
 }

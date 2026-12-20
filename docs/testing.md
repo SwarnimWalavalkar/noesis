@@ -23,7 +23,7 @@ Use `pnpm check` for formatting, lint, and typechecking; it does not run tests. 
 - Package smoke runs on Linux with the minimum supported Node when dependencies, packaging inputs, bundled skills or migrations, or release tooling change. The path list lives in `.github/workflows/package-smoke.yml`; add new packaging inputs there. It can also be run manually in Actions. CI does not cover macOS, so run `pnpm package:smoke` locally on macOS before each release.
 - Every release requires the Linux package smoke, static checks, the full test suite, and a smoke test of the exact tarball that will be published. A failed check prevents npm publishing.
 
-During development, run the affected integration tests and manually exercise the changed behavior. `noesis` attaches to a server that still runs the code it was started with, so use `noesis server stop` after a change, or `--standalone`. Ordinary source edits do not trigger the full suite or package smoke unless they touch a listed packaging input.
+During development, run the affected integration tests and manually exercise the changed behavior. `noesis` attaches to a server that still runs the code it was started with, so use `noesis server restart` after a change, or `--standalone`. Ordinary source edits do not trigger the full suite or package smoke unless they touch a listed packaging input.
 
 ## Choosing coverage
 

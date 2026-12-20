@@ -322,3 +322,20 @@ export async function editTextInExternalEditor(
   }
   return { status: "edited", command, content: result.content };
 }
+/** The editor the user chose. Undefined without a choice, where a draft would open in a default one. */
+export const chosenEditorCommand = (
+  configuredCommand: string | undefined,
+  environment: ExternalEditorEnvironment = process.env,
+): string | undefined =>
+  nonEmpty(configuredCommand) ?? nonEmpty(environment.VISUAL) ?? nonEmpty(environment.EDITOR);
+/** Opens a file that exists, and resolves when it is closed, to what went wrong if anything. */
+export async function editFileInExternalEditor(
+  path: string,
+  command: string,
+  environment: ExternalEditorEnvironment = process.env,
+): Promise<string | undefined> {
+  const result = await runEditor(command, path, environment, process.platform);
+  return result.status === "complete"
+    ? undefined
+    : `${command} did not open the file${result.error === undefined ? "" : `: ${result.error}`}.`;
+}

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { createConditionalObject } from "@noesis/domain";
-import { createWorkspaceStore } from "@noesis/workspace";
+import { createWorkspaceStore, REFLECTION_TRIGGER } from "@noesis/workspace";
 // Imported first so the filter is installed before any module can emit a load-time warning.
 import "./process-warnings.ts";
 import { once } from "node:events";
@@ -11,7 +11,6 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
   initializeNoesisConfig,
   readNoesisConfig,
-  type ResolvedNoesisConfig,
   resolveNoesisConfig,
   updateNoesisConfig,
 } from "@noesis/config";
@@ -26,7 +25,9 @@ import {
   type PiAuthOperations,
 } from "@noesis/runtime-pi";
 import {
+  describeCheck,
   describeTrigger,
+  describeTriggerRun,
   OnboardingInterruptedError,
   type OnboardingSurface,
   pickStartupNote,
@@ -41,8 +42,10 @@ import { type Choose, chooseProject, clientAgent, openSession } from "./client-s
 import { createApplicationHost } from "./host.ts";
 import { runPrompt, type Prompt } from "./run-prompt.ts";
 import { readTrailState } from "./runtime-composition.ts";
-import { findServer, serve, serversAreSupported, serverStatus, startServer, stopServer } from "./serve.ts";
+import { helpFor } from "./help.ts";
+import { findServer, serve, serversAreSupported, serverStatus } from "./serve.ts";
 import { resolveListenAddress, serverUrl } from "./server-address.ts";
+import { runServerCommand, startHomeServer } from "./server-commands.ts";
 import { createServerTokens } from "./server-tokens.ts";
 import { prepareNoesisBuiltInSkills } from "./noesis-skill.ts";
 import { readReflectionStatus } from "./reflection.ts";
@@ -51,109 +54,6 @@ import { createWebhookSecrets, webhookSecretVariable } from "./webhook-secrets.t
 import { checkForUpdate, NOESIS_VERSION, updateNoesis } from "./update.ts";
 import { type CliInput, parseArgs } from "./cli-args.ts";
 import { computeLearningReport, formatLearningReport } from "./learning-report.ts";
-const CLI_HELP = `Noesis
-
-Usage:
-  noesis [tui] [--home PATH] [--trust-workspace] [agent options]
-  noesis [tui] --continue [--home PATH] [agent options]
-  noesis [tui] --resume [SESSION_ID] [--home PATH] [agent options]
-  noesis run ["PROMPT"] [--continue | --session SESSION_ID] [--home PATH] [agent options]
-  noesis serve [--listen HOST:PORT [--allow-any-address]] [--webhooks HOST:PORT] [--home PATH] [agent options]
-  noesis server status|stop [--home PATH]
-  noesis server token [--new] [--home PATH]
-  noesis server login URL [--home PATH]
-  noesis triggers|pause|resume [--server URL] [--home PATH]
-  noesis triggers secret NAME [--remove] [--home PATH]
-  noesis reflect [--dry-run [--since DATE]] [--server URL] [--home PATH]
-  noesis onboard [--home PATH]
-  noesis inspect|rebuild [--home PATH] [agent options]
-  noesis config init [--home PATH]
-  noesis config show|set [--home PATH] [agent options]
-  noesis config set --listen HOST:PORT|off [--home PATH]
-  noesis config set --webhooks HOST:PORT|off [--home PATH]
-  noesis auth status|login|logout [PROVIDER] [--home PATH]
-  noesis skills list [--workspace] [--trust-workspace] [--home PATH]
-  noesis skills install|remove SOURCE [--workspace] [--trust-workspace] [--home PATH]
-  noesis skills update [SOURCE] [--workspace] [--trust-workspace] [--home PATH]
-  noesis learning report [--days N] [--home PATH]
-  noesis update
-  noesis help
-  noesis --version
-
-Updates:
-  noesis update               Install the newest release on your current npm channel globally
-  NOESIS_NO_UPDATE_CHECK=1     Disable the background startup update check
-
-Session startup:
-  noesis                       Start a new independent session
-  noesis --continue            Resume the most recently active session of this directory
-  noesis --resume              Choose a prior session of this directory interactively
-  noesis --resume SESSION_ID   Resume that exact prior session
-
-One prompt without the terminal interface:
-  noesis run "PROMPT"          Print the answer to one prompt in this directory, then exit
-  git diff | noesis run        Read the prompt from standard input
-  git diff | noesis run "PROMPT"   Send the input after the prompt
-  It exits with 0 when the turn completed, 1 when it failed and 130 when it was interrupted.
-
-Server:
-  noesis and noesis run start a server in the background when none runs for this home, and use it.
-  It serves every project, and its sessions keep running when a terminal closes.
-  noesis server status         Show whether it runs
-  noesis server stop           Stop it. The next noesis starts a new one
-  noesis serve                 Run it in this terminal instead
-  --standalone                 Run everything in this process, without a server
-
-Triggers:
-  noesis triggers              List what runs on a schedule or when a webhook arrives, when it runs
-                               next and how it last went. Each one is a file in the home's triggers
-                               directory
-  noesis pause                 Stop everything triggers started, and start nothing more
-  noesis resume                Let triggers run again
-  Triggers run while the server does.
-
-Webhooks:
-  noesis config set --webhooks 127.0.0.1:PORT   Take webhooks there, from the next server start on.
-                               \`off\` forgets it. \`tailscale funnel PORT\` makes it reachable from the
-                               internet, and senders use https://YOUR-MACHINE/hooks/TRIGGER
-  noesis serve --webhooks HOST:PORT   The same for one server in this terminal
-  noesis triggers secret NAME  Ask for the secret that a trigger file names, or read it from standard
-                               input, and keep it. --remove forgets it. The environment variable
-                               NOESIS_WEBHOOK_SECRET_NAME of the server replaces it
-
-Reflection:
-  noesis reflect               Look for lessons in the turns since the last reflection, now. It also
-                               runs once a day, as its file triggers/reflect.md in the home says
-  noesis reflect --dry-run     Carry out none of its decisions. Print them next to what reflection after
-                               each turn recorded for the same turns. --since DATE chooses the turns
-
-Other devices:
-  noesis config set --listen HOST:PORT   Also serve your other devices, from the next server start on.
-                                    Use this computer's Tailscale address, which
-                                    \`tailscale ip -4\` prints. \`off\` forgets it
-  noesis serve --listen HOST:PORT   The same for one server in this terminal
-  noesis server token               Print the token those devices need. --new replaces it
-  noesis server login URL           On the other device, once: ask for that token and keep it
-  --server URL                      On the other device: use that server, with noesis or noesis run.
-                                    NOESIS_SERVER_TOKEN replaces the kept token
-
-Agent options:
-  --provider ID              openai-codex, anthropic, openrouter, opencode, or opencode-go
-                             Pair with --model when changing providers
-  --model ID                 Model (Codex default: gpt-5.6-sol)
-  --thinking-level LEVEL     Reasoning level (default: high)
-
-Home:
-  Defaults to ~/.noesis.
-  --home PATH overrides NOESIS_HOME.
-
-Workspace trust:
-  --trust-workspace  Load the skills and MCP servers this directory selects. The server trusts the
-                     directory until it stops.
-
-The latest session is ordered by last activity, then full trail ID ascending on ties.
-A session still marked running is not recovered or resumed automatically.
-Unknown options, conflicting startup arguments, and trailing operands are rejected.`;
 const openAuthUrl = createBrowserUrlOpener({
   enabled: process.env["NOESIS_DISABLE_BROWSER_OPEN"] !== "1",
 });
@@ -363,18 +263,12 @@ async function connectToOtherDevice(home: string, url: string, given?: string): 
   });
   return { port, close: async () => close(), attached: true, server: { followPresence } };
 }
-/** Starts the server of this home with what this terminal was given. */
-async function startHomeServer(
-  input: CliInput,
-  config: ResolvedNoesisConfig,
-): Promise<Awaited<ReturnType<typeof startServer>>> {
-  const { provider, model, thinkingLevel } = config.agent;
-  return await startServer(
-    input.home,
-    (await hasConfig(input.home))
-      ? []
-      : ["--provider", provider, "--model", model, "--thinking-level", thinkingLevel],
-  );
+/** What a new server has to be told about the agent, because its home has no configuration. */
+async function serverAgentOptions(input: CliInput): Promise<readonly string[]> {
+  if (await hasConfig(input.home)) return [];
+  if (!hasExplicitAgentSettings(input)) throw noConfigError();
+  const { agent } = await resolveNoesisConfig({ home: input.home, cli: input.overrides });
+  return ["--provider", agent.provider, "--model", agent.model, "--thinking-level", agent.thinkingLevel];
 }
 /** Finds the runtime this program uses: a server elsewhere, the one of this home, or its own. */
 async function openPort(input: CliInput, notes: ClientNotes): Promise<OpenedPort> {
@@ -406,13 +300,14 @@ async function openPort(input: CliInput, notes: ClientNotes): Promise<OpenedPort
       const host = await createApplicationHost(config, { triggers: { fire: input.command === "tui" } });
       return { port: host, close: host.shutdown, attached: false };
     }
-    server = await startHomeServer(input, config);
+    server = await startHomeServer(input.home, await serverAgentOptions(input));
   }
   const { port, close, followPresence } = server;
   const start = async (): Promise<void> => {
-    const config = await resolveNoesisConfig({ home: input.home, cli: input.overrides });
     // The connection this terminal already has finds the new server by itself.
-    ((await findServer(input.home)) ?? (await startHomeServer(input, config))).close();
+    (
+      (await findServer(input.home)) ?? (await startHomeServer(input.home, await serverAgentOptions(input)))
+    ).close();
   };
   return { port, close: async () => close(), attached: true, server: { followPresence, start } };
 }
@@ -424,11 +319,11 @@ async function serverNotice(
 ): Promise<string | undefined> {
   const status = await serverStatus(home);
   if (status && status.version !== NOESIS_VERSION)
-    return `The running server is Noesis ${status.version} and this is ${NOESIS_VERSION}. Run noesis server stop, then noesis, to use it`;
+    return `The running server is Noesis ${status.version} and this is ${NOESIS_VERSION}. Run noesis server restart to use it`;
   if ((await port.providerAuthStatus(provider)).configured) return undefined;
   const here = await (await createPiModelServices(home)).auth.status(provider);
   return here.source === "environment"
-    ? `The running server was started without the ${provider} key of this terminal. Run noesis server stop, then noesis, to use it`
+    ? `The running server was started without the ${provider} key of this terminal. Run noesis server restart to use it`
     : undefined;
 }
 /** The prompt argument, with whatever is piped in next to it. Without an argument, the piped text is the prompt. */
@@ -537,7 +432,26 @@ async function runClient(input: CliInput, notes: ClientNotes): Promise<void> {
     await close();
   }
 }
-/** Runs `noesis triggers`, `noesis pause`, and `noesis resume`. */
+/** The history of a trigger, or what a check of it found. */
+async function printTrigger(port: NoesisClientPort, name: string, input: CliInput): Promise<void> {
+  if (input.subcommand === "check") {
+    const steps = await port.checkTrigger(name);
+    console.log(describeCheck(steps).join("\n"));
+    if (steps.some(({ ok }) => !ok)) process.exitCode = 1;
+    return;
+  }
+  const runs = await port.listTriggerRuns(name, input.count);
+  if (runs.length === 0 && !(await port.listTriggers()).some((trigger) => trigger.name === name))
+    throw new Error(`There is no trigger ${name}, and none of its runs are left.`);
+  console.log(
+    input.json
+      ? JSON.stringify(runs, null, 2)
+      : runs.length === 0
+        ? `${name} has not run yet.`
+        : runs.map((run) => describeTriggerRun(run).join("\n")).join("\n\n"),
+  );
+}
+/** Runs `noesis triggers`, its `runs` and `check`, `noesis pause`, and `noesis resume`. */
 async function runTriggers(input: CliInput, notes: ClientNotes): Promise<void> {
   const { port, close } = await openPort(input, notes);
   try {
@@ -551,6 +465,7 @@ async function runTriggers(input: CliInput, notes: ClientNotes): Promise<void> {
       console.log("Triggers run again.");
       return;
     }
+    if (input.triggerName !== undefined) return await printTrigger(port, input.triggerName, input);
     const state = Promise.withResolvers<UnattendedState>();
     const unfollow = port.followUnattended(state.resolve);
     const { paused, unread } = await state.promise.finally(unfollow);
@@ -562,8 +477,11 @@ async function runTriggers(input: CliInput, notes: ClientNotes): Promise<void> {
         : triggers.map((trigger) => describeTrigger(trigger).join("\n")).join("\n\n"),
     );
     // A run that could not even open a session has nothing else to read than what is printed here.
-    for (const { sessionId, trigger } of unread)
-      if (sessionId === undefined && trigger !== undefined) await port.markTriggerRead(trigger);
+    for (const { sessionId, trigger } of unread) {
+      if (sessionId !== undefined || trigger === undefined) continue;
+      const shown = (await port.listTriggerRuns(trigger)).find((run) => run.unread && !run.sessionId);
+      await port.markTriggerRead(trigger, shown?.runId);
+    }
   } finally {
     await close();
   }
@@ -596,11 +514,26 @@ async function runTriggerSecret(input: CliInput): Promise<void> {
     `Kept the secret ${name.data}. It counts from the next delivery on, unless the server was started with ${variable}.`,
   );
 }
+/** Prints what the last completed reflection said, in full. */
+async function printLastReflection(port: NoesisClientPort): Promise<void> {
+  const runs = await port.listTriggerRuns(REFLECTION_TRIGGER);
+  const last = runs.find(({ state }) => state === "completed");
+  const [newest] = runs;
+  if (newest && newest !== last) console.error(`The newest one: ${describeTriggerRun(newest).join(" ")}\n`);
+  console.log(
+    last
+      ? [...describeTriggerRun(last), ...(last.text === undefined ? ["  It changed nothing."] : [])].join(
+          "\n",
+        )
+      : "No reflection has completed yet. `noesis reflect` starts one.",
+  );
+}
 const DRY_RUN_POLL_MS = 1_000;
 /** Runs `noesis reflect`. Only a dry run is waited for, because its result is what it prints. */
 async function runReflect(input: CliInput, notes: ClientNotes): Promise<void> {
   const { port, close, attached } = await openPort(input, notes);
   try {
+    if (input.last) return await printLastReflection(port);
     if (!input.dryRun && !attached)
       throw new Error("A pass needs a server to run in. Start noesis and use /reflect there.");
     const started = await port.reflect(
@@ -684,19 +617,13 @@ async function runPromptInSession(
     for (const signal of INTERRUPTING_SIGNALS) process.off(signal, stop);
   }
 }
-async function runServerCommand(input: CliInput): Promise<void> {
+async function runServer(input: CliInput): Promise<void> {
   const { home } = input;
-  if (input.subcommand === "stop") {
-    console.log(
-      (await stopServer(home)) ? "Stopped the Noesis server." : `No Noesis server runs for ${home}.`,
-    );
-    return;
-  }
   if (input.subcommand === "token") {
     const tokens = createServerTokens(home);
     console.log(await (input.newToken ? tokens.renew() : tokens.own()));
     if (input.newToken && (await serverStatus(home))?.url !== undefined)
-      console.error("The running server takes it when it starts again: `noesis server stop`.");
+      console.error("The running server takes it when it starts again: `noesis server restart`.");
     return;
   }
   if (input.subcommand === "login") {
@@ -718,20 +645,12 @@ async function runServerCommand(input: CliInput): Promise<void> {
     console.log(`Signed in. Run \`noesis --server ${url}\`.`);
     return;
   }
-  const status = await serverStatus(home);
-  if (!status) {
-    console.log(`No Noesis server runs for ${home}.`);
-    process.exitCode = 1;
-    return;
-  }
-  console.log(
-    [
-      `Noesis ${status.version} is serving ${home}`,
-      `Process: ${String(status.pid)}, since ${status.startedAt}`,
-      ...(status.url === undefined ? [] : [`Other devices: ${status.url}`]),
-      ...(status.webhooksUrl === undefined ? [] : [`Webhooks: ${status.webhooksUrl}/hooks/NAME`]),
-    ].join("\n"),
-  );
+  await runServerCommand(input, {
+    agentOptions: async () => await serverAgentOptions(input),
+    hasConfig: async () => await hasConfig(home),
+    connectRemote: async () =>
+      await connectToOtherDevice(home, serverUrl(input.server ?? ""), process.env["NOESIS_SERVER_TOKEN"]),
+  });
 }
 async function hasConfig(home: string): Promise<boolean> {
   const loaded = await readNoesisConfig(home);
@@ -739,12 +658,17 @@ async function hasConfig(home: string): Promise<boolean> {
   return loaded.value.raw !== undefined;
 }
 async function main(): Promise<void> {
-  const input = parseArgs(process.argv.slice(2));
-  const startupNote = pickStartupNote();
-  if (input.args.includes("--help") || input.command === "help") {
-    console.log(CLI_HELP);
+  const argv = process.argv.slice(2);
+  const [first] = argv;
+  // Before anything else is read, because a subject such as `webhooks` is no command.
+  if (first === "help" || argv.includes("--help")) {
+    if (first === "help") parseArgs(argv);
+    const words = argv.filter((argument) => !argument.startsWith("--"));
+    console.log(helpFor(first === "help" ? words[1] : first?.startsWith("--") ? undefined : first));
     return;
   }
+  const input = parseArgs(argv);
+  const startupNote = pickStartupNote();
   if (input.args.includes("--version")) {
     console.log(NOESIS_VERSION);
     return;
@@ -752,7 +676,7 @@ async function main(): Promise<void> {
   if (input.command === "update") {
     await updateNoesis();
     const server = await serverStatus(input.home).catch(() => undefined);
-    if (server) console.log("The running server keeps its old version until `noesis server stop`.");
+    if (server) console.log("The running server keeps its old version until `noesis server restart`.");
     return;
   }
   if (input.command === "config") {
@@ -788,7 +712,8 @@ async function main(): Promise<void> {
     return;
   }
   if (input.command === "server") {
-    await runServerCommand(input);
+    if (input.subcommand === undefined) console.log(helpFor("server"));
+    else await runServer(input);
     return;
   }
   const updateNotice =

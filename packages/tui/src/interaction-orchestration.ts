@@ -1,7 +1,7 @@
 import { createConditionalObject } from "@noesis/domain";
 import type { TUI } from "@earendil-works/pi-tui";
-import type { NoesisClientPort } from "@noesis/protocol";
 import {
+  type ClientRequestPort,
   createTuiInteractionPresenter,
   presentClientRequests,
   type TuiInteractionPresenter,
@@ -19,7 +19,7 @@ export interface TuiInteractionOrchestration {
 
 /** Presents the runtime's waiting requests in the mounted TUI. */
 export function createTuiInteractionOrchestration(options: {
-  readonly runtime: Pick<NoesisClientPort, "followRequests" | "answerRequest">;
+  readonly runtime: ClientRequestPort;
   readonly tui: TUI;
   readonly colorEnabled: boolean;
   readonly height: () => number;

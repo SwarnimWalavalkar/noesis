@@ -6,7 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { connectToServer, type NoesisConnection, readServerStatus, requestServerStop } from "@noesis/client";
 import type { ResolvedNoesisConfig } from "@noesis/config";
 import { createConditionalObject } from "@noesis/domain";
-import type { ServerStatus } from "@noesis/protocol";
+import type { ServerListeners, ServerProcess, ServerStatus } from "@noesis/protocol";
 import { createApplicationHost } from "./host.ts";
 import { resolveListenAddress } from "./server-address.ts";
 import { createServerTokens } from "./server-tokens.ts";
@@ -15,7 +15,7 @@ import { listenForWebhooks } from "./webhooks.ts";
 import { NOESIS_VERSION } from "./update.ts";
 
 /** `noesis serve` ends with this code when another process already has the home. */
-const HOME_IN_USE_EXIT_CODE = 75;
+export const HOME_IN_USE_EXIT_CODE = 75;
 /** Starting reads the home's whole state, which takes longest on a slow or busy machine. */
 const START_TIMEOUT_MS = 30_000;
 /** How long a process that has the home may take to answer on its socket. */
@@ -30,9 +30,9 @@ const TERMINAL_ONLY_ENVIRONMENT = [
   "NOESIS_SERVER_TOKEN",
 ];
 
-const serverLogPath = (home: string): string => join(home, "logs", "server.log");
+export const serverLogPath = (home: string): string => join(home, "logs", "server.log");
 
-async function prepareServerLog(home: string): Promise<string> {
+export async function prepareServerLog(home: string): Promise<string> {
   const path = serverLogPath(home);
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   await writeFile(path, "", { flag: "a", mode: 0o600 });
@@ -89,9 +89,14 @@ export async function stopServer(home: string): Promise<boolean> {
  * program ends, with this program's environment. Terminals that start at once end up with the same
  * one: a home has one owner, so every other server gives up and its terminal finds the first.
  *
- * `defaults` are the agent options for a home that has no configuration to read them from.
+ * `options` are the listeners, and the agent options for a home that has no configuration to read them
+ * from. A home whose server is installed is started by the system instead, as `service` does.
  */
-export async function startServer(home: string, defaults: readonly string[]): Promise<NoesisConnection> {
+export async function startServer(
+  home: string,
+  options: readonly string[],
+  service?: { readonly start: () => Promise<void> },
+): Promise<NoesisConnection> {
   const [, program] = process.argv;
   if (!program) throw new Error("Noesis can't tell which program to start the server with.");
   const logPath = await prepareServerLog(home);
@@ -99,11 +104,15 @@ export async function startServer(home: string, defaults: readonly string[]): Pr
   const environment = { ...process.env };
   for (const name of TERMINAL_ONLY_ENVIRONMENT) delete environment[name];
   const launch = async (): Promise<() => number | undefined> => {
+    if (service) {
+      await service.start();
+      return () => undefined;
+    }
     const log = await open(logPath, "a");
     try {
       const child = spawn(
         process.execPath,
-        [...process.execArgv, program, "serve", "--home", home, ...defaults],
+        [...process.execArgv, program, "serve", "--home", home, ...options],
         { detached: true, stdio: ["ignore", "ignore", log.fd], env: environment },
       );
       child.unref();
@@ -139,28 +148,36 @@ export async function startServer(home: string, defaults: readonly string[]): Pr
   }
 }
 
-export interface ServeOptions {
-  /** `HOST:PORT` to serve clients on other devices too. Defaults to the `server.listen` setting. */
-  readonly listen?: string;
-  readonly allowAnyAddress: boolean;
-  /** `HOST:PORT` to take webhooks on. Defaults to the `webhooks.listen` setting. */
-  readonly webhooks?: string;
-}
+/** The options of `noesis serve` that choose these listeners. */
+export const listenerOptions = ({
+  listen,
+  allowAnyAddress,
+  webhooks,
+}: ServerListeners): readonly string[] => [
+  ...(listen === undefined ? [] : ["--listen", listen]),
+  ...(allowAnyAddress ? ["--allow-any-address"] : []),
+  ...(webhooks === undefined ? [] : ["--webhooks", webhooks]),
+];
 
-/** Runs the host without a TUI until it is told to stop. A second signal ends the process at once. */
-export async function serve(config: ResolvedNoesisConfig, options: ServeOptions): Promise<void> {
+/**
+ * Runs the host without a TUI until it is told to stop. A second signal ends the process at once. The
+ * configured listeners are used where `options` names no other, and `off` there leaves one out.
+ */
+export async function serve(config: ResolvedNoesisConfig, options: ServerListeners): Promise<void> {
   if (!serversAreSupported) throw new Error("noesis serve needs Unix sockets and can't run on Windows.");
   const { home } = config;
-  const listen = options.listen ?? config.server.listen;
+  const addressOf = (given: string | undefined, configured: string | undefined): string | undefined =>
+    given === "off" ? undefined : (given ?? configured);
+  const listen = addressOf(options.listen, config.server.listen);
   const network =
-    listen === undefined ? undefined : await resolveListenAddress(listen, options.allowAnyAddress);
-  const webhooksAt = options.webhooks ?? config.webhooks.listen;
+    listen === undefined ? undefined : await resolveListenAddress(listen, options.allowAnyAddress ?? false);
+  const webhooksAt = addressOf(options.webhooks, config.webhooks.listen);
   // Any address will do, because every request has to be signed.
   const webhookAddress = webhooksAt === undefined ? undefined : await resolveListenAddress(webhooksAt, true);
   if (await serverStatus(home)) {
     process.exitCode = HOME_IN_USE_EXIT_CODE;
     console.error(
-      `A Noesis server is already running for ${home}. \`noesis server stop\` stops it, for example to start it with other options.`,
+      `A Noesis server is already running for ${home}. \`noesis server restart\` starts it again, also with other options.`,
     );
     return;
   }
@@ -171,10 +188,10 @@ export async function serve(config: ResolvedNoesisConfig, options: ServeOptions)
   // It outlives the terminal it was started from, so it must not keep that terminal's directory busy.
   process.chdir(home);
   let host: Awaited<ReturnType<typeof createApplicationHost>>;
-  let webhooksUrl: string | undefined;
+  let current: ServerProcess | undefined;
   try {
     // The host takes ownership of the home first, so from here on no other server can be live.
-    host = await createApplicationHost(config, { webhooksUrl: () => webhooksUrl });
+    host = await createApplicationHost(config, { server: () => current });
   } catch (cause) {
     if (!(cause instanceof Error && "code" in cause && cause.code === "home-in-use")) throw cause;
     process.exitCode = HOME_IN_USE_EXIT_CODE;
@@ -190,16 +207,23 @@ export async function serve(config: ResolvedNoesisConfig, options: ServeOptions)
     if (devices) servers.push(devices);
     const webhooks = webhookAddress && (await listenForWebhooks(host.webhooks, webhookAddress, log));
     if (webhooks) servers.push(webhooks);
-    webhooksUrl = webhooks?.url;
-    const status = (): ServerStatus =>
-      createConditionalObject({ pid: process.pid, version: NOESIS_VERSION, startedAt })
-        .addOptional(devices ? { url: devices.url } : undefined)
-        .addOptional(webhooksUrl === undefined ? undefined : { webhooksUrl })
-        .finish();
     const socketPath = serverSocketPath(home);
+    const status: ServerStatus = createConditionalObject({
+      pid: process.pid,
+      version: NOESIS_VERSION,
+      startedAt,
+    })
+      .addOptional(devices ? { url: devices.url } : undefined)
+      .addOptional(webhooks ? { webhooksUrl: webhooks.url } : undefined)
+      .addOptional(listenerOptions(options).length > 0 ? { startedWith: options } : undefined)
+      .finish();
+    current = { ...status, socket: socketPath, log: serverLogPath(home) };
     // Last, because terminals take the server as started once its socket answers.
     servers.push(
-      await listenForClients(host, socketPath, log, { status, stop: () => stopped.resolve("request") }),
+      await listenForClients(host, socketPath, log, {
+        status: () => status,
+        stop: () => stopped.resolve("request"),
+      }),
     );
     log("Serving");
     console.log(

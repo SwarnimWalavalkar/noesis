@@ -26,7 +26,7 @@ import { runSlashCommand, steerFeedback } from "./commands.ts";
 import { routeSubmission } from "./submission-routing.ts";
 import { createEscapeRouting } from "./escape-routing.ts";
 import { createExclusiveCommandBarrier, type ExclusiveCommandBarrier } from "./exclusive-command-barrier.ts";
-import { createExternalEditorAction } from "./external-editor-action.ts";
+import { createExternalEditorAction, createFileEditor } from "./external-editor-action.ts";
 import { createComposer, createComposerSlot } from "./composer.ts";
 import { createAttachmentPreview } from "./attachment-preview.ts";
 import { readAttachmentPath, readClipboardAttachment } from "./attachment-input.ts";
@@ -35,8 +35,7 @@ import { boundedInspectorText, TUI_TIMINGS, type ShutdownSettlement } from "./li
 import { createTuiInspectorOrchestration } from "./inspector-orchestration.ts";
 import { createContextInspector } from "./context-inspector.ts";
 import { createTuiLearningOrchestration } from "./learning.ts";
-import { waitingActionsNotice } from "./action-approval.ts";
-import { unattendedNotices } from "./triggers.ts";
+import { oneLine, unattendedNotices, waitingActionsNotice } from "./triggers.ts";
 import { createTuiInteractionOrchestration } from "./interaction-orchestration.ts";
 import { createTuiMcpOrchestration } from "./mcp.ts";
 import { createOptimisticPromptEcho } from "./optimistic-prompt.ts";
@@ -74,6 +73,8 @@ const isSameMessage = (left: SubmitCommand, right: SubmitCommand): boolean =>
   left.text === right.text &&
   (left.attachments?.length ?? 0) === (right.attachments?.length ?? 0) &&
   (left.attachments ?? []).every((attachment, index) => attachment === right.attachments?.[index]);
+/** Commands that only show another session. */
+const LEAVING_COMMANDS: ReadonlySet<string> = new Set(["back", "resume", "triggers"]);
 const stopVisibleInteraction = (turnId?: string): InteractionCommand =>
   turnId ? { type: "interrupt", turnId } : { type: "pause-queue" };
 export async function startNoesisTui(
@@ -195,6 +196,15 @@ export async function startNoesisTui(
     currentTrailId: () => view.state.trailId,
     directory: options.directory,
     openUrl: options.openUrl,
+    // Only a terminal on the server's own machine can start it, and only there are its files.
+    editFile:
+      !options.attached || options.server?.start
+        ? createFileEditor({
+            tui,
+            isActive: () => phase === "main",
+            configuredCommand: options.externalEditorCommand,
+          })
+        : undefined,
   });
   const interactions = createTuiInteractionOrchestration(
     createConditionalObject({
@@ -218,11 +228,24 @@ export async function startNoesisTui(
     unattended = state;
     tui.requestRender();
   });
+  /** The trigger whose session is visible, and the last visible session that was not a trigger's. */
+  let visibleTrigger: string | undefined;
+  let ownSessionId: string | undefined;
   const attentionView = createAttentionView(colorEnabled, () => {
-    const actions = waitingActionsNotice(interactions.waitingActions(), view.state.trailId);
+    const waiting = interactions.waitingActions();
+    const actions = waitingActionsNotice(waiting, view.state.trailId);
+    const wayBack = ownSessionId ? "/back returns to your conversation" : "/resume opens another session";
     return [
+      ...(visibleTrigger === undefined
+        ? []
+        : [
+            {
+              tone: "info" as const,
+              text: `This is the session of trigger ${oneLine(visibleTrigger)} · ${wayBack}`,
+            },
+          ]),
       ...(actions === undefined ? [] : [{ tone: "attention" as const, text: actions }]),
-      ...unattendedNotices(unattended),
+      ...unattendedNotices(unattended, new Set(waiting.map(({ sessionId }) => sessionId))),
     ];
   });
   let phase: "picker" | "main" | "stopped" = session.mode === "pick" ? "picker" : "main";
@@ -579,6 +602,8 @@ export async function startNoesisTui(
    */
   const showSession = (session: SessionView): void => {
     const sessionId = session.trail.trailId;
+    visibleTrigger = session.trail.trigger?.name;
+    if (visibleTrigger === undefined) ownSessionId = sessionId;
     stopFollowingSession();
     resetStreamed();
     activeTurnToken = undefined;
@@ -629,6 +654,16 @@ export async function startNoesisTui(
         .addOptional(options.directory ? { directory: options.directory } : undefined)
         .finish(),
     );
+  /** The session the user left for a trigger's. An empty one was discarded, and a new one takes its place. */
+  const reopenOwnSession = async (): Promise<TrailState | undefined> => {
+    if (ownSessionId === undefined) return undefined;
+    try {
+      return await runtime.resumeTrail(ownSessionId);
+    } catch (cause) {
+      if (!hasErrorCode(cause, "not-found")) throw cause;
+      return await startSession();
+    }
+  };
   /**
    * Opens a new session in place of one that no longer exists: another client deleted it, or it was
    * still empty when the server stopped. The draft in the composer stays.
@@ -934,7 +969,10 @@ export async function startNoesisTui(
         tui.requestRender();
         return;
       }
-      if (view.state.interaction.phase !== "idle" && route.kind === "exclusive") {
+      // A trigger's turn goes on without this terminal, so its session can be left at any time.
+      const onlyLeaves =
+        visibleTrigger !== undefined && LEAVING_COMMANDS.has(route.kind === "exclusive" ? route.name : "");
+      if (view.state.interaction.phase !== "idle" && route.kind === "exclusive" && !onlyLeaves) {
         notify("Finish or stop the turn (esc) before changing sessions.");
         return;
       }
@@ -970,6 +1008,7 @@ export async function startNoesisTui(
             ensureProviderAuthenticated: selection.ensureProviderAuthenticated,
             selectSession: selection.selectSession,
             openTriggers: selection.openTriggers,
+            reopenOwnSession,
           } as const)
             .addOptional(options.version ? { version: options.version } : undefined)
             .finish(),

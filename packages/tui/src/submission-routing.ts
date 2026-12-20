@@ -58,7 +58,7 @@ const COMMANDS: readonly CommandDefinition[] = [
     scope: "resulting-session",
     arguments: true,
   })),
-  ...["resume", "triggers", "fork"].map((name): CommandDefinition => ({
+  ...["resume", "back", "triggers", "fork"].map((name): CommandDefinition => ({
     name,
     kind: "exclusive",
     scope: "resulting-session",

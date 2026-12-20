@@ -10,7 +10,9 @@ import type {
   ClientPortStream,
   NoesisClientPort,
 } from "@noesis/protocol";
+import { MAX_TRIGGER_RUNS } from "@noesis/protocol";
 import { z } from "zod";
+import { MAX_DESCRIPTION_CHARACTERS, TriggerNotifySchema } from "./trigger-files.ts";
 
 /** A call to the client port whose arguments were checked and that has not started yet. */
 export type ServerCall =
@@ -96,7 +98,7 @@ const requestAnswer = z.discriminatedUnion("kind", [
   z.strictObject({
     kind: z.literal("action"),
     result: z.union([
-      z.strictObject({ action: z.literal("approve") }),
+      z.strictObject({ action: z.literal("approve"), keepRule: z.literal(true).exactOptional() }),
       z.strictObject({ action: z.literal("deny"), reason: z.string().max(2_000).exactOptional() }),
     ]),
   }),
@@ -120,6 +122,12 @@ const mcpMutation = z.discriminatedUnion("type", [
 const signInTarget = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("provider"), providerId: id, requestId: id.exactOptional() }),
   z.strictObject({ kind: z.literal("mcp"), sessionId: id, ...mcpServer }),
+]);
+
+const triggerChange = z.union([
+  z.strictObject({ name: id }),
+  z.strictObject({ description: z.string().max(MAX_DESCRIPTION_CHARACTERS) }),
+  z.strictObject({ notify: TriggerNotifySchema }),
 ]);
 
 const binding = { capabilityId: id, expectedBindingRevision: z.number().int() };
@@ -208,6 +216,7 @@ export function createServerRoutes(port: NoesisClientPort) {
     listRequests: request(port.listRequests, none),
     followRequests: stream(port.followRequests, z.tuple([id.optional()])),
     answerRequest: request(port.answerRequest, z.tuple([id, requestAnswer, id.optional()])),
+    proposeReviewRule: request(port.proposeReviewRule, oneId),
     readSubAgents: request(port.readSubAgents, oneId),
     inspectSubAgent: request(port.inspectSubAgent, z.tuple([id, id, id.optional()])),
     getSubAgentTranscript: request(port.getSubAgentTranscript, z.tuple([id, id, id.optional()])),
@@ -215,10 +224,17 @@ export function createServerRoutes(port: NoesisClientPort) {
       (send, sessionId, after?: number) => port.followSubAgents(sessionId, send, after),
       z.tuple([id, sequence.optional()]),
     ),
+    readServerState: request(port.readServerState, none),
     listTriggers: request(port.listTriggers, none),
+    listTriggerRuns: request(
+      port.listTriggerRuns,
+      z.tuple([id, z.number().int().positive().max(MAX_TRIGGER_RUNS).optional()]),
+    ),
+    updateTrigger: request(port.updateTrigger, z.tuple([id, triggerChange])),
+    checkTrigger: request(port.checkTrigger, oneId),
     setTriggerEnabled: request(port.setTriggerEnabled, z.tuple([id, z.boolean()])),
     runTrigger: request(port.runTrigger, oneId),
-    markTriggerRead: request(port.markTriggerRead, oneId),
+    markTriggerRead: request(port.markTriggerRead, z.tuple([id.optional(), sequence.optional()])),
     pauseUnattended: request(port.pauseUnattended, none),
     resumeUnattended: request(port.resumeUnattended, none),
     followUnattended: stream(port.followUnattended, none),

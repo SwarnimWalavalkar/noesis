@@ -27,6 +27,52 @@ export interface ServerStatus {
   readonly url?: string;
   /** Where webhooks arrive, when it listens for them. */
   readonly webhooksUrl?: string;
+  /** The listeners it was told to use instead of the configured ones, so that a restart keeps them. */
+  readonly startedWith?: ServerListeners;
+}
+
+/** `HOST:PORT` or `off` for each kind of listener. */
+export interface ServerListeners {
+  readonly listen?: string;
+  readonly allowAnyAddress?: boolean;
+  readonly webhooks?: string;
+}
+
+/** The process behind a port, as far as it is a server. */
+export interface ServerProcess extends ServerStatus {
+  readonly socket: string;
+  readonly log: string;
+}
+
+/** What a server does now. */
+export interface ServerState {
+  readonly home: string;
+  readonly process: ServerProcess;
+  /** Terminals and other programs that follow it. */
+  readonly clients: number;
+  /** Sessions in memory. */
+  readonly sessions: number;
+  readonly running: readonly {
+    readonly sessionId: string;
+    readonly title: string;
+    /** `agent` for a turn that another agent's message started. */
+    readonly startedBy: "person" | "trigger" | "agent";
+    readonly trigger?: string;
+    readonly since: string;
+  }[];
+  /** Runs of triggers that wait for their turn. */
+  readonly queued: number;
+  readonly paused?: { readonly reason: string; readonly at: string };
+  /** What work that nobody started by hand spent in the last hour, and when it is paused. */
+  readonly spending: {
+    readonly dollars: number;
+    readonly maxDollars: number;
+    /** Only of models without a known price. */
+    readonly tokens: number;
+    readonly maxTokens: number;
+  };
+  /** Actions that wait for the user. */
+  readonly approvals: number;
 }
 
 /**

@@ -9,6 +9,7 @@ import { connectToServer } from "@noesis/client";
 import type { SessionFrame } from "@noesis/protocol";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { stopServer } from "../src/serve.ts";
+import { createServerService, serviceUnit } from "../src/server-service.ts";
 import { serverSocketPath } from "../src/server.ts";
 
 const repositoryRoot = resolve(import.meta.dirname, "../../..");
@@ -156,6 +157,135 @@ describe.skipIf(process.platform === "win32")("noesis serve", () => {
     expect(existsSync(serverSocketPath(home))).toBe(false);
   }, 90_000);
 
+  test("the server starts, tells what it does, starts again with its listeners, and stops", async () => {
+    const home = await realpath(await mkdtemp(join(tmpdir(), "noesis-serve-")));
+    homes.push(home);
+    const server = async (...args: string[]) => await runNoesis(["server", ...args], home, home).ended();
+    expect(await server("status")).toMatchObject({
+      code: 1,
+      output: expect.stringContaining("`noesis server start` starts one"),
+    });
+    const started = await server("start", "--webhooks", "127.0.0.1:0");
+    expect(started).toMatchObject({ code: 0, output: expect.stringContaining(`is serving ${home}`) });
+    expect(await server("start")).toMatchObject({
+      code: 0,
+      output: expect.stringContaining("The server already runs."),
+    });
+
+    // A check goes the whole way of a delivery, and starts nothing.
+    const triggers = async (args: readonly string[], input?: string) =>
+      await runNoesis(["triggers", ...args], home, home, input).ended();
+    await writeFile(
+      join(home, "triggers", "deploy.md"),
+      "---\nsource: webhook\nscheme: github\nsecret: deploy\n---\nSay what was deployed.\n",
+    );
+    expect(await triggers(["check", "deploy"])).toMatchObject({
+      code: 1,
+      output: expect.stringContaining("noesis triggers secret deploy"),
+    });
+    expect(await triggers(["secret", "deploy"], "a-long-enough-secret")).toMatchObject({ code: 0 });
+    expect(await triggers(["check", "deploy"])).toMatchObject({
+      code: 0,
+      output: expect.stringContaining("A signed test delivery arrived"),
+    });
+    expect(await triggers(["runs", "deploy"])).toMatchObject({
+      code: 0,
+      output: "deploy has not run yet.\n",
+    });
+
+    const held = runNoesis(["run", "Hold on."], home, home);
+    const status = async () => {
+      const { output } = await server("status", "--json");
+      const facts: unknown = JSON.parse(output);
+      return { facts, pid: /"pid": (\d+)/u.exec(output)?.[1] };
+    };
+    const before = await vi.waitFor(
+      async () => {
+        const { facts, pid } = await status();
+        expect(facts).toMatchObject({
+          running: true,
+          home,
+          installed: false,
+          webhooksUrl: expect.stringMatching(/^http:\/\/127\.0\.0\.1:\d+$/u),
+          turns: [{ startedBy: "person" }],
+          queued: 0,
+          paused: null,
+          spending: { dollars: 0 },
+          approvals: 0,
+          log: join(home, "logs", "server.log"),
+        });
+        return pid;
+      },
+      { timeout: 25_000 },
+    );
+
+    const restarted = await server("restart");
+    expect(restarted).toMatchObject({ code: 0, output: expect.stringContaining("1 turn is running") });
+    expect(await held.ended()).not.toMatchObject({ code: 0 });
+    const after = await status();
+    expect(after.facts).toMatchObject({ running: true, turns: [], webhooksUrl: expect.any(String) });
+    expect(after.pid).not.toBe(before);
+    expect((await server("logs", "-n", "1")).output).toMatch(/^\S+ \[\d+\] Serving\n$/u);
+
+    expect(await server("stop")).toMatchObject({ code: 0 });
+    expect(await server("status", "--json")).toMatchObject({
+      code: 1,
+      output: expect.stringContaining('"running": false'),
+    });
+  }, 90_000);
+
+  test("an installed server is started by the system, and one that was told to stop stays stopped", async () => {
+    const definition = {
+      home: "/Users/me/No & esis",
+      userHome: "/Users/me",
+      command: ["/opt/node/bin/node", "/opt/noesis/cli.js"],
+      path: "/opt/node/bin:/usr/bin",
+    };
+    const launchd = serviceUnit({ ...definition, platform: "darwin" });
+    expect(launchd?.name).toMatch(/^ai\.noesis\.server\.[0-9a-f]{8}$/u);
+    expect(launchd?.directory).toBe("/Users/me/Library/LaunchAgents");
+    for (const part of [
+      "<string>/opt/node/bin/node</string>\n    <string>/opt/noesis/cli.js</string>\n    <string>serve</string>\n    <string>--home</string>\n    <string>/Users/me/No &amp; esis</string>",
+      "<key>RunAtLoad</key>\n  <true/>",
+      "<key>SuccessfulExit</key>\n    <false/>",
+      "<string>/Users/me/No &amp; esis/logs/server.log</string>",
+    ])
+      expect(launchd?.text).toContain(part);
+    expect(serviceUnit({ ...definition, home: "/Users/me/.noesis", platform: "darwin" })?.file).toBe(
+      "ai.noesis.server.plist",
+    );
+    const systemd = serviceUnit({ ...definition, home: "/Users/me/.noesis", platform: "linux" });
+    expect(systemd?.file).toBe("noesis.service");
+    for (const part of [
+      'ExecStart="/opt/node/bin/node" "/opt/noesis/cli.js" "serve" "--home" "/Users/me/.noesis"\n',
+      "Restart=on-failure\n",
+      "StandardOutput=append:/Users/me/.noesis/logs/server.log\n",
+      "WantedBy=default.target\n",
+    ])
+      expect(systemd?.text).toContain(part);
+    expect(serviceUnit({ ...definition, platform: "win32" })).toBeUndefined();
+
+    const home = await mkdtemp(join(tmpdir(), "noesis-serve-"));
+    homes.push(home);
+    const calls: string[] = [];
+    const service = createServerService(home, {
+      platform: "darwin",
+      directory: join(home, "agents"),
+      userId: 501,
+      run: async (command, args) => {
+        calls.push([command, ...args.slice(0, 2)].join(" "));
+        return { ok: true, output: "" };
+      },
+    });
+    expect(await service.isInstalled()).toBe(false);
+    await service.install();
+    expect(await service.isCurrent()).toBe(true);
+    expect(calls).toContain("launchctl bootstrap gui/501");
+    expect(await service.uninstall()).toBe(true);
+    expect(await service.isInstalled()).toBe(false);
+    expect(await service.uninstall()).toBe(false);
+  });
+
   test("a run that can no longer finish says so, and reading the home leaves a running turn alone", async () => {
     const home = await realpath(await mkdtemp(join(tmpdir(), "noesis-serve-")));
     homes.push(home);
@@ -197,7 +327,7 @@ describe.skipIf(process.platform === "win32")("noesis serve", () => {
     );
     connection.close();
     const status = await run(["server", "status"]).ended();
-    process.kill(Number(/Process: (\d+)/u.exec(status.output)?.[1]), "SIGKILL");
+    process.kill(Number(/Process: +(\d+)/u.exec(status.output)?.[1]), "SIGKILL");
     await expect(cut.ended()).resolves.toMatchObject({
       code: 1,
       output: expect.stringContaining("Lost the Noesis server."),
