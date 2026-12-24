@@ -33,6 +33,7 @@ Noesis preserves instruction levels:
 - Prior user and assistant messages keep their original roles.
 - Visible messages from failed and aborted turns remain available with an explicit unfinished-turn label. Their unresolved delivery records are safety evidence, not queued prompts.
 - The current request remains a user message.
+- A turn that goes on after a restart has the same messages as one that never stopped. Only when more than an hour passed does the model get one sentence that says so, because files and facts may have changed.
 - Tool results and recalled material are evidence, not new instructions.
 
 Conversation history never enters the system prompt. The turn trace records the exact bounded messages the model received, with source references and content digests.

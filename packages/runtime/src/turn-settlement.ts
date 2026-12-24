@@ -1,5 +1,5 @@
 import { createConditionalObject, type ComposerAttachment } from "@noesis/domain";
-import type { FrozenTurnPlan } from "@noesis/agent-types";
+import { isAgentRunNotResumable, type FrozenTurnPlan } from "@noesis/agent-types";
 import type { EvidenceRef, ProjectRef } from "@noesis/domain";
 import type { NoesisWorkspaceStore } from "@noesis/workspace";
 import type { CapabilityCoordinator } from "./capability-coordinator.ts";
@@ -18,6 +18,8 @@ export interface TurnSettlementRequest {
   readonly inputOrigin?: TurnInputOrigin;
   readonly occurredAt: string;
   readonly plan: FrozenTurnPlan;
+  /** Another process admitted the turn and recorded its input. */
+  readonly continued?: boolean;
   readonly execute: () => Promise<TurnResult>;
 }
 export interface TurnSettlement {
@@ -46,36 +48,44 @@ export function createTurnSettlement(options: TurnSettlementOptions): TurnSettle
   const now = options.now ?? (() => new Date().toISOString());
   const run = async (request: TurnSettlementRequest): Promise<TurnSettlementResult> => {
     // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
-    const userRef = await options.workspace.operational.messages.put(
-      Object.freeze({
-        messageId: `${request.turnId}:user`,
-        sessionId: request.sessionId,
-        role: "user" as const,
-        content: request.input,
-        sensitivity: "normal" as const,
-        createdAt: request.occurredAt,
-        metadata: Object.freeze(
-          createConditionalObject({
-            turnId: request.turnId,
-          } as const)
-            .addOptional(request.attachments?.length ? { attachments: request.attachments } : undefined)
-            .addOptional(request.sourceIntentId ? { sourceIntentId: request.sourceIntentId } : undefined)
-            .addOptional(request.inputOrigin ? { origin: request.inputOrigin.kind } : undefined)
-            .addOptional(
-              request.inputOrigin?.kind === "collaboration"
-                ? { mailboxMessageIds: [...request.inputOrigin.mailboxMessageIds] }
-                : undefined,
-            )
-            .add({
-              frozenTurnPlanId: request.plan.planId,
-              frozenTurnPlanDigest: request.plan.canonicalDigest,
+    const admit = async () =>
+      await options.workspace.operational.messages.put(
+        Object.freeze({
+          messageId: `${request.turnId}:user`,
+          sessionId: request.sessionId,
+          role: "user" as const,
+          content: request.input,
+          sensitivity: "normal" as const,
+          createdAt: request.occurredAt,
+          metadata: Object.freeze(
+            createConditionalObject({
+              turnId: request.turnId,
             } as const)
-            .finish(),
-        ),
-        timelineSequence: 0,
-      }),
-    );
-    if (options.coordinator && request.inputOrigin === undefined) {
+              .addOptional(request.attachments?.length ? { attachments: request.attachments } : undefined)
+              .addOptional(request.sourceIntentId ? { sourceIntentId: request.sourceIntentId } : undefined)
+              .addOptional(request.inputOrigin ? { origin: request.inputOrigin.kind } : undefined)
+              .addOptional(
+                request.inputOrigin?.kind === "collaboration"
+                  ? { mailboxMessageIds: [...request.inputOrigin.mailboxMessageIds] }
+                  : undefined,
+              )
+              .add({
+                frozenTurnPlanId: request.plan.planId,
+                frozenTurnPlanDigest: request.plan.canonicalDigest,
+              } as const)
+              .finish(),
+          ),
+          timelineSequence: 0,
+        }),
+      );
+    const userRef = request.continued
+      ? Object.freeze({
+          kind: "database_row" as const,
+          table: "messages" as const,
+          rowId: `${request.turnId}:user`,
+        })
+      : await admit();
+    if (options.coordinator && request.inputOrigin === undefined && !request.continued) {
       // This user message is the reaction to the session's previous turn, so that turn's
       // reflection no longer needs to wait for the session to go idle.
       try {
@@ -295,6 +305,8 @@ export function createTurnSettlement(options: TurnSettlementOptions): TurnSettle
     try {
       result = await request.execute();
     } catch (error) {
+      // It ends like any turn that a restart cut off, which has no outcome of its own.
+      if (isAgentRunNotResumable(error)) throw error;
       await record("failed", error instanceof Error ? error.message : String(error));
       throw error;
     }

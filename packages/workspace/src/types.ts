@@ -531,12 +531,48 @@ export interface OperationalRepositories {
         }
       | undefined
     >;
+    /** Ends a running turn that cannot go on after its process died, and what it left open. */
+    readonly interrupt: (request: {
+      readonly turnId: string;
+      readonly sessionId: string;
+      readonly interruptedAt: string;
+    }) => Promise<void>;
+    /** Also deletes the turn's journal. */
     readonly settle: (request: {
       readonly turnId: string;
       readonly outcomeId: string;
       readonly status: "completed" | "aborted" | "failed";
       readonly settledAt: string;
     }) => Promise<void>;
+  };
+  /** Recovery state of running turns. Its content is opaque here, and it is gone once the turn settles. */
+  readonly runJournals: {
+    readonly open: (journal: {
+      readonly runId: string;
+      readonly header: JsonValue;
+      readonly writes: JsonValue;
+      readonly writtenAt: string;
+    }) => Promise<void>;
+    /** Does nothing for a journal that was deleted. */
+    readonly append: (entry: {
+      readonly runId: string;
+      readonly writes: JsonValue;
+      readonly writtenAt: string;
+    }) => Promise<void>;
+    readonly read: (runId: string) => Promise<
+      | {
+          readonly header: JsonValue;
+          /** When it was last written. */
+          readonly writtenAt: string;
+          readonly entries: readonly JsonValue[];
+        }
+      | undefined
+    >;
+    /** Counts one more attempt to go on, and returns how many there were. */
+    readonly countResume: (runId: string) => Promise<number>;
+    readonly delete: (runId: string) => Promise<void>;
+    /** The running foreground turns with a journal, oldest first. */
+    readonly listTurns: () => Promise<readonly { readonly turnId: string; readonly sessionId: string }[]>;
   };
   readonly sessions: {
     readonly get: (sessionId: string) => Promise<SessionRecord | undefined>;
@@ -714,6 +750,8 @@ export interface OperationalRepositories {
     }) => Promise<UserIntentRecord | undefined>;
     readonly recoverDispatching: (request: {
       readonly sessionId: string;
+      /** A turn that goes on. What it took from the queue stays its own. */
+      readonly continuedTurnId?: string;
       readonly recoveredAt: string;
     }) => Promise<{
       readonly released: number;
@@ -734,11 +772,13 @@ export interface OperationalRepositories {
     /** Records what became of a flagged action. The first decision stays. */
     readonly decide: (reviewId: string, decision: ActionReviewDecision) => Promise<void>;
     readonly listForSession: (sessionId: string) => Promise<readonly ActionReviewRecord[]>;
+    /** The latest review of one call. */
+    readonly findForCall: (callId: string) => Promise<ActionReviewRecord | undefined>;
     /** What the user denied last in a session, newest first, with the reasons they gave. */
     readonly listDenied: (sessionId: string, limit: number) => Promise<readonly ActionReviewRecord[]>;
     /** Deletes the reviews that are past their time. */
     readonly deleteExpired: (now: string) => Promise<void>;
-    /** Cancels every flagged action that still waits. Its turn ended with the process that ran it. */
+    /** Cancels the flagged actions whose turn ended with the process that ran it. */
     readonly cancelWaiting: (cancelledAt: string) => Promise<void>;
   };
   readonly triggers: {
@@ -1093,6 +1133,8 @@ export interface NoesisWorkspaceStore extends WorkspaceStore {
   ) => Promise<FileRevisionRef>;
   readonly inspectIntegrity: () => Promise<IntegrityReport>;
   readonly backup: (backupRoot: string) => Promise<BackupReport>;
+  /** From now on nothing is recorded, as if the process had died. Reads and `close` still work. */
+  readonly freeze: () => void;
   readonly close: () => void;
   readonly unsafeDatabasePathForTesting: string;
   readonly getArtifactMetadata: (artifactId: string) => Promise<ArtifactFileRef | undefined>;

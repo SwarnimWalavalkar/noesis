@@ -11,6 +11,29 @@ function messageText(message) {
     .join("");
 }
 
+const toolResults = ({ content }) =>
+  Array.isArray(content) ? content.filter(({ type }) => type === "tool_result") : [];
+
+/** What Noesis itself tells the model after a restart is not what the user asked. */
+const lastUserMessage = (messages) =>
+  messages.findLast(
+    (message) =>
+      message?.role === "user" &&
+      toolResults(message).length === 0 &&
+      !messageText(message).startsWith("[Message from Noesis"),
+  );
+
+/** A prompt that starts with "Call " names tool calls as JSON, which the model makes one after another. */
+function nextToolCall(body) {
+  const messages = Array.isArray(body?.messages) ? body.messages : [];
+  const prompt = lastUserMessage(messages);
+  const text = messageText(prompt);
+  if (!text.startsWith("Call ")) return undefined;
+  const made = messages.slice(messages.indexOf(prompt)).flatMap(toolResults).length;
+  const call = JSON.parse(text.slice("Call ".length))[made];
+  return call && { id: `call_${String(made)}`, name: call[0], input: call[1] };
+}
+
 function completionText(body) {
   const messages = Array.isArray(body?.messages) ? body.messages : [];
   const system = [
@@ -28,7 +51,7 @@ function completionText(body) {
       decision: "no_change",
       reason: "The controlled Pi provider found no durable change.",
     });
-  const lastUser = [...messages].reverse().find((message) => message?.role === "user");
+  const lastUser = lastUserMessage(messages);
   return `Controlled Pi completion for: ${messageText(lastUser)}`;
 }
 
@@ -50,7 +73,8 @@ globalThis.fetch = async (input, init) => {
     });
   const id = `controlled-${Date.now()}`;
   const model = typeof body.model === "string" ? body.model : "anthropic/claude-sonnet-4.5";
-  const textChunks = text.match(/[\s\S]{1,120}/gu) ?? [text];
+  const toolCall = anthropicMessages ? nextToolCall(body) : undefined;
+  const textChunks = toolCall ? [] : (text.match(/[\s\S]{1,120}/gu) ?? [text]);
   const payloads = anthropicMessages
     ? [
         `event: message_start\ndata: ${JSON.stringify({
@@ -69,7 +93,9 @@ globalThis.fetch = async (input, init) => {
         `event: content_block_start\ndata: ${JSON.stringify({
           type: "content_block_start",
           index: 0,
-          content_block: { type: "text", text: "" },
+          content_block: toolCall
+            ? { type: "tool_use", id: toolCall.id, name: toolCall.name, input: {} }
+            : { type: "text", text: "" },
         })}\n\n`,
         ...textChunks.map(
           (content) =>
@@ -79,13 +105,22 @@ globalThis.fetch = async (input, init) => {
               delta: { type: "text_delta", text: content },
             })}\n\n`,
         ),
+        ...(toolCall
+          ? [
+              `event: content_block_delta\ndata: ${JSON.stringify({
+                type: "content_block_delta",
+                index: 0,
+                delta: { type: "input_json_delta", partial_json: JSON.stringify(toolCall.input) },
+              })}\n\n`,
+            ]
+          : []),
         `event: content_block_stop\ndata: ${JSON.stringify({
           type: "content_block_stop",
           index: 0,
         })}\n\n`,
         `event: message_delta\ndata: ${JSON.stringify({
           type: "message_delta",
-          delta: { stop_reason: "end_turn", stop_sequence: null },
+          delta: { stop_reason: toolCall ? "tool_use" : "end_turn", stop_sequence: null },
           usage: { output_tokens: 16 },
         })}\n\n`,
         `event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`,

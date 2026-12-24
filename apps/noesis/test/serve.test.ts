@@ -103,6 +103,46 @@ describe.skipIf(process.platform === "win32")("noesis serve", () => {
     expect(await readFile(log, "utf8")).toMatch(/Stopping on SIGTERM\n.*Stopped\n$/u);
   }, 90_000);
 
+  test("a turn whose server was killed during a tool call completes at the next start, with every effect once", async () => {
+    const home = await realpath(await mkdtemp(join(tmpdir(), "noesis-serve-")));
+    homes.push(home);
+    const log = join(home, "effects");
+    const effects = async (): Promise<string> => await readFile(log, "utf8").catch(() => "");
+    const calls = [
+      ["shell", { command: `echo one >> ${log}` }],
+      ["shell", { command: `echo two >> ${log}; sleep 3` }],
+      ["shell", { command: `echo three >> ${log}` }],
+    ];
+    const killed = runNoesis(["serve"], home);
+    await killed.serves();
+    const first = await connectToServer(serverSocketPath(home));
+    const { trailId } = (await first?.port.startTrail({ title: "Killed" })) ?? { trailId: "" };
+    await first?.port.interact(trailId, { type: "submit", text: `Call ${JSON.stringify(calls)}` });
+    await vi.waitFor(async () => expect(await effects()).toBe("one\ntwo\n"), { timeout: 25_000 });
+    killed.child.kill("SIGKILL");
+    await killed.ended();
+    first?.close();
+
+    const server = runNoesis(["serve"], home);
+    await server.serves();
+    const connection = await connectToServer(serverSocketPath(home));
+    await vi.waitFor(
+      async () => expect((await connection?.port.inspectInteraction(trailId))?.phase).toBe("idle"),
+      { timeout: 25_000 },
+    );
+    expect(await effects()).toBe("one\ntwo\nthree\n");
+    const transcript = (await connection?.port.readSession(trailId))?.transcript ?? [];
+    expect(
+      transcript.map((entry) =>
+        entry.kind === "message" ? entry.role : entry.kind === "action" && entry.status,
+      ),
+    ).toEqual(["user", "completed", "ambiguous", "system", "completed", "assistant"]);
+    expect(JSON.stringify(transcript[2])).toContain("not run again");
+    connection?.close();
+    server.child.kill("SIGTERM");
+    await expect(server.ended()).resolves.toMatchObject({ code: 0 });
+  }, 90_000);
+
   test("of two servers started together on a new home one serves and the other says why not", async () => {
     const home = await mkdtemp(join(tmpdir(), "noesis-serve-"));
     homes.push(home);
@@ -225,15 +265,22 @@ describe.skipIf(process.platform === "win32")("noesis serve", () => {
       { timeout: 25_000 },
     );
 
-    const restarted = await server("restart");
-    expect(restarted).toMatchObject({ code: 0, output: expect.stringContaining("1 turn is running") });
+    // The turn waits for its model for good, so it is cut there and asks again.
+    expect(await server("restart", "--now")).toMatchObject({
+      code: 0,
+      output: expect.stringContaining("1 turn goes on when the server starts again."),
+    });
     expect(await held.ended()).not.toMatchObject({ code: 0 });
     const after = await status();
-    expect(after.facts).toMatchObject({ running: true, turns: [], webhooksUrl: expect.any(String) });
+    expect(after.facts).toMatchObject({
+      running: true,
+      turns: [{ startedBy: "person" }],
+      webhooksUrl: expect.any(String),
+    });
     expect(after.pid).not.toBe(before);
     expect((await server("logs", "-n", "1")).output).toMatch(/^\S+ \[\d+\] Serving\n$/u);
 
-    expect(await server("stop")).toMatchObject({ code: 0 });
+    expect(await server("stop", "--now")).toMatchObject({ code: 0 });
     expect(await server("status", "--json")).toMatchObject({
       code: 1,
       output: expect.stringContaining('"running": false'),

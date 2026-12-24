@@ -1989,12 +1989,17 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
     await hanging.promise;
     expect(lost()).toMatchObject([{ finishedAt: "2026-03-02T08:01:01.000Z" }]);
 
-    // A run that a clean stop ended is reported like one that a crash ended.
-    const stopping = restarted.shutdown();
-    release.resolve("Too late.");
-    await stopping;
+    // A run that a stop cut off goes on, and is reported once it is over.
+    await restarted.shutdown();
+    release.resolve("Better late.");
     (await startHost()).followUnattended((next) => (state = next));
-    expect(state.unread).toContainEqual(expect.objectContaining({ trigger: "hang", outcome: "failed" }));
+    await vi.waitFor(
+      () =>
+        expect(state.unread).toContainEqual(
+          expect.objectContaining({ trigger: "hang", outcome: "completed", preview: "Better late." }),
+        ),
+      { timeout: 10_000 },
+    );
   }, 30_000);
 
   test("a message queued behind a client's command runs after that client leaves", async () => {
@@ -2041,4 +2046,131 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
       text: "Heard: Behind the compaction.",
     });
   }, 30_000);
+
+  test("a turn that stops between two steps goes on without the model seeing it, and one the user stopped does not", async () => {
+    const contexts: string[] = [];
+    const server = await startServer(async ({ context, lastUserText }) => {
+      if (lastUserText === "And then?") return "Later.";
+      // Times and measured durations differ between any two turns.
+      contexts.push(
+        JSON.stringify(
+          context.messages.map((message) => [
+            message.role,
+            message.content,
+            message.role === "toolResult" ? message.isError : false,
+          ]),
+        ).replaceAll(/"duration[A-Za-z]*\\*":\s*[\d.]+/gu, ""),
+      );
+      const made = context.messages.filter(({ role }) => role === "toolResult").length;
+      return made < 2
+        ? controlledToolCallResponse(
+            "shell",
+            { command: `sleep 0.3; echo ${String(made)} >> log` },
+            `call-${String(made)}`,
+          )
+        : "Both are done.";
+    });
+    const { root, host, startHost } = server;
+    const run = async (name: string) => {
+      const directory = join(root, name);
+      await mkdir(directory);
+      const { trailId } = await host.startTrail({ title: name, directory });
+      const turn = follow(host, trailId);
+      await host.interact(trailId, { type: "submit", text: "Do both." });
+      return { trailId, turn, log: async () => await readFile(join(directory, "log"), "utf8") };
+    };
+    const whole = await run("whole");
+    await whole.turn.settled();
+    const expected = contexts.splice(0);
+    expect(expected).toHaveLength(3);
+
+    const interrupted = await run("interrupted");
+    await vi.waitFor(() => expect(contexts).toHaveLength(1));
+    const { active } = await host.inspectInteraction(interrupted.trailId);
+    await host.interact(interrupted.trailId, { type: "interrupt", turnId: active?.turnId ?? "" });
+    await interrupted.turn.settled();
+    contexts.splice(0);
+
+    const cut = await run("cut");
+    await vi.waitFor(() => expect(replayable(cut.turn.frames)).toHaveLength(2), { timeout: 10_000 });
+    const waitedFor: string[] = [];
+    expect(
+      await host.drain({ timeoutMs: 10_000, onWaiting: (titles) => void waitedFor.push(...titles) }),
+    ).toBe(1);
+    expect(waitedFor).toEqual(["cut"]);
+    expect(await cut.log()).toBe("0\n");
+    expect(contexts).toHaveLength(1);
+    // Taken, and left for the next start.
+    await host.interact(cut.trailId, { type: "enqueue", text: "And then?" });
+    await host.shutdown();
+
+    const restarted = await startHost();
+    await vi.waitFor(
+      async () => expect((await restarted.inspectInteraction(cut.trailId)).phase).toBe("idle"),
+      { timeout: 10_000 },
+    );
+    expect(await cut.log()).toBe("0\n1\n");
+    expect(contexts).toEqual(expected);
+    const { transcript } = await restarted.readSession(cut.trailId);
+    expect(transcript.map((entry) => (entry.kind === "action" ? entry.status : entry.text))).toEqual([
+      "Do both.",
+      "completed",
+      "Continued after a restart",
+      "completed",
+      "Both are done.",
+      "And then?",
+      "Later.",
+    ]);
+    expect((await restarted.readSession(interrupted.trailId)).transcript).not.toContainEqual(
+      expect.objectContaining({ role: "system" }),
+    );
+    expect(await restarted.debug.workspace.operational.runJournals.listTurns()).toEqual([]);
+  }, 60_000);
+
+  test("an action that waits for approval waits again after a restart, and runs once", async () => {
+    let reviews = 0;
+    const { root, host, startHost } = await startServer(
+      async ({ context }) =>
+        context.messages.at(-1)?.role === "toolResult"
+          ? "Done."
+          : controlledToolCallResponse("shell", { command: "echo ran >> log" }, "once"),
+      {
+        review: () => {
+          reviews += 1;
+          return JSON.stringify({ verdict: "flag", reason: "It writes a log." });
+        },
+      },
+    );
+    const { trailId } = await host.startTrail({ title: "Waits", directory: root });
+    await host.interact(trailId, { type: "submit", text: "Write the log." });
+    const waiting = async (port: NoesisClientPort) =>
+      await vi.waitFor(
+        async () => {
+          const [request] = await port.listRequests();
+          if (request?.kind !== "action") throw new Error("Nothing waits yet");
+          return request;
+        },
+        { timeout: 10_000 },
+      );
+    const before = await waiting(host);
+    // Nothing is lost while it waits, so a stop does not wait for the answer.
+    const onWaiting = vi.fn();
+    expect(await host.drain({ timeoutMs: 10_000, onWaiting })).toBe(1);
+    expect(onWaiting).not.toHaveBeenCalled();
+    await host.shutdown();
+
+    const restarted = await startHost();
+    const after = await waiting(restarted);
+    expect(after).toMatchObject({ sessionId: trailId, turnId: before.turnId, action: before.action });
+    expect(reviews).toBe(1);
+    await expect(stat(join(root, "log"))).rejects.toThrow();
+    await restarted.answerRequest(after.requestId, { kind: "action", result: { action: "approve" } });
+    await vi.waitFor(async () => expect((await restarted.inspectInteraction(trailId)).phase).toBe("idle"), {
+      timeout: 10_000,
+    });
+    expect(await readFile(join(root, "log"), "utf8")).toBe("ran\n");
+    const { transcript } = await restarted.readSession(trailId);
+    expect(transcript.filter(({ kind }) => kind === "action")).toMatchObject([{ status: "completed" }]);
+    expect(transcript.at(-1)).toMatchObject({ text: "Done." });
+  }, 60_000);
 });

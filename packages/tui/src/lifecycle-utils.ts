@@ -1,12 +1,7 @@
 import { safeTerminalText } from "./theme.ts";
 
-export type ShutdownSettlement =
-  | { readonly status: "settled" | "timed-out" }
-  | { readonly status: "rejected"; readonly error: unknown };
-
 export const INSPECTOR_PREVIEW_CHARACTERS = 24_000;
 export const TUI_TIMINGS = Object.freeze({
-  shutdownGraceMs: 250,
   detachGraceMs: 1_000,
   interruptFeedbackMs: 20,
   /** Long enough for one full closing-glyph cycle before cleanup can finish instantly. */

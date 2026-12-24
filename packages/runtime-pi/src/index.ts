@@ -7,7 +7,13 @@ import {
   learnedCapabilitySkillName,
   sha256,
 } from "@noesis/domain";
-import { AgentHarness, TODO_CONTEXT, type AgentLane, type Skill } from "@earendil-works/pi-agent-core";
+import {
+  AgentHarness,
+  TODO_CONTEXT,
+  type AgentLane,
+  type AgentMessage,
+  type Skill,
+} from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, Models, UserMessage } from "@earendil-works/pi-ai";
 import {
   type AgentAssistantMessageBoundary,
@@ -19,6 +25,7 @@ import {
   type AgentRuntimeRequest,
   type AgentRuntimeResult,
   type AgentSteerResult,
+  agentRunNotResumable,
   capabilityFolderIndex,
   type FrozenTurnPlan,
   type NoesisAgentRuntime,
@@ -39,7 +46,7 @@ import {
   FOREGROUND_DIRECT_TOOL_NAMES,
 } from "./broker-tools.ts";
 import {
-  createEphemeralPiSession,
+  createJournaledPiSession,
   NOESIS_PI_COMPACTION_SETTINGS,
   NOESIS_PI_LANE_NAME,
 } from "./session-lifecycle.ts";
@@ -398,8 +405,33 @@ function piToolUpdatePayload(value: unknown): unknown {
       .finish(),
   );
 }
+/** Also part of a run's journal, which only the same version can read. */
+const RUNTIME_NAME = "pi-agent-harness-0.85.0";
+const LONG_ABSENCE_MS = 60 * 60_000;
+/**
+ * Tells the model that time has passed, at the place where the run stopped, when it was long enough for
+ * facts to have changed. After a shorter stop there is nothing the model has to know.
+ */
+function createAbsenceNotice(writtenAt: string, resumedAt: string) {
+  const away = Date.parse(resumedAt) - Date.parse(writtenAt);
+  if (!(away > LONG_ABSENCE_MS)) return undefined;
+  const hours = Math.round(away / LONG_ABSENCE_MS);
+  const passed =
+    hours < 48
+      ? `${String(hours)} ${hours === 1 ? "hour has" : "hours have"}`
+      : `${String(Math.round(hours / 24))} days have`;
+  const notice = priorUserMessage(
+    `[Message from Noesis, not from the user: about ${passed} passed since the last step, so files and facts may have changed.]`,
+    Date.parse(resumedAt),
+  );
+  let position: number | undefined;
+  return async ({ messages }: { readonly messages: AgentMessage[] }) => {
+    position ??= messages.length;
+    return { messages: [...messages.slice(0, position), notice, ...messages.slice(position)] };
+  };
+}
 export interface PiAgentRuntime extends NoesisAgentRuntime {
-  readonly name: "pi-agent-harness-0.85.0";
+  readonly name: typeof RUNTIME_NAME;
 }
 export interface CreatePiAgentRuntimeOptions {
   readonly codeExecution?: PiCodeExecutionAdapter;
@@ -417,8 +449,13 @@ export function createPiAgentRuntime(
     readonly provider: string;
     readonly model: string;
     readonly pendingSteers: PendingPiSteer[];
+    /** Steers that the process before took over but whose delivery nobody recorded. */
+    readonly takenSteers: { readonly text: string; readonly consumed: boolean }[];
+    readonly discardJournal: () => Promise<void>;
+    readonly consumed: () => AgentSteerResult;
     acceptsSteering: boolean;
     hasQueuedSteering: boolean;
+    atSafePoint: boolean;
     harness?: AgentHarness;
     lane?: AgentLane;
     closePiSession?: () => Promise<void>;
@@ -457,6 +494,7 @@ export function createPiAgentRuntime(
       );
   };
   const active = new Map<string, ActivePiExecution>();
+  let holding = false;
   const contextInspections = new Map<string, AgentContextInspection>();
   const run = async (
     request: AgentRuntimeRequest,
@@ -464,24 +502,34 @@ export function createPiAgentRuntime(
     onUsage?: (usage: AgentUsage) => void,
   ): Promise<AgentRuntimeResult> => {
     const plan = verifyFrozenRequest(request);
-    const history = historyForRequest(request, plan);
+    const { resume } = request;
+    // A run that goes on reads the conversation before it from its journal.
+    const history = resume ? [] : historyForRequest(request, plan);
     if (active.has(request.trailId)) throw new Error(`Trail ${request.trailId} is already active`);
-    const execution: ActivePiExecution = {
-      controller: new AbortController(),
-      provider: request.provider,
-      model: request.model,
-      pendingSteers: [],
-      acceptsSteering: false,
-      hasQueuedSteering: false,
-    };
     const now = options.now ?? (() => new Date().toISOString());
-    let nextTimelineSequence = 1;
+    let nextTimelineSequence = resume?.nextTimelineSequence ?? 1;
     const claimTimelineSequence = (): number => {
       const sequence = nextTimelineSequence;
       nextTimelineSequence += 1;
       return sequence;
     };
-    const assistantMessages: AgentAssistantMessageBoundary[] = [];
+    const consumed = (): AgentSteerResult =>
+      Object.freeze({ status: "consumed", timelineSequence: claimTimelineSequence(), consumedAt: now() });
+    const execution: ActivePiExecution = {
+      controller: new AbortController(),
+      provider: request.provider,
+      model: request.model,
+      pendingSteers: [],
+      takenSteers: [],
+      consumed,
+      discardJournal: async () => await request.journal?.discard(),
+      acceptsSteering: false,
+      hasQueuedSteering: false,
+      atSafePoint: false,
+    };
+    const assistantMessages: AgentAssistantMessageBoundary[] = [
+      ...(resume?.delivered.assistantMessages ?? []),
+    ];
     active.set(request.trailId, execution);
     const abortedBeforePrompt = (): AgentRuntimeResult => {
       if (!execution.abortStatusEmitted) {
@@ -638,7 +686,7 @@ export function createPiAgentRuntime(
       const directAliases = preparedCode
         ? createBrokerToolAliases(preparedCode.catalog)
         : new Map<string, string>();
-      const { session, close } = await createEphemeralPiSession();
+      const { session, close, begin, resumed } = createJournaledPiSession(request);
       execution.closePiSession = close;
       if (execution.controller.signal.aborted) return abortedBeforePrompt();
       const executeTool =
@@ -676,7 +724,7 @@ export function createPiAgentRuntime(
         disableModelInvocation: skill.disableModelInvocation,
       }));
       const explicitSkill = resolvePiSkillInvocation(request.prompt, skillSnapshot.skills);
-      if (explicitSkill) {
+      if (explicitSkill && !resume) {
         const actionId = `skill-load:${plan?.turnId ?? request.trailId}:${explicitSkill.name}`;
         emit({
           type: "tool-start",
@@ -706,6 +754,28 @@ export function createPiAgentRuntime(
         : [];
       const skillsSystemPrompt = formatSkillsForNoesisPrompt(piSkills, executeTool !== undefined);
       const completeSystemPrompt = [request.systemPrompt, skillsSystemPrompt].filter(Boolean).join("\n\n");
+      const contract = {
+        runtime: RUNTIME_NAME,
+        model: `${model.provider}/${model.id}`,
+        "thinking level": request.thinkingLevel,
+        "system prompt": sha256(completeSystemPrompt),
+        "tool catalog": preparedCode?.catalog.catalogDigest ?? "",
+        tools: sha256(
+          canonicalJson(
+            agentTools.map((tool) => ({
+              name: tool.name,
+              description: tool.description,
+              parameters: tool.parameters,
+            })),
+          ),
+        ),
+        skills: sha256(canonicalJson(skillSnapshot.skills.map((skill) => [skill.name, skill.contentDigest]))),
+      };
+      const changed = Object.entries(contract).filter(
+        ([part, digest]) => resumed !== undefined && resumed.contract[part] !== digest,
+      );
+      if (changed.length > 0)
+        throw agentRunNotResumable(`these changed: ${changed.map(([part]) => part).join(", ")}`);
       let requestBudgetFailure: Error | undefined;
       const requestModels = createPiRequestGuardedModels(models, () => requestBudgetFailure);
       const { harness } = await AgentHarness.create(
@@ -730,6 +800,24 @@ export function createPiAgentRuntime(
       installPromptCacheKey(harness, cwd, `foreground:${request.trailId}`);
       const lane = await harness.lane(NOESIS_PI_LANE_NAME, TODO_CONTEXT);
       execution.lane = lane;
+      const absenceNotice = resume && createAbsenceNotice(resume.writtenAt, now());
+      const unsubscribeNotice = absenceNotice
+        ? harness.hooks.on("transform_context", absenceNotice)
+        : () => undefined;
+      // Pi calls both before it records that the step begins, so a run that ends here shows no trace of it.
+      const hold = async (): Promise<undefined> => {
+        const { signal } = execution.controller;
+        if (!holding || signal.aborted) return undefined;
+        execution.atSafePoint = true;
+        await new Promise<void>((resolve) => {
+          signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+        return undefined;
+      };
+      const unsubscribeHolds = [
+        harness.hooks.on("before_request", hold),
+        harness.hooks.on("before_tool", hold),
+      ];
       const requestBudget =
         plan?.requestTokenBudget === undefined
           ? undefined
@@ -818,8 +906,29 @@ export function createPiAgentRuntime(
       execution.controller.signal.addEventListener("abort", abortHarness, { once: true });
       if (execution.controller.signal.aborted) await requestHarnessAbort();
       const assistantDeltas = createAssistantDeltaAggregator();
-      let initialUserMessageObserved = false;
+      for (const { text } of assistantMessages) {
+        assistantDeltas.beginMessage();
+        assistantDeltas.push(text);
+      }
+      let initialUserMessageObserved = resume !== undefined;
       let terminalAssistant: AssistantMessage | undefined;
+      const deliverReasoning = (message: AssistantMessage): void => {
+        const reasoning = assistantReasoning(message);
+        if (reasoning.length > 0)
+          emit({
+            type: "reasoning-message",
+            text: reasoning,
+            timelineSequence: claimTimelineSequence(),
+            createdAt: now(),
+          });
+      };
+      const deliverText = (message: AssistantMessage): void => {
+        const text = assistantText(message);
+        if (text.length === 0) return;
+        const boundary = Object.freeze({ text, timelineSequence: claimTimelineSequence(), createdAt: now() });
+        assistantMessages.push(boundary);
+        emit({ type: "assistant-message", ...boundary });
+      };
       const unsubscribers = [
         harness.events.on("queue_update", (event) => {
           execution.hasQueuedSteering = event.queues.some(
@@ -842,57 +951,39 @@ export function createPiAgentRuntime(
           if (event.message.role !== "assistant") return;
           assistantDeltas.beginMessage();
         }),
-        harness.events.on("message_end", (event) => {
-          if (event.message.role === "user") {
+        // Pi says this after its commit, so what is delivered here is always in the journal too.
+        harness.events.on("entry_added", ({ entry }) => {
+          if (entry.type !== "message") return;
+          const { message } = entry;
+          if (message.role === "user") {
             if (!initialUserMessageObserved) {
               initialUserMessageObserved = true;
               return;
             }
-            const text = userMessageText(event.message);
+            const text = userMessageText(message);
             const pendingIndex = execution.pendingSteers.findIndex((receipt) => receipt.text === text);
             if (pendingIndex >= 0) {
               const [receipt] = execution.pendingSteers.splice(pendingIndex, 1);
-              receipt?.resolve(
-                Object.freeze({
-                  status: "consumed",
-                  timelineSequence: claimTimelineSequence(),
-                  consumedAt: now(),
-                }),
-              );
+              receipt?.resolve(consumed());
+              return;
             }
+            const takenIndex = execution.takenSteers.findIndex(
+              (steer) => !steer.consumed && steer.text === text,
+            );
+            if (takenIndex >= 0) execution.takenSteers.splice(takenIndex, 1, { text, consumed: true });
             return;
           }
-          if (event.message.role !== "assistant") return;
-          terminalAssistant = event.message;
-          onUsage?.(usageOf(event.message));
+          if (message.role !== "assistant") return;
+          terminalAssistant = message;
+          onUsage?.(usageOf(message));
           if (execution.controller.signal.aborted) return;
           const inspection = contextInspections.get(request.trailId);
-          const cache = inspectCacheUsage(event.message.usage);
-          if (
-            inspection &&
-            cache &&
-            event.message.stopReason !== "error" &&
-            event.message.stopReason !== "aborted"
-          ) {
+          const cache = inspectCacheUsage(message.usage);
+          if (inspection && cache && message.stopReason !== "error" && message.stopReason !== "aborted") {
             contextInspections.set(request.trailId, { ...inspection, cache });
           }
-          const reasoning = assistantReasoning(event.message);
-          if (reasoning.length > 0)
-            emit({
-              type: "reasoning-message",
-              text: reasoning,
-              timelineSequence: claimTimelineSequence(),
-              createdAt: now(),
-            });
-          const text = assistantText(event.message);
-          if (text.length === 0) return;
-          const boundary = Object.freeze({
-            text,
-            timelineSequence: claimTimelineSequence(),
-            createdAt: now(),
-          });
-          assistantMessages.push(boundary);
-          emit({ type: "assistant-message", ...boundary });
+          deliverReasoning(message);
+          deliverText(message);
         }),
         harness.events.on("message_update", (event) => {
           if (event.event.type === "text_delta") {
@@ -969,39 +1060,74 @@ export function createPiAgentRuntime(
         if (event.message.stopReason === "aborted") await lane.requestAbort(event.runId, context);
         return undefined;
       });
+      if (resume && resumed) {
+        const own = await lane.findEntries({ order: "oldestFirst" }, TODO_CONTEXT);
+        const [, ...steered] = own.flatMap((entry) =>
+          entry.seq >= resumed.firstSeq && entry.type === "message" && entry.message.role === "user"
+            ? [userMessageText(entry.message)]
+            : [],
+        );
+        const answers = own.flatMap((entry) =>
+          entry.seq >= resumed.firstSeq && entry.type === "message" && entry.message.role === "assistant"
+            ? [entry.message]
+            : [],
+        );
+        terminalAssistant = answers.at(-1);
+        // The process may have ended between Pi's commit and the delivery of what it committed.
+        const reasoned = answers.filter((message) => assistantReasoning(message).length > 0);
+        const spoken = answers.filter((message) => assistantText(message).length > 0);
+        for (const message of reasoned.slice(resume.delivered.reasoningMessages)) deliverReasoning(message);
+        for (const message of spoken.slice(resume.delivered.assistantMessages.length)) deliverText(message);
+        emit({ type: "resumed", timelineSequence: claimTimelineSequence(), createdAt: now() });
+        const unrecorded = [...steered];
+        for (const text of resume.delivered.steers) {
+          const index = unrecorded.indexOf(text);
+          if (index >= 0) unrecorded.splice(index, 1);
+        }
+        const watched = await lane.watch(TODO_CONTEXT);
+        watched.unsubscribe();
+        const waiting = watched.snapshot.queues.flatMap((item) =>
+          item.kind === "steer" && item.type === "message" && item.message.role === "user"
+            ? [userMessageText(item.message)]
+            : [],
+        );
+        execution.hasQueuedSteering = waiting.length > 0;
+        execution.takenSteers.push(
+          ...unrecorded.map((text) => ({ text, consumed: true })),
+          ...waiting.map((text) => ({ text, consumed: false })),
+        );
+      } else await begin(contract);
       execution.acceptsSteering = true;
       emit({ type: "status", status: "started" });
       try {
         if (execution.controller.signal.aborted) return abortedBeforePrompt();
-        const runResult = await lane.prompt(
-          [explicitSkill?.prompt ?? request.prompt, request.attachmentText].filter(Boolean).join("\n\n"),
-          imageBlocks(request.images),
-          TODO_CONTEXT,
-        );
-        if (!runResult.ok) throw runResult.error;
+        const runResult = resume
+          ? await lane.resume(TODO_CONTEXT)
+          : await lane.prompt(
+              [explicitSkill?.prompt ?? request.prompt, request.attachmentText].filter(Boolean).join("\n\n"),
+              imageBlocks(request.images),
+              TODO_CONTEXT,
+            );
+        // The model may have finished before the process ended. Then its last answer is the result.
+        if (!runResult.ok && !(runResult.error._tag === "NothingToResume" && terminalAssistant))
+          throw runResult.error;
         if (execution.controller.signal.aborted) return abortedBeforePrompt();
-        if (runResult.value.status === "suspended") {
+        if (runResult.ok && runResult.value.status === "suspended") {
           await requestHarnessAbort();
           if (execution.abortError) throw execution.abortError;
           throw new Error("Pi suspended the foreground run for a deferred response");
         }
         const message = terminalAssistant;
         if (!message) {
-          const detail = runResult.value.error?.message ?? `operation ${runResult.value.status}`;
+          const detail = runResult.ok
+            ? ("error" in runResult.value && runResult.value.error?.message) ||
+              `operation ${runResult.value.status}`
+            : runResult.error.message;
           throw new Error(`Pi run ended without a terminal assistant response: ${detail}`);
         }
         if (message.stopReason === "pending" || message.stopReason === "deferred")
           throw new Error(`Pi run ended with a ${message.stopReason} assistant response`);
-        const finalText = assistantText(message);
-        if (assistantMessages.length === 0 && finalText.length > 0) {
-          const boundary = Object.freeze({
-            text: finalText,
-            timelineSequence: claimTimelineSequence(),
-            createdAt: now(),
-          });
-          assistantMessages.push(boundary);
-          emit({ type: "assistant-message", ...boundary });
-        }
+        if (assistantMessages.length === 0) deliverText(message);
         const text = assistantMessages
           .map((boundary) => boundary.text)
           .filter((part) => part.length > 0)
@@ -1045,6 +1171,8 @@ export function createPiAgentRuntime(
         unsubscribeSteeringToolGuard();
         unsubscribeProviderAbort();
         unsubscribeBudgetGuard();
+        unsubscribeNotice();
+        for (const dispose of unsubscribeHolds) dispose();
         await abortPromise;
         settlePendingSteers(
           execution,
@@ -1093,6 +1221,9 @@ export function createPiAgentRuntime(
       return notConsumed(execution.controller.signal.aborted ? "aborted" : "turn-ended");
     validateImages(execution.provider, execution.model, images);
     const blocks = imageBlocks(images);
+    const takenIndex = execution.takenSteers.findIndex((steer) => steer.text === text);
+    const [taken] = takenIndex < 0 ? [] : execution.takenSteers.splice(takenIndex, 1);
+    if (taken?.consumed) return execution.consumed();
     const deferred = Promise.withResolvers<AgentSteerResult>();
     const receipt: PendingPiSteer = Object.freeze({
       text,
@@ -1101,6 +1232,8 @@ export function createPiAgentRuntime(
       resolve: deferred.resolve,
     });
     execution.pendingSteers.push(receipt);
+    // It is still in the lane's own queue.
+    if (taken) return receipt.promise;
     try {
       const queued = await lane.steer(text, blocks, TODO_CONTEXT);
       if (!queued.ok) throw queued.error;
@@ -1121,17 +1254,26 @@ export function createPiAgentRuntime(
     const execution = active.get(trailId);
     if (!execution) return;
     execution.acceptsSteering = false;
-    execution.controller.abort();
+    // First, so that a process that ends now does not go on with what the user stopped.
+    try {
+      await execution.discardJournal();
+    } finally {
+      execution.controller.abort();
+    }
     await execution.requestHarnessAbort?.();
     if (execution.abortError) throw execution.abortError;
   };
   return Object.freeze({
-    name: "pi-agent-harness-0.85.0",
+    name: RUNTIME_NAME,
     run,
     steer,
     remind,
     validateImages,
     abort,
+    holdAtSafePoints: () => {
+      holding = true;
+    },
+    isAtSafePoint: (trailId: string) => active.get(trailId)?.atSafePoint ?? false,
     inspectContext: (trailId: string) => contextInspections.get(trailId),
   });
 }

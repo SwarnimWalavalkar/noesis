@@ -300,17 +300,13 @@ describe("Pi session resource ownership", () => {
     const sessionSetupGate = new Promise<void>((resolve) => {
       releaseSessionSetup = resolve;
     });
-    const originalCreate = MemorySessionRepo.prototype.create;
+    const originalCreate = AgentHarness.create.bind(AgentHarness);
     const createSession = vi
-      .spyOn(MemorySessionRepo.prototype, "create")
-      .mockImplementationOnce(async function (
-        this: MemorySessionRepo,
-        options: SessionCreateOptions,
-        context: Context,
-      ) {
+      .spyOn(AgentHarness, "create")
+      .mockImplementationOnce(async (options, context) => {
         markSessionSetupStarted?.();
         await sessionSetupGate;
-        return await originalCreate.call(this, options, context);
+        return await originalCreate(options, context);
       });
     const runtime = createPiAgentRuntime(process.cwd(), models);
 

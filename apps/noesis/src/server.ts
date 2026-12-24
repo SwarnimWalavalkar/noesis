@@ -17,6 +17,7 @@ import {
   type ServerSecretsReply,
   type ServerSecretsRequest,
   type ServerStatus,
+  type ServerStopping,
   type WireErrorCode,
   type WireReply,
 } from "@noesis/protocol";
@@ -39,9 +40,13 @@ export const serverSocketPath = (home: string): string => join(home, "run", "noe
 /** What a program on this machine may ask of the server itself, besides the port. */
 export interface ServerControl {
   readonly status: () => ServerStatus;
-  readonly stop: () => void;
+  /** Resolves once nothing keeps the server any more, to how many turns go on at the next start. */
+  readonly stop: (options: { readonly now: boolean }) => Promise<number>;
   readonly secrets?: (request: ServerSecretsRequest) => Promise<ServerSecretsReply>;
 }
+
+/** BOUNDARY: What `POST /server/stop` was sent. */
+const StopRequestSchema = z.object({ now: z.boolean().catch(false) }).catch({ now: false });
 
 /** BOUNDARY: What `POST /server/secrets` was sent. */
 const SecretsRequestSchema = z.discriminatedUnion("op", [
@@ -159,7 +164,9 @@ async function serveClients(port: NoesisClientPort, options: ListenerOptions): P
   const reply = (
     response: ServerResponse,
     status: number,
-    body: WireReply<ClientPortResult | ProtocolHandshake | ServerStatus | ServerSecretsReply>,
+    body: WireReply<
+      ClientPortResult | ProtocolHandshake | ServerStatus | ServerStopping | ServerSecretsReply
+    >,
   ): void => {
     const payload = JSON.stringify(body);
     response.writeHead(status, { "content-type": "application/json" }).end(payload);
@@ -204,8 +211,11 @@ async function serveClients(port: NoesisClientPort, options: ListenerOptions): P
     if (control && incoming.method === "GET" && name === "server")
       return reply(response, 200, { result: control.status() });
     if (control && incoming.method === "POST" && name === "server/stop") {
-      reply(response, 200, { result: control.status() });
-      return control.stop();
+      // A program from before this release sends no body.
+      const { now } = StopRequestSchema.parse(await readInput(incoming, 1024).catch(() => undefined));
+      const continues = await control.stop({ now });
+      const stopping: ServerStopping = { ...control.status(), continues };
+      return reply(response, 200, { result: stopping });
     }
     if (control?.secrets && incoming.method === "POST" && name === "server/secrets") {
       let request: ServerSecretsRequest;

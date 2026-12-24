@@ -156,6 +156,8 @@ export function createPiExecuteTool(input: {
   const tool: AgentHarnessTool<undefined, typeof executeParametersJsonSchema, PiExecuteToolDetails> = {
     ...piExecuteToolDefinition(input.prepared.catalog),
     executionMode: "sequential",
+    // The execution's own record decides what a call that was cut off becomes. Pi always asks again.
+    replay: "safe",
     execute: async (toolCallId, rawInput, onUpdate, _toolContext, _invocation, context) => {
       const params = executeParameters.parse(rawInput);
       if (new TextEncoder().encode(params.source).byteLength > MAX_SOURCE_BYTES)

@@ -128,6 +128,8 @@ export function createPiBrokerTools(input: {
       const tool: AgentHarnessTool<undefined, typeof parameters, PiBrokerToolDetails> = {
         ...definition,
         executionMode: "sequential",
+        // The Broker's records decide what a call that was cut off becomes. Pi always asks again.
+        replay: "safe",
         execute: async (toolCallId, rawInput, _onUpdate, _toolContext, _invocation, context) => {
           callCount += 1;
           if (input.maximumCalls !== undefined && callCount > input.maximumCalls)

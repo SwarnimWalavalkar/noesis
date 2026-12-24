@@ -28,6 +28,8 @@ export interface CliInput {
   readonly count?: number;
   /** `server logs -f` goes on with the log. */
   readonly follow: boolean;
+  /** `server stop --now` and `server restart --now` do not let running turns finish their step first. */
+  readonly now: boolean;
   /** Prints data in place of text. */
   readonly json: boolean;
   /** `reflect --last` prints what the last pass reported. */
@@ -130,6 +132,7 @@ const FLAG_OPTIONS = [
   "--last",
   "--follow",
   "--json",
+  "--now",
 ] as const;
 function parseSessionStartup(
   args: readonly string[],
@@ -325,6 +328,8 @@ export function parseArgs(argv: readonly string[]): CliInput {
   if (command === "triggers" && subcommand === "runs")
     for (const name of ["--count", "--json"]) allowedOptions.add(name);
   if (command === "server" && subcommand === "token") allowedOptions.add("--new");
+  if (command === "server" && (subcommand === "stop" || subcommand === "restart"))
+    allowedOptions.add("--now");
   if (command === "server" && subcommand === "status")
     for (const name of ["--json", "--server"]) allowedOptions.add(name);
   if (command === "server" && subcommand === "logs")
@@ -421,6 +426,7 @@ export function parseArgs(argv: readonly string[]): CliInput {
       dryRun: flags.has("--dry-run"),
       last: flags.has("--last"),
       follow: flags.has("--follow"),
+      now: flags.has("--now"),
       json: flags.has("--json"),
       home,
       session,

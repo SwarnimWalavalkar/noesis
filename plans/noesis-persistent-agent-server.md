@@ -296,7 +296,18 @@ There is no in-process plugin API. Noesis is extended in four ways:
 
 SQLite stays the one authority for operational state. No workflow engine is added.
 
-A crash aborts running turns, as it does today. The inbox item survives, so the session shows that the run stopped. A flagged action that was waiting is cancelled with its turn. Resuming a turn in the middle is left for later.
+A turn that a crash or a stop cuts off goes on at the next start, as the same turn. Built 2026-12-24, with the durability ideas of Pi Durable and without its package.
+
+- **The journal.** Migration 72 adds `run_journals`, one row for each running turn, and `run_journal_entries`, which is append-only. `packages/runtime-pi/src/journal-storage.ts` implements Pi's `Storage` over them: a commit is durable first and in memory after. Streamed pieces of an answer are not kept, because a request that was cut is sent again. The rows are deleted in the transaction that settles the turn, and when the user interrupts it.
+- **Going on.** The turn keeps its id, frozen plan, catalog, permissions, inbox item, origin, and place in the queue, and settles in the ordinary way. The journal's header holds digests of the prompt, tools, model, and skills. When one differs, or the project folder is gone, the turn ends as aborted and the session says why. After three times it ends as failed. The pause and the limits of unattended work are checked before a turn goes on.
+- **Tool calls.** `apps/noesis/src/interrupted-execution.ts` and the Broker decide what a cut call becomes. The rule is in `AGENTS.md`. A direct action that waits for approval is asked again without a new review, and a `secrets.request` that the model called directly is asked again too. The same calls inside `execute` cannot go on, because the code that made them is gone. The model learns which they were.
+- **Stopping.** `noesis server stop`, `restart`, SIGTERM, and one Ctrl+C on `noesis serve` close the webhook listener, start nothing new, and wait at most 30 seconds until each turn is at a safe point. Pi's `before_request` and `before_tool` hooks hold it there, before Pi records that the next step begins, so its messages are those of a turn that never stopped. `--now` or a second Ctrl+C skips the wait. Quitting `noesis --standalone` waits at most 5 seconds. The launchd and systemd files allow 60 seconds.
+- **Starting.** Turns go on once the server answers, those of the user first.
+
+What comes next:
+
+- **Subagent runs that go on.** They still end with the process. The journal is keyed by a run id and not by a turn, so `packages/runtime-pi/src/subagent-run.ts` can use it as it is.
+- **One-time triggers.** A trigger file with `at:` and a time, as the durable form of waiting for something. A turn that wants to look again tomorrow then ends instead of staying open.
 
 ## Order of work
 
@@ -326,7 +337,7 @@ Still to do: run `noesis reflect --dry-run --since DATE` with a real model over 
 
 Migration 70 gives `trigger_runs` one row for each run or skip, and adds `webhook_refusals`. The port has these new members: `readServerState`, `listTriggerRuns`, `updateTrigger`, `checkTrigger`, and `proposeReviewRule`. `markTriggerRead` takes a run, or nothing for all. An approval may carry `keepRule`, and the server then adds the proposed sentence to `review-rules.md`. The reviewer writes that sentence and keeps judging from the text of the file. No code compares actions with rules.
 
-**Later, when there is a need.** Peer agents, A2A and ACP adapters, and mid-turn resume.
+**Later, when there is a need.** Peer agents, and A2A and ACP adapters.
 
 Phases 1 and 2 are the client-server experiment and can be judged before any trigger work starts. Phase 5 does not depend on Phase 3, so the two can be built in either order.
 

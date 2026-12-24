@@ -28,6 +28,8 @@ export interface ApplicationHostOptions {
   readonly idleSessionMs?: number;
   readonly triggers?: NonNullable<ApplicationRuntimeCompositionOptions["triggers"]>;
   readonly server?: NonNullable<ApplicationRuntimeCompositionOptions["server"]>;
+  /** Turns from before a restart go on when this resolves. Without it they do at once. */
+  readonly ready?: Promise<void>;
 }
 
 /**
@@ -100,6 +102,7 @@ export async function createApplicationHost(
     createConditionalObject({ ...base, closeSharedServices: mcp.close })
       .addOptional(options.idleSessionMs === undefined ? undefined : { idleSessionMs: options.idleSessionMs })
       .addOptional(options.triggers === undefined ? undefined : { triggers: options.triggers })
+      .addOptional(options.ready === undefined ? undefined : { ready: options.ready })
       .addOptional(options.server === undefined ? undefined : { server: options.server })
       .finish(),
   );

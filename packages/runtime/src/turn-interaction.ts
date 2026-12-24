@@ -123,6 +123,7 @@ export interface TurnInteractionIntentStore {
   }) => Promise<UserIntentRecord | undefined>;
   readonly recoverDispatching: (request: {
     readonly sessionId: string;
+    readonly continuedTurnId?: string;
     readonly recoveredAt: string;
   }) => Promise<{
     readonly released: number;
@@ -149,6 +150,8 @@ export interface TurnInteractionControllerOptions {
     readonly attachments?: readonly ComposerAttachment[];
     readonly origin?: TurnInputOrigin;
     readonly thinkingLevel?: AgentThinkingLevel;
+    /** Set when another process started this turn, and when that was. */
+    readonly continued?: { readonly startedAt: string };
     readonly onEvent: (event: AgentRuntimeEvent) => void;
     readonly onReady: () => void;
     readonly isInterruptRequested: () => boolean;
@@ -186,7 +189,26 @@ export interface TurnInteractionControllerOptions {
     readonly claim: (sessionId: string, turnId: string) => Promise<CollaborationTurnInput | undefined>;
   };
 }
+/** A turn that was running when the process before this one ended. */
+export interface ContinuedTurn {
+  readonly sessionId: string;
+  readonly turnId: string;
+  /** Absent for a turn that messages from agents woke. */
+  readonly intentId?: string;
+  readonly text: string;
+  readonly attachments?: readonly ComposerAttachment[];
+  readonly origin?: TurnInputOrigin;
+  readonly startedAt: string;
+  /** The turn shows as running at once, and goes on when this resolves. */
+  readonly ready: Promise<void>;
+}
 export interface TurnInteractionController {
+  /**
+   * Goes on with a turn, and then with the queue behind it. Call it before anything else asks about the
+   * session. The steers and the inbox item that belong to the turn stay with it. Resolves once whoever
+   * reads the session is told that the turn runs, so nobody reads its records as those of a settled one.
+   */
+  readonly continueTurn: (turn: ContinuedTurn) => Promise<void>;
   readonly inspect: (sessionId: string) => Promise<InteractionSnapshot>;
   /** `source` says who the message comes from. A client never names it. */
   readonly dispatch: (
@@ -210,6 +232,8 @@ export interface TurnInteractionController {
   readonly hold: (
     sessionId: string,
   ) => Promise<{ readonly alreadyPaused: boolean; readonly release: () => void }>;
+  /** Starts no further turn from now on. Messages are still taken and wait in the queue. */
+  readonly rest: () => void;
   readonly close: () => Promise<void>;
 }
 interface SessionInteractionState {
@@ -274,6 +298,7 @@ export function createTurnInteractionController(
   const schedule = options.schedule ?? defaultSchedule;
   const sessions = new Map<string, SessionInteractionState>();
   let closed = false;
+  let resting = false;
   let closePromise: Promise<void> | undefined;
   const stateFor = (sessionId: string): SessionInteractionState => {
     const existing = sessions.get(sessionId);
@@ -447,28 +472,37 @@ export function createTurnInteractionController(
     );
     await notifyState(sessionId, state);
   };
+  /** The session is running this turn from here on. */
+  const activate = (state: SessionInteractionState, active: InteractionActiveTurn): TurnSteerReadiness => {
+    if (state.active === active && state.steerReadiness) return state.steerReadiness;
+    state.active = active;
+    state.phase = "running";
+    state.interruptRequested = false;
+    state.steerAdmissionTurnId = active.turnId;
+    delete state.steerableIntentId;
+    const steerReadiness = createSteerReadiness(active.turnId);
+    state.steerReadiness = steerReadiness;
+    return steerReadiness;
+  };
   const runCollaborationTurn = async (
     sessionId: string,
     state: SessionInteractionState,
     turnId: string,
     collaboration: CollaborationTurnInput,
     thinkingLevel?: AgentThinkingLevel,
+    continued?: InteractionActiveTurn,
   ): Promise<void> => {
-    const active: InteractionActiveTurn = Object.freeze({
-      intentId: `collaboration:${turnId}`,
-      turnId,
-      startedAt: now(),
-      text: collaboration.text,
-      mode: "turn" as const,
-      origin: "collaboration" as const,
-    });
-    state.active = active;
-    state.phase = "running";
-    state.interruptRequested = false;
-    state.steerAdmissionTurnId = turnId;
-    delete state.steerableIntentId;
-    const steerReadiness = createSteerReadiness(turnId);
-    state.steerReadiness = steerReadiness;
+    const active: InteractionActiveTurn =
+      continued ??
+      Object.freeze({
+        intentId: `collaboration:${turnId}`,
+        turnId,
+        startedAt: now(),
+        text: collaboration.text,
+        mode: "turn" as const,
+        origin: "collaboration" as const,
+      });
+    const steerReadiness = activate(state, active);
     const resumeGenerationAtStart = state.resumeGeneration;
     await notifyState(sessionId, state);
     let outcome: "completed" | "aborted" | "failed";
@@ -486,6 +520,7 @@ export function createTurnInteractionController(
           }),
         } as const)
           .addOptional(thinkingLevel ? { thinkingLevel } : undefined)
+          .addOptional(continued ? { continued: { startedAt: active.startedAt } } : undefined)
           .add({
             onEvent: (event: AgentRuntimeEvent) => notify({ type: "agent", sessionId, turnId, event }),
             onReady: () => {
@@ -534,12 +569,104 @@ export function createTurnInteractionController(
     );
     await notifyState(sessionId, state);
   };
+  /** Runs the turn of one item of the queue. False means that the queue stops after it. */
+  const runItem = async (
+    sessionId: string,
+    state: SessionInteractionState,
+    active: InteractionActiveTurn,
+    thinkingLevel?: AgentThinkingLevel,
+    continued = false,
+  ): Promise<boolean> => {
+    const { turnId } = active;
+    const steerReadiness = activate(state, active);
+    const resumeGenerationAtStart = state.resumeGeneration;
+    await notifyState(sessionId, state);
+    try {
+      // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
+      const result = await options.runTurn(
+        createConditionalObject({
+          sessionId,
+          intentId: active.intentId,
+          turnId,
+          text: active.text,
+          ...createConditionalObject({})
+            .addOptional(active.attachments?.length ? { attachments: active.attachments } : undefined)
+            .addOptional(active.origin ? { origin: { kind: "trigger" as const } } : undefined)
+            .finish(),
+        } as const)
+          .addOptional(thinkingLevel ? { thinkingLevel } : undefined)
+          .addOptional(continued ? { continued: { startedAt: active.startedAt } } : undefined)
+          .add({
+            onEvent: (event: AgentRuntimeEvent) => notify({ type: "agent", sessionId, turnId, event }),
+            onReady: () => {
+              if (state.active?.intentId !== active.intentId) return;
+              if (state.steerableIntentId === active.intentId) return;
+              state.steerableIntentId = active.intentId;
+              steerReadiness.settle(true);
+              notify({
+                type: "turn-started",
+                sessionId,
+                intentId: active.intentId,
+                turnId,
+                text: active.text,
+                ...createConditionalObject({})
+                  .addOptional(active.attachments?.length ? { attachments: active.attachments } : undefined)
+                  .addOptional(active.origin ? { origin: active.origin } : undefined)
+                  .finish(),
+              });
+            },
+            isInterruptRequested: () => state.interruptRequested,
+          } as const)
+          .finish(),
+      );
+      if (result.outcome === "aborted") {
+        await settleFailedDispatch(sessionId, state, active, resumeGenerationAtStart, "aborted");
+        return false;
+      }
+      const steerFailure = await settleSteerDeliveries(state);
+      const delivered = await options.intents.markDelivered({
+        sessionId,
+        intentId: active.intentId,
+        targetTurnId: turnId,
+        deliveredAt: now(),
+      });
+      if (!delivered) throw new Error(`Completed turn ${turnId} did not settle its claimed intent`);
+      delete state.active;
+      state.interruptRequested = false;
+      state.phase = "idle";
+      if (steerFailure) state.queuePaused = true;
+      // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
+      notify(
+        createConditionalObject({
+          type: "turn-settled",
+          sessionId,
+          intentId: active.intentId,
+          turnId,
+          outcome: steerFailure ? "failed" : "completed",
+        } as const)
+          .addOptional(steerFailure ? { error: steerFailure } : undefined)
+          .finish(),
+      );
+      await notifyState(sessionId, state);
+      return true;
+    } catch (error) {
+      await settleFailedDispatch(
+        sessionId,
+        state,
+        active,
+        resumeGenerationAtStart,
+        "failed",
+        error instanceof Error ? error.message : String(error),
+      );
+      return false;
+    }
+  };
   const drain = async (
     sessionId: string,
     state: SessionInteractionState,
     thinkingLevel?: AgentThinkingLevel,
   ): Promise<void> => {
-    while (!closed && !waits(state)) {
+    while (!closed && !resting && !waits(state)) {
       state.wakeRequested = false;
       const turnId = options.createTurnId();
       const cancellationGenerationAtClaim = state.cancellationGeneration;
@@ -554,7 +681,12 @@ export function createTurnInteractionController(
         // Pending collaboration reminders wake an otherwise idle session.
         const collaboration = await options.collaboration?.claim(sessionId, turnId);
         if (!collaboration) return;
-        if (closed || waits(state) || state.cancellationGeneration !== cancellationGenerationAtClaim) {
+        if (
+          closed ||
+          resting ||
+          waits(state) ||
+          state.cancellationGeneration !== cancellationGenerationAtClaim
+        ) {
           await collaboration.release();
           if (!closed) await notifyState(sessionId, state);
           return;
@@ -562,7 +694,12 @@ export function createTurnInteractionController(
         await runCollaborationTurn(sessionId, state, turnId, collaboration, thinkingLevel);
         continue;
       }
-      if (closed || waits(state) || state.cancellationGeneration !== cancellationGenerationAtClaim) {
+      if (
+        closed ||
+        resting ||
+        waits(state) ||
+        state.cancellationGeneration !== cancellationGenerationAtClaim
+      ) {
         const released = await options.intents.releaseUnconsumedDispatch({
           sessionId,
           intentId: claimed.intentId,
@@ -585,92 +722,7 @@ export function createTurnInteractionController(
           .finish(),
         mode: "turn" as const,
       });
-      state.active = active;
-      state.phase = "running";
-      state.interruptRequested = false;
-      state.steerAdmissionTurnId = turnId;
-      delete state.steerableIntentId;
-      const steerReadiness = createSteerReadiness(turnId);
-      state.steerReadiness = steerReadiness;
-      const resumeGenerationAtStart = state.resumeGeneration;
-      await notifyState(sessionId, state);
-      try {
-        // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
-        const result = await options.runTurn(
-          createConditionalObject({
-            sessionId,
-            intentId: active.intentId,
-            turnId,
-            text: active.text,
-            ...createConditionalObject({})
-              .addOptional(active.attachments?.length ? { attachments: active.attachments } : undefined)
-              .addOptional(active.origin ? { origin: { kind: active.origin } } : undefined)
-              .finish(),
-          } as const)
-            .addOptional(thinkingLevel ? { thinkingLevel } : undefined)
-            .add({
-              onEvent: (event: AgentRuntimeEvent) => notify({ type: "agent", sessionId, turnId, event }),
-              onReady: () => {
-                if (state.active?.intentId !== active.intentId) return;
-                if (state.steerableIntentId === active.intentId) return;
-                state.steerableIntentId = active.intentId;
-                steerReadiness.settle(true);
-                notify({
-                  type: "turn-started",
-                  sessionId,
-                  intentId: active.intentId,
-                  turnId,
-                  text: active.text,
-                  ...createConditionalObject({})
-                    .addOptional(active.attachments?.length ? { attachments: active.attachments } : undefined)
-                    .addOptional(active.origin ? { origin: active.origin } : undefined)
-                    .finish(),
-                });
-              },
-              isInterruptRequested: () => state.interruptRequested,
-            } as const)
-            .finish(),
-        );
-        if (result.outcome === "aborted") {
-          await settleFailedDispatch(sessionId, state, active, resumeGenerationAtStart, "aborted");
-          return;
-        }
-        const steerFailure = await settleSteerDeliveries(state);
-        const delivered = await options.intents.markDelivered({
-          sessionId,
-          intentId: active.intentId,
-          targetTurnId: turnId,
-          deliveredAt: now(),
-        });
-        if (!delivered) throw new Error(`Completed turn ${turnId} did not settle its claimed intent`);
-        delete state.active;
-        state.interruptRequested = false;
-        state.phase = "idle";
-        if (steerFailure) state.queuePaused = true;
-        // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
-        notify(
-          createConditionalObject({
-            type: "turn-settled",
-            sessionId,
-            intentId: active.intentId,
-            turnId,
-            outcome: steerFailure ? "failed" : "completed",
-          } as const)
-            .addOptional(steerFailure ? { error: steerFailure } : undefined)
-            .finish(),
-        );
-        await notifyState(sessionId, state);
-      } catch (error) {
-        await settleFailedDispatch(
-          sessionId,
-          state,
-          active,
-          resumeGenerationAtStart,
-          "failed",
-          error instanceof Error ? error.message : String(error),
-        );
-        return;
-      }
+      if (!(await runItem(sessionId, state, active, thinkingLevel))) return;
     }
   };
   const scheduleDrain = (
@@ -678,7 +730,7 @@ export function createTurnInteractionController(
     state: SessionInteractionState,
     thinkingLevel?: AgentThinkingLevel,
   ): void => {
-    if (closed || state.queuePaused) return;
+    if (closed || resting || state.queuePaused) return;
     if (thinkingLevel) state.thinkingLevel = thinkingLevel;
     if (waits(state)) return;
     if (state.drain || state.cancelScheduled) {
@@ -687,57 +739,205 @@ export function createTurnInteractionController(
     }
     state.cancelScheduled = schedule(() => {
       delete state.cancelScheduled;
-      if (closed || waits(state)) return;
-      const running = drain(sessionId, state, thinkingLevel).catch(async (cause: unknown) => {
-        state.queuePaused = true;
-        const active = state.active;
-        state.steerReadiness?.settle(false);
-        await state.commandTail;
-        await Promise.allSettled(state.steerDeliveries);
-        state.steerDeliveries.clear();
-        state.steerDeliveryTail = Promise.resolve();
-        let recoveryFailure: unknown;
-        try {
-          await options.intents.recoverDispatching({ sessionId, recoveredAt: now() });
-          if (active?.origin === "trigger")
-            await options.intents.withdraw({ sessionId, intentId: active.intentId, withdrawnAt: now() });
-        } catch (recoveryError) {
-          recoveryFailure = recoveryError;
-        }
-        delete state.active;
-        delete state.steerAdmissionTurnId;
-        delete state.steerableIntentId;
-        delete state.steerReadiness;
-        state.interruptRequested = false;
-        state.phase = "idle";
-        const failure =
-          recoveryFailure === undefined
-            ? cause
-            : new AggregateError([cause, recoveryFailure], "Interaction drain and recovery failed");
-        state.drainFailure = failure;
-        const message = failure instanceof Error ? failure.message : String(failure);
-        if (active)
-          notify({
-            type: "turn-settled",
+      if (closed || resting || waits(state)) return;
+      startDrain(sessionId, state, () => drain(sessionId, state, thinkingLevel), thinkingLevel);
+    });
+  };
+  const startDrain = (
+    sessionId: string,
+    state: SessionInteractionState,
+    run: () => Promise<void>,
+    thinkingLevel?: AgentThinkingLevel,
+  ): void => {
+    const running = run().catch(async (cause: unknown) => {
+      state.queuePaused = true;
+      const active = state.active;
+      state.steerReadiness?.settle(false);
+      await state.commandTail;
+      await Promise.allSettled(state.steerDeliveries);
+      state.steerDeliveries.clear();
+      state.steerDeliveryTail = Promise.resolve();
+      let recoveryFailure: unknown;
+      try {
+        await options.intents.recoverDispatching({ sessionId, recoveredAt: now() });
+        if (active?.origin === "trigger")
+          await options.intents.withdraw({ sessionId, intentId: active.intentId, withdrawnAt: now() });
+      } catch (recoveryError) {
+        recoveryFailure = recoveryError;
+      }
+      delete state.active;
+      delete state.steerAdmissionTurnId;
+      delete state.steerableIntentId;
+      delete state.steerReadiness;
+      state.interruptRequested = false;
+      state.phase = "idle";
+      const failure =
+        recoveryFailure === undefined
+          ? cause
+          : new AggregateError([cause, recoveryFailure], "Interaction drain and recovery failed");
+      state.drainFailure = failure;
+      const message = failure instanceof Error ? failure.message : String(failure);
+      if (active)
+        notify({
+          type: "turn-settled",
+          sessionId,
+          intentId: active.intentId,
+          turnId: active.turnId,
+          outcome: "failed",
+          error: message,
+        });
+      else notify({ type: "interaction-failed", sessionId, error: message });
+      try {
+        await notifyState(sessionId, state);
+      } catch {
+        // The original failure remains owned and visible to shutdown even if the read model is unavailable.
+      }
+    });
+    state.drain = running;
+    const finish = (): void => {
+      delete state.drain;
+      if (state.wakeRequested && !state.queuePaused) scheduleDrain(sessionId, state, thinkingLevel);
+    };
+    void running.then(finish, finish);
+  };
+  /** Gives the turn one steer once it is ready for it, and records what became of it. */
+  const deliverSteer = (
+    sessionId: string,
+    state: SessionInteractionState,
+    active: InteractionActiveTurn,
+    steeringIntent: UserIntentRecord,
+    { held, explicit }: { readonly held: boolean; readonly explicit: boolean },
+  ): Promise<InteractionDispatchResult> => {
+    const readiness = state.steerReadiness;
+    return enqueueSteerDelivery(state, async (): Promise<InteractionDispatchResult> => {
+      let intent: UserIntentRecord | undefined = steeringIntent;
+      const becameReady = readiness?.turnId === active.turnId ? await readiness.promise : false;
+      if (held) {
+        intent = becameReady
+          ? await options.intents.activateHeldSteer({
+              sessionId,
+              intentId: steeringIntent.intentId,
+              targetTurnId: active.turnId,
+              promotedAt: now(),
+            })
+          : undefined;
+        if (!intent) {
+          const released = await options.intents.releaseHeldSteer({
             sessionId,
-            intentId: active.intentId,
-            turnId: active.turnId,
-            outcome: "failed",
-            error: message,
+            intentId: steeringIntent.intentId,
+            targetTurnId: active.turnId,
+            releasedAt: now(),
           });
-        else notify({ type: "interaction-failed", sessionId, error: message });
-        try {
-          await notifyState(sessionId, state);
-        } catch {
-          // The original failure remains owned and visible to shutdown even if the read model is unavailable.
+          const current = await snapshot(sessionId, state);
+          notify({ type: "state", snapshot: current });
+          // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
+          if (!released) return Object.freeze({ effect: "idle" as const, snapshot: current });
+          // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
+          return explicit
+            ? Object.freeze({
+                effect: "restored" as const,
+                intentId: released.intentId,
+                restoredText: intentText(released),
+                ...createConditionalObject({})
+                  .addOptional(
+                    released.attachments?.length ? { restoredAttachments: released.attachments } : undefined,
+                  )
+                  .finish(),
+                snapshot: current,
+              })
+            : Object.freeze({ effect: "queued" as const, intentId: released.intentId, snapshot: current });
         }
+      }
+      const text = intentText(intent);
+      let receipt: AgentSteerResult;
+      try {
+        receipt = await options.steer(sessionId, text, intent.attachments);
+      } catch {
+        const unresolved = await options.intents.markUnresolved({
+          sessionId,
+          intentId: intent.intentId,
+          targetTurnId: active.turnId,
+          unresolvedAt: now(),
+        });
+        if (!unresolved) throw new Error(`Steer ${intent.intentId} could not be durably marked unresolved`);
+        const current = await snapshot(sessionId, state);
+        notify({ type: "state", snapshot: current });
+        return Object.freeze({ effect: "unresolved", intentId: intent.intentId, snapshot: current });
+      }
+      if (receipt.status === "not-consumed") {
+        if (explicit) {
+          const restored = await options.intents.withdrawUnconsumedSteerDispatch({
+            sessionId,
+            intentId: intent.intentId,
+            targetTurnId: active.turnId,
+            withdrawnAt: now(),
+          });
+          if (!restored)
+            throw new Error(`Unconsumed explicit steer ${intent.intentId} could not be withdrawn`);
+          const current = await snapshot(sessionId, state);
+          notify({ type: "state", snapshot: current });
+          // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
+          return Object.freeze({
+            effect: "restored" as const,
+            intentId: intent.intentId,
+            restoredText: intentText(restored),
+            ...createConditionalObject({})
+              .addOptional(
+                restored.attachments?.length ? { restoredAttachments: restored.attachments } : undefined,
+              )
+              .finish(),
+            snapshot: current,
+          });
+        }
+        const released = await options.intents.releaseUnconsumedDispatch({
+          sessionId,
+          intentId: intent.intentId,
+          releasedAt: now(),
+        });
+        if (!released) throw new Error(`Unconsumed steer ${intent.intentId} could not be released`);
+        const current = await snapshot(sessionId, state);
+        notify({ type: "state", snapshot: current });
+        return Object.freeze({ effect: "queued", intentId: intent.intentId, snapshot: current });
+      }
+      const deliveredAt = receipt.consumedAt;
+      try {
+        await options.recordSteerDelivery({
+          sessionId,
+          intentId: intent.intentId,
+          turnId: active.turnId,
+          text,
+          ...createConditionalObject({})
+            .addOptional(intent.attachments?.length ? { attachments: intent.attachments } : undefined)
+            .finish(),
+          timelineSequence: receipt.timelineSequence,
+          deliveredAt,
+        });
+      } catch {
+        const unresolved = await options.intents.markUnresolved({
+          sessionId,
+          intentId: intent.intentId,
+          targetTurnId: active.turnId,
+          unresolvedAt: now(),
+        });
+        if (!unresolved) throw new Error(`Steer ${intent.intentId} could not be durably marked unresolved`);
+        const current = await snapshot(sessionId, state);
+        notify({ type: "state", snapshot: current });
+        return Object.freeze({ effect: "unresolved", intentId: intent.intentId, snapshot: current });
+      }
+      notify({
+        type: "steer-delivered",
+        sessionId,
+        intentId: intent.intentId,
+        turnId: active.turnId,
+        text,
+        ...createConditionalObject({})
+          .addOptional(intent.attachments?.length ? { attachments: intent.attachments } : undefined)
+          .finish(),
+        deliveredAt,
       });
-      state.drain = running;
-      const finish = (): void => {
-        delete state.drain;
-        if (state.wakeRequested && !state.queuePaused) scheduleDrain(sessionId, state, thinkingLevel);
-      };
-      void running.then(finish, finish);
+      const current = await snapshot(sessionId, state);
+      notify({ type: "state", snapshot: current });
+      return Object.freeze({ effect: "steered", intentId: intent.intentId, snapshot: current });
     });
   };
   const serialize = async <T>(state: SessionInteractionState, operation: () => Promise<T>): Promise<T> => {
@@ -747,6 +947,67 @@ export function createTurnInteractionController(
       () => undefined,
     );
     return await result;
+  };
+  const continueTurn: TurnInteractionController["continueTurn"] = (turn) => {
+    const { sessionId, turnId, text, attachments, origin, startedAt } = turn;
+    const state = stateFor(sessionId);
+    const active: InteractionActiveTurn = Object.freeze({
+      intentId: turn.intentId ?? `collaboration:${turnId}`,
+      turnId,
+      startedAt,
+      text,
+      mode: "turn" as const,
+      ...createConditionalObject({})
+        .addOptional(attachments?.length ? { attachments } : undefined)
+        .addOptional(origin ? { origin: origin.kind } : undefined)
+        .finish(),
+    });
+    // At once, so whoever asks sees the session at work.
+    activate(state, active);
+    state.queuePaused = false;
+    const recovered = options.intents
+      .recoverDispatching({ sessionId, continuedTurnId: turnId, recoveredAt: now() })
+      .then(() => undefined);
+    state.recovery = recovered;
+    const shown = recovered.then(async () => await notifyState(sessionId, state));
+    const run = async (): Promise<void> => {
+      await Promise.all([shown, turn.ready]);
+      if (closed || resting) return;
+      if (origin?.kind === "collaboration")
+        await runCollaborationTurn(
+          sessionId,
+          state,
+          turnId,
+          {
+            text,
+            mailboxMessageIds: origin.mailboxMessageIds,
+            // The turn recorded its input, so the messages were delivered.
+            settle: async () => undefined,
+            release: async () => undefined,
+          },
+          undefined,
+          active,
+        );
+      else if (!(await runItem(sessionId, state, active, undefined, true))) return;
+      await drain(sessionId, state);
+    };
+    startDrain(sessionId, state, run);
+    void serialize(state, async () => {
+      await recovered;
+      const steers = [
+        ...(await options.intents.listDispatching(sessionId)),
+        ...(await options.intents.listHeld(sessionId)),
+      ]
+        .filter((intent) => intent.deliveryMode === "steer" && intent.targetTurnId === turnId)
+        .sort((left, right) => left.queueSequence - right.queueSequence);
+      // Nobody waits for the text of an unused one any more, so it goes back into the queue.
+      for (const intent of steers)
+        void deliverSteer(sessionId, state, active, intent, {
+          held: intent.status === "held",
+          explicit: false,
+        }).catch(() => undefined);
+    }).catch(() => undefined);
+    return shown;
   };
   const inspect = async (sessionId: string): Promise<InteractionSnapshot> => {
     const state = stateFor(sessionId);
@@ -970,7 +1231,6 @@ export function createTurnInteractionController(
       let steeringIntent: UserIntentRecord | undefined;
       const explicit = command.text !== undefined;
       const ready = state.steerableIntentId === active.intentId;
-      const readiness = state.steerReadiness;
       const held = !ready;
       if (command.text !== undefined) {
         if (!command.text.trim() && attachments.length === 0)
@@ -1031,139 +1291,7 @@ export function createTurnInteractionController(
           });
       }
       await notifyState(sessionId, state);
-      const heldIntent = steeringIntent;
-      const settlement = enqueueSteerDelivery(state, async (): Promise<InteractionDispatchResult> => {
-        let intent: UserIntentRecord | undefined = heldIntent;
-        if (held) {
-          const becameReady = readiness?.turnId === active.turnId ? await readiness.promise : false;
-          intent = becameReady
-            ? await options.intents.activateHeldSteer({
-                sessionId,
-                intentId: heldIntent.intentId,
-                targetTurnId: active.turnId,
-                promotedAt: now(),
-              })
-            : undefined;
-          if (!intent) {
-            const released = await options.intents.releaseHeldSteer({
-              sessionId,
-              intentId: heldIntent.intentId,
-              targetTurnId: active.turnId,
-              releasedAt: now(),
-            });
-            const current = await snapshot(sessionId, state);
-            notify({ type: "state", snapshot: current });
-            // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
-            if (!released) return Object.freeze({ effect: "idle" as const, snapshot: current });
-            // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
-            return explicit
-              ? Object.freeze({
-                  effect: "restored" as const,
-                  intentId: released.intentId,
-                  restoredText: intentText(released),
-                  ...createConditionalObject({})
-                    .addOptional(
-                      released.attachments?.length
-                        ? { restoredAttachments: released.attachments }
-                        : undefined,
-                    )
-                    .finish(),
-                  snapshot: current,
-                })
-              : Object.freeze({ effect: "queued" as const, intentId: released.intentId, snapshot: current });
-          }
-        }
-        const text = intentText(intent);
-        let receipt: AgentSteerResult;
-        try {
-          receipt = await options.steer(sessionId, text, intent.attachments);
-        } catch {
-          const unresolved = await options.intents.markUnresolved({
-            sessionId,
-            intentId: intent.intentId,
-            targetTurnId: active.turnId,
-            unresolvedAt: now(),
-          });
-          if (!unresolved) throw new Error(`Steer ${intent.intentId} could not be durably marked unresolved`);
-          const current = await snapshot(sessionId, state);
-          notify({ type: "state", snapshot: current });
-          return Object.freeze({ effect: "unresolved", intentId: intent.intentId, snapshot: current });
-        }
-        if (receipt.status === "not-consumed") {
-          if (explicit) {
-            const restored = await options.intents.withdrawUnconsumedSteerDispatch({
-              sessionId,
-              intentId: intent.intentId,
-              targetTurnId: active.turnId,
-              withdrawnAt: now(),
-            });
-            if (!restored)
-              throw new Error(`Unconsumed explicit steer ${intent.intentId} could not be withdrawn`);
-            const current = await snapshot(sessionId, state);
-            notify({ type: "state", snapshot: current });
-            // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
-            return Object.freeze({
-              effect: "restored" as const,
-              intentId: intent.intentId,
-              restoredText: intentText(restored),
-              ...createConditionalObject({})
-                .addOptional(
-                  restored.attachments?.length ? { restoredAttachments: restored.attachments } : undefined,
-                )
-                .finish(),
-              snapshot: current,
-            });
-          }
-          const released = await options.intents.releaseUnconsumedDispatch({
-            sessionId,
-            intentId: intent.intentId,
-            releasedAt: now(),
-          });
-          if (!released) throw new Error(`Unconsumed steer ${intent.intentId} could not be released`);
-          const current = await snapshot(sessionId, state);
-          notify({ type: "state", snapshot: current });
-          return Object.freeze({ effect: "queued", intentId: intent.intentId, snapshot: current });
-        }
-        const deliveredAt = receipt.consumedAt;
-        try {
-          await options.recordSteerDelivery({
-            sessionId,
-            intentId: intent.intentId,
-            turnId: active.turnId,
-            text,
-            ...createConditionalObject({})
-              .addOptional(intent.attachments?.length ? { attachments: intent.attachments } : undefined)
-              .finish(),
-            timelineSequence: receipt.timelineSequence,
-            deliveredAt,
-          });
-        } catch {
-          const unresolved = await options.intents.markUnresolved({
-            sessionId,
-            intentId: intent.intentId,
-            targetTurnId: active.turnId,
-            unresolvedAt: now(),
-          });
-          if (!unresolved) throw new Error(`Steer ${intent.intentId} could not be durably marked unresolved`);
-          const current = await snapshot(sessionId, state);
-          notify({ type: "state", snapshot: current });
-          return Object.freeze({ effect: "unresolved", intentId: intent.intentId, snapshot: current });
-        }
-        notify({
-          type: "steer-delivered",
-          sessionId,
-          intentId: intent.intentId,
-          turnId: active.turnId,
-          text,
-          ...createConditionalObject({})
-            .addOptional(intent.attachments?.length ? { attachments: intent.attachments } : undefined)
-            .finish(),
-          deliveredAt,
-        });
-        const current = await snapshot(sessionId, state);
-        notify({ type: "state", snapshot: current });
-        return Object.freeze({ effect: "steered", intentId: intent.intentId, snapshot: current });
-      });
+      const settlement = deliverSteer(sessionId, state, active, steeringIntent, { held, explicit });
       return Object.freeze({ settlement });
     });
     return "settlement" in serialized ? await serialized.settlement : serialized.result;
@@ -1237,9 +1365,12 @@ export function createTurnInteractionController(
   };
   const wake = (sessionId: string): boolean => {
     const state = stateFor(sessionId);
-    if (closed || state.queuePaused) return false;
+    if (closed || resting || state.queuePaused) return false;
     scheduleDrain(sessionId, state, state.thinkingLevel);
     return true;
   };
-  return Object.freeze({ inspect, dispatch, withdraw, hold, wake, close });
+  const rest = (): void => {
+    resting = true;
+  };
+  return Object.freeze({ continueTurn, inspect, dispatch, withdraw, hold, wake, rest, close });
 }

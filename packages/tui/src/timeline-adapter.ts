@@ -139,12 +139,18 @@ function durableIdentities(entry: TuiTimelineEntry): readonly string[] {
  * nearest earlier entry the reload still contains, resolved by exact identity before the turn
  * alias that a prompt shares with its steers. When streamed text with no identity yet sat between
  * that entry and the note, the note also moves past that text's reloaded form. A note with no
- * earlier entry keeps its place at the top.
+ * earlier entry keeps its place at the top. A note that Noesis recorded comes with the reload.
  */
 export function withLocalNotes(
   durable: readonly TuiTimelineEntry[],
-  previous: readonly TuiTimelineEntry[],
+  shown: readonly TuiTimelineEntry[],
 ): readonly TuiTimelineEntry[] {
+  const recorded = new Set(
+    durable.flatMap((entry) => (entry.kind === "message" && entry.role === "system" ? [entry.text] : [])),
+  );
+  const previous = shown.filter(
+    (entry) => !(isLocalSystemMessage(entry) && entry.kind === "message" && recorded.has(entry.text)),
+  );
   if (!previous.some(isLocalSystemMessage)) return durable;
   const locate = (identities: readonly string[]): number => {
     for (const identity of identities) {
