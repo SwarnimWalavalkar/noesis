@@ -59,6 +59,11 @@ export interface FormElicitationRequest {
   readonly source: string;
   readonly title: string;
   readonly message: string;
+  /**
+   * One line the agent wrote about why it asks. A client shows it apart from everything else and
+   * marked as the agent's words, so it cannot pass for what Noesis says.
+   */
+  readonly agentReason?: string;
   readonly fields: readonly FormField[];
 }
 

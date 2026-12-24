@@ -181,9 +181,15 @@ describe.skipIf(process.platform === "win32")("noesis serve", () => {
     );
     expect(await triggers(["check", "deploy"])).toMatchObject({
       code: 1,
-      output: expect.stringContaining("noesis triggers secret deploy"),
+      output: expect.stringContaining("noesis secrets set deploy"),
     });
-    expect(await triggers(["secret", "deploy"], "a-long-enough-secret")).toMatchObject({ code: 0 });
+    expect(
+      await runNoesis(["secrets", "set", "deploy"], home, home, "a-long-enough-secret").ended(),
+    ).toMatchObject({ code: 0 });
+    expect(await runNoesis(["secrets"], home, home).ended()).toMatchObject({
+      code: 0,
+      output: expect.stringContaining("deploy"),
+    });
     expect(await triggers(["check", "deploy"])).toMatchObject({
       code: 0,
       output: expect.stringContaining("A signed test delivery arrived"),

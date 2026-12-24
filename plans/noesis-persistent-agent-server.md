@@ -192,7 +192,7 @@ The settings are:
 - `schedule`, for `cron`: five cron fields
 - `timezone`, for `cron`: an IANA name, by default the server's
 - `scheme`, for `webhook`: `github`, `slack`, or `standard`
-- `secret`, for `webhook`: the name of the signing secret. The value is in the protected credential store or in `NOESIS_WEBHOOK_SECRET_<NAME>`, and `noesis triggers secret <name>` asks for it
+- `secret`, for `webhook`: the name of the signing secret, one of the home's named secrets. The value is in `secrets.json` of the home or in `NOESIS_SECRET_<NAME>`, and `noesis secrets set <name>` or the tool `secrets.request` asks for it
 - `filter` (optional, for `webhook`): places in the JSON body or `header.<name>`, each with one value or a list of allowed values. All must match exactly. A condition compares one scalar value and never matches a list or an object in the body. Header names count in any case
 - `ignore` (optional, for `webhook`): the same, and any match drops the event
 - `session`: `fresh` for a new session on each event, or the name of one session that this trigger keeps
@@ -318,7 +318,7 @@ A review after this phase changed what counts as read, what a pass does with a f
 
 Still to do: run `noesis reflect --dry-run --since DATE` with a real model over real history that per-turn reflection covered. When the pass finds at least as much, remove the per-turn job, the session review job, and the switch.
 
-**Phase 6. Webhooks (built 2026-12-20).** `apps/noesis/src/webhooks.ts` holds the listener, the three signature checks, `filter` and `ignore`, and the block the model sees. `apps/noesis/src/unattended.ts` stores and admits deliveries, and `webhook_deliveries` records them. `apps/noesis/src/webhook-secrets.ts` keeps the secrets. The way in from the internet was decided on 2026-12-20: Tailscale Funnel to the local port. Slack Socket Mode and an always-on host were not chosen.
+**Phase 6. Webhooks (built 2026-12-20).** `apps/noesis/src/webhooks.ts` holds the listener, the three signature checks, `filter` and `ignore`, and the block the model sees. `apps/noesis/src/unattended.ts` stores and admits deliveries, and `webhook_deliveries` records them. `apps/noesis/src/secrets.ts` keeps named secrets, which a webhook trigger reads by name, with `noesis secrets` and the tools `secrets.request` and `secrets.list`. The way in from the internet was decided on 2026-12-20: Tailscale Funnel to the local port. Slack Socket Mode and an always-on host were not chosen.
 
 **Phase 7. Server commands and past results (built 2026-12-20).** `apps/noesis/src/server-commands.ts` holds `noesis server start`, `stop`, `restart`, `status`, `logs`, `install`, `uninstall`, and `invite`. `apps/noesis/src/server-service.ts` writes the launchd agent or the systemd user unit. The service manager starts a server again only after a failure, so a server that was told to stop stays stopped. Loading the service was not tried on a real launchd or systemd.
 

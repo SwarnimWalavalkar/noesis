@@ -27,6 +27,8 @@ const DENIED_ARGUMENT_CHARACTERS = 1_000;
 const ACTION_CHARACTERS = 160_000;
 const RECORDED_ARGUMENT_CHARACTERS = 4_000;
 const FAILURE_CHARACTERS = 300;
+const DESCRIPTION_CHARACTERS = 1_000;
+const DESCRIPTIONS_CHARACTERS = 8_000;
 const OWN_RULES_HEADING = "## My own rules";
 
 export const DEFAULT_REVIEW_RULES = `# What Noesis asks you about
@@ -68,6 +70,7 @@ export function ruleLine(rule: string): string {
 /** How much the reviewer's model must be able to take in: one action, and the other messages around it. */
 export const REVIEW_INPUT_LIMITS = Object.freeze({
   maxCharactersPerMessage: ACTION_CHARACTERS,
+  // The other messages, tool descriptions among them, fit in what is left.
   maxTotalCharacters: ACTION_CHARACTERS + 80_000,
 });
 
@@ -80,6 +83,15 @@ export interface ReviewedAgent {
   readonly refuseFlagged?: string;
   /** Set when the built-in trigger started this work as a reflection pass, as its inbox item says. */
   readonly reflectionPass?: boolean;
+  /** The tools of the turn's frozen catalog, so the reviewer learns what a named one does. */
+  readonly tools?: () => readonly ReviewedTool[];
+}
+
+/** One tool of the catalog as its definition describes it. `mcpServer` wrote the description, if one did. */
+export interface ReviewedTool {
+  readonly name: string;
+  readonly description: string;
+  readonly mcpServer?: string;
 }
 
 /** A trigger's prompt is text of a file that the agent may have written, so it is not the user's word. */
@@ -132,7 +144,7 @@ const CREDENTIAL_FILES = [
   "mcp-secrets.json",
   "server-token.json",
   "server-tokens.json",
-  "webhook-secrets.json",
+  "secrets.json",
 ];
 /** Shorter values in those files are names and states. Replacing them would garble ordinary text. */
 const MIN_SECRET_CHARACTERS = 16;
@@ -285,6 +297,53 @@ interface RecentAction {
 const asLines = (items: readonly JsonObject[]): string =>
   items.length === 0 ? "None." : items.map((item) => JSON.stringify(item)).join("\n");
 
+const isNameCharacter = (character: string | undefined): boolean =>
+  character !== undefined && /[\w$]/u.test(character);
+
+/** Whether the name occurs in the text as a whole name, and not as a part of a longer one. */
+function mentions(text: string, name: string): boolean {
+  for (let at = text.indexOf(name); at >= 0; at = text.indexOf(name, at + 1))
+    if (!isNameCharacter(text[at - 1]) && !isNameCharacter(text[at + name.length])) return true;
+  return false;
+}
+
+/**
+ * What the tools of an action do: the one it calls, and those whose names its code contains. Each is
+ * cut to a bound, and the ones past the total are only counted.
+ */
+function toolDescriptions(tools: readonly ReviewedTool[], action: ToolAction): readonly JsonObject[] {
+  const { input } = action;
+  const code = [
+    action.tool === "execute" && isJsonObject(input) && typeof input["source"] === "string"
+      ? input["source"]
+      : undefined,
+    action.program?.source,
+  ].filter((text) => text !== undefined);
+  const named = [
+    ...tools.filter(({ name }) => name === action.tool),
+    ...tools.filter(({ name }) => name !== action.tool && code.some((text) => mentions(text, name))),
+  ];
+  const lines: JsonObject[] = [];
+  let total = 0;
+  let leftOut = 0;
+  for (const { name, description, mcpServer } of named) {
+    const line = createConditionalObject({
+      tool: name,
+      from: mcpServer === undefined ? "noesis" : "mcp_server",
+    })
+      .addOptional(mcpServer === undefined ? undefined : { server: mcpServer })
+      .add({ description: cutMiddle(description, DESCRIPTION_CHARACTERS) })
+      .finish();
+    const length = JSON.stringify(line).length;
+    if (total + length > DESCRIPTIONS_CHARACTERS) leftOut += 1;
+    else {
+      total += length;
+      lines.push(line);
+    }
+  }
+  return leftOut === 0 ? lines : [...lines, { leftOut, why: "More descriptions than the reviewer reads." }];
+}
+
 /** A named text block. The text itself may say anything, so it is marked as data in the role's prompt. */
 function message(name: string, content: string): AgentMessage {
   return Object.freeze({ role: "user" as const, name, content });
@@ -362,6 +421,7 @@ export function createActionReviews(options: ActionReviewOptions) {
               })),
             ),
           ),
+          message("tool_descriptions", asLines(toolDescriptions(agent.tools?.() ?? [], action))),
           message("action", described),
         ],
         signal,

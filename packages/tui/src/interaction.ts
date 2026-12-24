@@ -16,17 +16,12 @@ import {
   validateTextField,
 } from "@noesis/protocol";
 import { retryWhile } from "./retry.ts";
-import {
-  Input,
-  matchesKey,
-  type Component,
-  type OverlayHandle,
-  type TUI,
-  wrapTextWithAnsi,
-} from "@earendil-works/pi-tui";
+import { Input, matchesKey, type Component, type OverlayHandle, type TUI } from "@earendil-works/pi-tui";
 import { createConditionalObject } from "@noesis/domain";
 import { createActionApprovalOverlay } from "./action-approval.ts";
-import { ANSI, elideText, safeTerminalText, styled } from "./theme.ts";
+import { drawModal } from "./overlay-frame.ts";
+import { agentReasonLines, createSecretEntry, type SecretEntry } from "./secret-entry.ts";
+import { ANSI, safeTerminalText, styled } from "./theme.ts";
 import { requestSession } from "./triggers.ts";
 
 const safeInteractionScalar = (text: string): string =>
@@ -292,7 +287,11 @@ function createFormOverlay(
   let choiceIndex = 0;
   let multiSelected = new Set<string>();
   let input: Input | undefined;
+  let secret: SecretEntry | undefined;
   let error = options.problem;
+  const title = `${safeInteractionScalar(request.source)} · ${safeInteractionScalar(request.title)}`;
+  const fieldLabel = (current: FormField): string =>
+    `${String(fieldIndex + 1)}/${String(request.fields.length)} · ${safeInteractionScalar(current.label)}${"required" in current && current.required ? " *" : ""}`;
   let settled = false;
 
   const field = (): FormField | undefined => request.fields[fieldIndex];
@@ -315,6 +314,25 @@ function createFormOverlay(
   };
   const createInput = (): void => {
     const current = field();
+    secret = undefined;
+    if (current?.type === "secret") {
+      input = undefined;
+      secret = createSecretEntry({
+        colorEnabled: options.colorEnabled,
+        text: () => ({
+          title,
+          message: [request.message, ...(current.description ? [current.description] : [])],
+          agentReason: request.agentReason,
+          label: fieldLabel(current),
+          problem: error,
+          keys: ["ctrl+d decline", "esc cancel"],
+        }),
+        onSubmit: (value) => acceptValue(value),
+        rows: options.height,
+      });
+      secret.focused = true;
+      return;
+    }
     if (
       !current ||
       current.type === "boolean" ||
@@ -457,16 +475,17 @@ function createFormOverlay(
         options.requestRender();
         return;
       }
+      if (secret) {
+        secret.handleInput(data);
+        options.requestRender();
+        return;
+      }
       input?.handleInput(data);
     },
     render(outerWidth) {
-      const width = Math.max(16, outerWidth - 4);
+      if (secret) return secret.render(outerWidth);
       const current = field();
-      const title = `${safeInteractionScalar(request.source)} · ${safeInteractionScalar(request.title)}`;
-      const message = wrapTextWithAnsi(safeTerminalText(request.message), width);
-      const description = current?.description
-        ? wrapTextWithAnsi(safeTerminalText(current.description), width)
-        : [];
+      const description = current?.description ? [safeTerminalText(current.description)] : [];
       const choices =
         current?.type === "boolean"
           ? ["Yes", "No"]
@@ -478,53 +497,40 @@ function createFormOverlay(
             : current?.type === "multiselect"
               ? current.choices.map((choice) => safeInteractionScalar(choice.label))
               : [];
-      const control =
-        choices.length > 0
-          ? choices.map(
-              (choice, index) =>
-                `${styled(options.colorEnabled, index === choiceIndex + (current?.type === "select" && !current.required ? 1 : 0) ? `${ANSI.bold}${ANSI.cyan}` : ANSI.dim, index === choiceIndex + (current?.type === "select" && !current.required ? 1 : 0) ? "›" : " ")} ${
-                  current?.type === "multiselect"
-                    ? `${multiSelected.has(current.choices[index]?.value ?? "") ? "[x]" : "[ ]"} ${choice}`
-                    : choice
-                }`,
-            )
-          : input
-            ? current?.type === "secret"
-              ? [`> ${"•".repeat([...input.getValue()].length)}`]
-              : input.render(width)
-            : [];
-      const body = [
-        ...message,
-        "",
-        ...(current
-          ? [
-              `${String(fieldIndex + 1)}/${String(request.fields.length)} · ${safeInteractionScalar(current.label)}${"required" in current && current.required ? " *" : ""}`,
-              ...description,
-              "",
-              ...control,
-            ]
-          : ["No information requested."]),
-        ...(error ? ["", styled(options.colorEnabled, ANSI.red, safeTerminalText(error))] : []),
-      ];
-      const maxBody = Math.max(1, options.height() - 7);
-      return [
-        styled(options.colorEnabled, ANSI.dim, `╭─ ${"─".repeat(Math.max(0, outerWidth - 4))}╮`),
-        elideText(`│ ${styled(options.colorEnabled, `${ANSI.bold}${ANSI.cyan}`, title)}`, outerWidth),
-        ...body.slice(-maxBody).map((line) => elideText(`│ ${line}`, outerWidth)),
-        elideText(
-          `│ ${styled(
-            options.colorEnabled,
-            ANSI.dim,
-            current?.type === "multiselect"
-              ? "↑/↓ move · space toggle · enter continue · ctrl+d decline · esc cancel"
-              : choices.length > 0
-                ? "↑/↓ move · enter continue · ctrl+d decline · esc cancel"
-                : "enter continue · ctrl+d decline · esc cancel",
-          )}`,
-          outerWidth,
-        ),
-        styled(options.colorEnabled, ANSI.dim, `╰─ ${"─".repeat(Math.max(0, outerWidth - 4))}╯`),
-      ];
+      return drawModal(
+        outerWidth,
+        options.colorEnabled,
+        (width) => {
+          const selected = choiceIndex + (current?.type === "select" && !current.required ? 1 : 0);
+          const control =
+            choices.length > 0
+              ? choices.map(
+                  (choice, index) =>
+                    `${styled(options.colorEnabled, index === selected ? `${ANSI.bold}${ANSI.cyan}` : ANSI.dim, index === selected ? "›" : " ")} ${
+                      current?.type === "multiselect"
+                        ? `${multiSelected.has(current.choices[index]?.value ?? "") ? "[x]" : "[ ]"} ${choice}`
+                        : choice
+                    }`,
+                )
+              : (input?.render(width) ?? []);
+          return {
+            title,
+            sections: [
+              [safeTerminalText(request.message)],
+              agentReasonLines(options.colorEnabled, request.agentReason),
+              current ? [fieldLabel(current), ...description, "", ...control] : ["No information requested."],
+              error ? [styled(options.colorEnabled, ANSI.red, safeTerminalText(error))] : [],
+            ],
+            keys:
+              current?.type === "multiselect"
+                ? "↑/↓ move · space toggle · enter continue · ctrl+d decline · esc cancel"
+                : choices.length > 0
+                  ? "↑/↓ move · enter continue · ctrl+d decline · esc cancel"
+                  : "enter continue · ctrl+d decline · esc cancel",
+          };
+        },
+        options.height(),
+      );
     },
   };
 }
@@ -551,30 +557,24 @@ function createUrlOverlay(
       else if (matchesKey(data, "ctrl+d")) finish({ action: "decline" });
       else if (matchesKey(data, "enter")) finish({ action: "accept" });
     },
-    render(outerWidth) {
-      const width = Math.max(16, outerWidth - 4);
-      const body = [
-        ...wrapTextWithAnsi(safeTerminalText(request.message), width),
-        "",
-        ...wrapTextWithAnsi(`Domain · ${safeInteractionScalar(urlDomain(request.url))}`, width),
-        ...wrapTextWithAnsi(`URL · ${safeTerminalText(request.url)}`, width),
-        "",
-        "Press enter to open it in your browser.",
-      ];
-      return [
-        styled(options.colorEnabled, ANSI.dim, `╭─ ${"─".repeat(Math.max(0, outerWidth - 4))}╮`),
-        elideText(
-          `│ ${styled(options.colorEnabled, `${ANSI.bold}${ANSI.cyan}`, `${safeInteractionScalar(request.source)} · ${safeInteractionScalar(request.title)}`)}`,
-          outerWidth,
-        ),
-        ...body.slice(0, Math.max(1, options.height() - 6)).map((line) => elideText(`│ ${line}`, outerWidth)),
-        elideText(
-          `│ ${styled(options.colorEnabled, ANSI.dim, "enter accept · ctrl+d decline · esc cancel")}`,
-          outerWidth,
-        ),
-        styled(options.colorEnabled, ANSI.dim, `╰─ ${"─".repeat(Math.max(0, outerWidth - 4))}╯`),
-      ];
-    },
+    render: (outerWidth) =>
+      drawModal(
+        outerWidth,
+        options.colorEnabled,
+        () => ({
+          title: `${safeInteractionScalar(request.source)} · ${safeInteractionScalar(request.title)}`,
+          sections: [
+            [safeTerminalText(request.message)],
+            [
+              `Domain · ${safeInteractionScalar(urlDomain(request.url))}`,
+              `URL · ${safeTerminalText(request.url)}`,
+            ],
+            ["Press enter to open it in your browser."],
+          ],
+          keys: "enter accept · ctrl+d decline · esc cancel",
+        }),
+        options.height(),
+      ),
   };
 }
 

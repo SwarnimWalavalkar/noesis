@@ -25,6 +25,7 @@ import {
 } from "./theme.ts";
 import { NOESIS_STARTUP_NOTES, pickStartupNote } from "./startup-note.ts";
 import { createSelectTheme } from "./safe-editor.ts";
+import { createSecretEntry } from "./secret-entry.ts";
 export interface OnboardingSurfaceChoice {
   readonly id: string;
   readonly label: string;
@@ -59,7 +60,6 @@ export class OnboardingInterruptedError extends Error {
 }
 const CHOICE_HINT = "↑/↓ move · 1-9 jump · enter select · ctrl+c cancel";
 const TEXT_HINT = "enter accept · ctrl+c cancel";
-const SECRET_HINT = "Input hidden · enter accept · ctrl+c cancel";
 const WAITING_HINT = "ctrl+c cancel";
 const WAITING_DELAY_MS = 200;
 const ELAPSED_INTERVAL_MS = 1000;
@@ -81,8 +81,10 @@ type TranscriptEntry =
     };
 interface ActiveBody {
   readonly component: Component;
-  readonly rows: number;
-  readonly hint: string;
+  /** How many rows it takes at a width. */
+  readonly rows: (width: number) => number;
+  /** The keys below it, unless it shows its question and keys itself. */
+  readonly hint: string | undefined;
 }
 export function onboardingHeaderLines(
   width: number,
@@ -144,27 +146,6 @@ function renderTranscriptEntry(entry: TranscriptEntry, width: number, colorEnabl
     .flatMap((line) => (line ? wrapTextWithAnsi(line, width) : [""]))
     .map((line) => styled(colorEnabled, ANSI.dim, line));
 }
-function createMaskedInput(
-  input: Input,
-  colorEnabled: boolean,
-): Component & {
-  focused: boolean;
-} {
-  return {
-    get focused() {
-      return input.focused;
-    },
-    set focused(focused: boolean) {
-      input.focused = focused;
-    },
-    handleInput: (data) => input.handleInput(data),
-    invalidate: () => input.invalidate(),
-    render(width) {
-      const masked = "•".repeat([...input.getValue()].length);
-      return [elideText(`${styled(colorEnabled, ANSI.dim, "> ")}${masked}`, Math.max(0, width))];
-    },
-  };
-}
 function createChoiceBody(
   choices: readonly OnboardingSurfaceChoice[],
   defaultId: string,
@@ -190,7 +171,7 @@ function createChoiceBody(
   if (defaultIndex >= 0) list.setSelectedIndex(defaultIndex);
   list.onSelect = (item) => onSelect(item.value);
   return {
-    rows: Math.min(rows, choices.length) + (choices.length > rows ? 1 : 0),
+    rows: () => Math.min(rows, choices.length) + (choices.length > rows ? 1 : 0),
     hint: CHOICE_HINT,
     component: {
       invalidate: () => list.invalidate(),
@@ -263,22 +244,24 @@ export async function runNoesisOnboardingTui<T>(
         note: startupNote,
         updateNotice,
       });
-      const hintRows = height >= 8 && active ? 1 : 0;
+      const hintRows = height >= 8 && active?.hint !== undefined ? 1 : 0;
       // Questions wrap rather than elide: an authentication prompt can carry a long placeholder
       // that the reader needs in full to know what to paste.
-      const questionLines = question
-        ? [
-            "",
-            ...wrapTextWithAnsi(safeTerminalText(question), Math.max(1, inner - 2)).map((line, index) =>
-              index === 0
-                ? `${styled(colorEnabled, `${ANSI.bold}${ANSI.cyan}`, "›")} ${styled(colorEnabled, ANSI.bold, line)}`
-                : `  ${styled(colorEnabled, ANSI.bold, line)}`,
-            ),
-          ]
-        : [];
+      // A body without a hint of its own shows its question itself.
+      const questionLines =
+        question && active?.hint !== undefined
+          ? [
+              "",
+              ...wrapTextWithAnsi(safeTerminalText(question), Math.max(1, inner - 2)).map((line, index) =>
+                index === 0
+                  ? `${styled(colorEnabled, `${ANSI.bold}${ANSI.cyan}`, "›")} ${styled(colorEnabled, ANSI.bold, line)}`
+                  : `  ${styled(colorEnabled, ANSI.bold, line)}`,
+              ),
+            ]
+          : [];
       const transcriptRows = Math.max(
         0,
-        height - header.length - questionLines.length - hintRows - (active?.rows ?? 0),
+        height - header.length - questionLines.length - hintRows - (active?.rows(inner) ?? 0),
       );
       const lines = entries.flatMap((entry) => renderTranscriptEntry(entry, inner, colorEnabled));
       const transcript = transcriptRows > 0 ? lines.slice(-transcriptRows) : [];
@@ -288,7 +271,7 @@ export async function runNoesisOnboardingTui<T>(
   const hintView: Component = {
     invalidate() {},
     render: (width) =>
-      terminal.rows >= 8 && active
+      terminal.rows >= 8 && active?.hint !== undefined
         ? [elideText(styled(colorEnabled, ANSI.dim, active.hint), Math.max(0, width))]
         : [],
   };
@@ -311,7 +294,7 @@ export async function runNoesisOnboardingTui<T>(
     );
     loader = next;
     // Loader prefixes its message with a blank spacer row.
-    active = { component: next, rows: 2, hint: WAITING_HINT };
+    active = { component: next, rows: () => 2, hint: WAITING_HINT };
     body.clear();
     body.addChild(next);
     next.start();
@@ -388,13 +371,7 @@ export async function runNoesisOnboardingTui<T>(
     });
   const choiceRows = (count: number): number =>
     Math.max(1, Math.min(count, MAX_CHOICE_ROWS, Math.max(1, terminal.rows - 6)));
-  const textBody = (
-    initial: string,
-    masked: boolean,
-    resolve: (value: string) => void,
-  ): Omit<ActiveBody, "hint"> & {
-    readonly hint: string;
-  } => {
+  const textBody = (initial: string, resolve: (value: string) => void): ActiveBody => {
     const input = new Input();
     if (initial) {
       input.setValue(initial);
@@ -402,11 +379,15 @@ export async function runNoesisOnboardingTui<T>(
       input.handleInput("\u0005");
     }
     input.onSubmit = (value) => resolve(value);
-    return {
-      rows: 1,
-      hint: masked ? SECRET_HINT : TEXT_HINT,
-      component: masked ? createMaskedInput(input, colorEnabled) : input,
-    };
+    return { rows: () => 1, hint: TEXT_HINT, component: input };
+  };
+  const secretBody = (message: string, resolve: (value: string) => void): ActiveBody => {
+    const entry = createSecretEntry({
+      colorEnabled,
+      text: () => ({ title: message, keys: ["ctrl+c cancel"] }),
+      onSubmit: resolve,
+    });
+    return { rows: (width) => entry.render(width).length, hint: undefined, component: entry };
   };
   const surface: OnboardingSurface = {
     signal: abortController.signal,
@@ -423,14 +404,14 @@ export async function runNoesisOnboardingTui<T>(
       ask<string>(
         (resolve) => ({
           prompt: message,
-          ...textBody(defaultValue, false, resolve),
+          ...textBody(defaultValue, resolve),
         }),
         options,
         (value) => value,
       ),
     secret: (message, options) =>
       ask<string>(
-        (resolve) => ({ prompt: message, ...textBody("", true, resolve) }),
+        (resolve) => ({ prompt: message, ...secretBody(message, resolve) }),
         options,
         (value) => "•".repeat(Math.min(12, [...value].length)),
       ),

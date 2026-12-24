@@ -14,12 +14,13 @@ import {
   type OverlayHandle,
   type SelectListTheme,
   type TUI,
-  visibleWidth,
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import { createConditionalObject } from "@noesis/domain";
 import { retryWhile } from "./retry.ts";
-import { ANSI, elideText, safeTerminalText, styled } from "./theme.ts";
+import { drawModal } from "./overlay-frame.ts";
+import { createSecretEntry, type SecretEntry } from "./secret-entry.ts";
+import { ANSI, safeTerminalText, styled } from "./theme.ts";
 
 interface AuthPromptBody extends Component {
   readonly handleInput: (data: string) => void;
@@ -52,39 +53,8 @@ export interface TuiProviderAuthOrchestration {
   readonly dispose: () => void;
 }
 
-const SECRET_HINT = "Input hidden · enter continue · esc cancel";
 const TEXT_HINT = "enter continue · esc cancel";
 const SELECT_HINT = "↑/↓ move · enter select · esc cancel";
-
-const padded = (text: string, width: number): string => {
-  const bounded = elideText(text, Math.max(0, width));
-  return `${bounded}${" ".repeat(Math.max(0, width - visibleWidth(bounded)))}`;
-};
-
-const row = (text: string, width: number, colorEnabled: boolean): string => {
-  const boundedWidth = Math.max(12, Math.floor(width));
-  const innerWidth = Math.max(0, boundedWidth - 4);
-  return `${styled(colorEnabled, ANSI.dim, "│")} ${padded(text, innerWidth)} ${styled(colorEnabled, ANSI.dim, "│")}`;
-};
-
-const rule = (width: number, colorEnabled: boolean, top: boolean): string => {
-  const boundedWidth = Math.max(12, Math.floor(width));
-  return styled(
-    colorEnabled,
-    ANSI.dim,
-    `${top ? "╭" : "╰"}${"─".repeat(Math.max(0, boundedWidth - 2))}${top ? "╮" : "╯"}`,
-  );
-};
-
-function createMaskedInput(input: Input, colorEnabled: boolean): Component {
-  return {
-    invalidate: () => input.invalidate(),
-    render(width) {
-      const mask = "•".repeat([...input.getValue()].length);
-      return [elideText(`${styled(colorEnabled, ANSI.dim, "> ")}${mask}`, Math.max(0, width))];
-    },
-  };
-}
 
 function createAuthOverlay(options: {
   readonly providerName: string;
@@ -96,15 +66,19 @@ function createAuthOverlay(options: {
   readonly abort: () => void;
 }): AuthOverlay {
   const notes: string[] = [options.reason];
+  const authTitle = (): string => `AUTHENTICATE · ${safeTerminalText(options.providerName)}`;
   let focused = false;
   let question: string | undefined;
   let hint = "Preparing authentication · esc cancel";
   let body: AuthPromptBody | undefined;
+  /** The secret being asked for, which the shared secret entry draws in place of this overlay. */
+  let secret: SecretEntry | undefined;
   let rejectPrompt: ((cause: Error) => void) | undefined;
 
   const clearBody = (): void => {
     body?.clear();
     body = undefined;
+    secret = undefined;
     rejectPrompt = undefined;
     question = undefined;
     hint = "Finishing authentication · esc cancel";
@@ -169,14 +143,32 @@ function createAuthOverlay(options: {
           handleInput: (data) => list.handleInput(data),
           clear: () => undefined,
         };
+      } else if (next.type === "secret") {
+        const asked = question;
+        const entry = createSecretEntry({
+          colorEnabled: options.colorEnabled,
+          text: () => ({
+            title: authTitle(),
+            message: notes.slice(-5),
+            label: asked === undefined ? undefined : `› ${asked}`,
+            keys: ["esc cancel"],
+          }),
+          onSubmit: settle,
+        });
+        entry.focused = focused;
+        secret = entry;
+        body = {
+          render: (width) => entry.render(width),
+          invalidate: () => entry.invalidate(),
+          handleInput: (data) => entry.handleInput(data),
+          clear: entry.clear,
+        };
       } else {
         const input = new Input();
         input.onSubmit = settle;
-        const masked = next.type === "secret";
-        hint = masked ? SECRET_HINT : TEXT_HINT;
+        hint = TEXT_HINT;
         body = {
-          render: (width) =>
-            masked ? createMaskedInput(input, options.colorEnabled).render(width) : input.render(width),
+          render: (width) => input.render(width),
           invalidate: () => input.invalidate(),
           handleInput: (data) => input.handleInput(data),
           clear: () => input.setValue(""),
@@ -223,41 +215,23 @@ function createAuthOverlay(options: {
     },
     invalidate: () => body?.invalidate(),
     render(width) {
-      const boundedWidth = Math.max(12, Math.floor(width));
-      const innerWidth = Math.max(1, boundedWidth - 4);
-      const lines = [
-        rule(boundedWidth, options.colorEnabled, true),
-        row(
-          styled(
-            options.colorEnabled,
-            `${ANSI.bold}${ANSI.cyan}`,
-            `AUTHENTICATE · ${safeTerminalText(options.providerName)}`,
-          ),
-          boundedWidth,
-          options.colorEnabled,
-        ),
-        row("", boundedWidth, options.colorEnabled),
-      ];
-      for (const note of notes.slice(-5))
-        for (const line of wrapTextWithAnsi(safeTerminalText(note), innerWidth))
-          lines.push(row(styled(options.colorEnabled, ANSI.dim, line), boundedWidth, options.colorEnabled));
-      if (question) {
-        lines.push(row("", boundedWidth, options.colorEnabled));
-        for (const [index, line] of wrapTextWithAnsi(safeTerminalText(question), innerWidth).entries())
-          lines.push(
-            row(
-              styled(options.colorEnabled, ANSI.bold, `${index === 0 ? "› " : "  "}${line}`),
-              boundedWidth,
-              options.colorEnabled,
-            ),
-          );
-      }
-      if (body)
-        for (const line of body.render(innerWidth)) lines.push(row(line, boundedWidth, options.colorEnabled));
-      lines.push(row("", boundedWidth, options.colorEnabled));
-      lines.push(row(styled(options.colorEnabled, ANSI.dim, hint), boundedWidth, options.colorEnabled));
-      lines.push(rule(boundedWidth, options.colorEnabled, false));
-      return lines;
+      if (secret) return secret.render(width);
+      const current = body;
+      return drawModal(width, options.colorEnabled, (inner) => ({
+        title: authTitle(),
+        sections: [
+          notes.slice(-5).map((note) => styled(options.colorEnabled, ANSI.dim, safeTerminalText(note))),
+          [
+            ...(question
+              ? wrapTextWithAnsi(safeTerminalText(question), Math.max(1, inner - 2)).map((line, index) =>
+                  styled(options.colorEnabled, ANSI.bold, `${index === 0 ? "› " : "  "}${line}`),
+                )
+              : []),
+            ...(current ? current.render(inner) : []),
+          ],
+        ],
+        keys: hint,
+      }));
     },
   };
 }

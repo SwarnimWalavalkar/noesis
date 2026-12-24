@@ -48,6 +48,7 @@ import {
   type JsonValue,
   toJsonValue,
 } from "@noesis/domain";
+import { askForSecrets } from "./secrets.ts";
 /** What can be done with MCP servers, in either scope. */
 interface McpServerManagement {
   readonly inspectMcpServer: (
@@ -275,18 +276,21 @@ async function presentElicitation(
     signal,
     origin,
   );
+  // MCP has no answer for a form that nobody can show, so the server is told it was cancelled.
   const response: McpElicitResult =
-    result.action === "accept"
-      ? {
-          action: "accept",
-          content: Object.fromEntries(
-            Object.entries(result.values).map(([name, value]) => [
-              name,
-              typeof value === "object" ? Array.from(value) : value,
-            ]),
-          ),
-        }
-      : { action: result.action };
+    result.action === "unavailable"
+      ? { action: "cancel" }
+      : result.action === "accept"
+        ? {
+            action: "accept",
+            content: Object.fromEntries(
+              Object.entries(result.values).map(([name, value]) => [
+                name,
+                typeof value === "object" ? Array.from(value) : value,
+              ]),
+            ),
+          }
+        : { action: result.action };
   return validateMcpElicitationResult(request, response);
 }
 function clientConfig(config: McpServerConfig): ClientMcpServerConfig {
@@ -889,23 +893,22 @@ function createScopeServers(
       ]),
     ];
     if (secretNames.length > 0) {
-      const result = await input.requests.ask.elicitForm(
+      const answer = await askForSecrets(
+        input.requests.ask.elicitForm,
         {
           source: name,
           title: "Authenticate MCP server",
           message: `Enter credentials for ${scope}/${name}. Values are saved in protected credential storage and restored automatically after restart. For HTTP headers, enter the complete value (for example, Bearer followed by the token).`,
-          fields: secretNames.map((name) => ({ name, label: name, type: "secret", required: true })),
+          secrets: secretNames.map((name) => ({ name, label: name })),
         },
         signal,
         origin,
       );
       signal.throwIfAborted();
-      if (result.action !== "accept") throw new Error("MCP authentication was cancelled or declined");
-      const values = secretNames.map((name) => {
-        const value = result.values[name];
-        if (typeof value !== "string" || value.length === 0) throw new Error(`Missing credential ${name}`);
-        return { name, value };
-      });
+      if (answer.status === "unavailable")
+        throw new Error(`MCP authentication needs a client: ${answer.message}`);
+      if (answer.status === "cancelled") throw new Error("MCP authentication was cancelled or declined");
+      const values = Object.entries(answer.values).map(([name, value]) => ({ name, value }));
       // A concurrent edit must never redirect newly entered credentials to another server.
       const current = installed.servers.get(name);
       if (!current || serverIdentity(current) !== serverIdentity(server))

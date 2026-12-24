@@ -20,7 +20,7 @@ export interface CliInput {
   readonly allowAnyAddress: boolean;
   /** `serve --webhooks HOST:PORT` takes webhooks there. `config set --webhooks` keeps it, or `off`. */
   readonly webhooks?: string;
-  /** The name of the secret that `triggers secret NAME` asks for, or with `--remove` forgets. */
+  /** The secret of `secrets set NAME` and `secrets remove NAME`. */
   readonly secretName?: string;
   /** The trigger of `triggers runs NAME` and `triggers check NAME`. */
   readonly triggerName?: string;
@@ -32,7 +32,6 @@ export interface CliInput {
   readonly json: boolean;
   /** `reflect --last` prints what the last pass reported. */
   readonly last: boolean;
-  readonly remove: boolean;
   /** `server token --new` replaces the token. */
   readonly newToken: boolean;
   /** `--server URL`, or the server `server login` is for. */
@@ -69,6 +68,7 @@ const COMMANDS = new Set([
   "serve",
   "server",
   "triggers",
+  "secrets",
   "reflect",
   "pause",
   "resume",
@@ -102,6 +102,7 @@ const SHORT_OPTIONS = new Map([
   ["-n", "--count"],
 ]);
 const SKILL_COMMANDS = new Set(["list", "install", "update", "remove"]);
+const SECRET_COMMANDS = new Set(["set", "list", "remove"]);
 // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
 const AGENT_OPTIONS = ["--provider", "--model", "--thinking-level"] as const;
 // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
@@ -125,7 +126,6 @@ const FLAG_OPTIONS = [
   "--standalone",
   "--allow-any-address",
   "--new",
-  "--remove",
   "--dry-run",
   "--last",
   "--follow",
@@ -197,7 +197,7 @@ export function parseArgs(argv: readonly string[]): CliInput {
   const command = args[0] === undefined || args[0].startsWith("--") ? "tui" : args[0];
   if (!COMMANDS.has(command))
     throw new Error(
-      `Unknown command ${command}. Use tui, run, serve, server, triggers, reflect, pause, resume, onboard, inspect, rebuild, config, auth, skills, learning, update, or help.`,
+      `Unknown command ${command}. Use tui, run, serve, server, triggers, secrets, reflect, pause, resume, onboard, inspect, rebuild, config, auth, skills, learning, update, or help.`,
     );
   const commandIndex = command === "tui" && args[0]?.startsWith("--") ? -1 : 0;
   const consumed = new Set<number>();
@@ -273,22 +273,29 @@ export function parseArgs(argv: readonly string[]): CliInput {
       if (!server) throw new Error("server login requires the server's address, such as http://HOST:PORT");
     } else if (operands[1]) throw new Error(`Unexpected server argument ${operands[1]}`);
     if (operands[2]) throw new Error("server login takes only an address. It asks for the token.");
+  } else if (command === "secrets") {
+    const [action = "list", name] = operands;
+    subcommand = action;
+    if (!SECRET_COMMANDS.has(action))
+      throw new Error("Unknown secrets command. Use secrets list, secrets set NAME, or secrets remove NAME.");
+    if (action === "list") {
+      if (name !== undefined) throw new Error(`Unexpected secrets argument ${name}`);
+    } else {
+      secretName = name;
+      if (secretName === undefined) throw new Error(`secrets ${action} requires the name of a secret`);
+      if (operands[2])
+        throw new Error(
+          `secrets ${action} takes only a name.${action === "set" ? " It asks for the secret." : ""}`,
+        );
+    }
   } else if (command === "triggers" && operands[0] !== undefined) {
     const [action, name] = operands;
     subcommand = action;
-    if (action === "secret") {
-      secretName = name;
-      if (secretName === undefined)
-        throw new Error("triggers secret requires the name that the trigger file gives its secret");
-      if (operands[2]) throw new Error("triggers secret takes only a name. It asks for the secret.");
-    } else if (action === "runs" || action === "check") {
+    if (action === "runs" || action === "check") {
       triggerName = name;
       if (triggerName === undefined) throw new Error(`triggers ${action} requires the name of a trigger`);
       if (operands[2]) throw new Error(`Unexpected triggers argument ${operands[2]}`);
-    } else
-      throw new Error(
-        "Unknown triggers command. Use triggers, triggers runs, triggers check, or triggers secret.",
-      );
+    } else throw new Error("Unknown triggers command. Use triggers, triggers runs, or triggers check.");
   } else if (command === "run") {
     prompt = operands[0];
     if (operands[1]) throw new Error("run takes one prompt. Put quotes around it.");
@@ -305,7 +312,6 @@ export function parseArgs(argv: readonly string[]): CliInput {
     for (const name of AGENT_OPTIONS) allowedOptions.add(name);
   if (command === "config" && subcommand === "set")
     for (const name of ["--listen", "--webhooks"]) allowedOptions.add(name);
-  if (command === "triggers" && subcommand === "secret") allowedOptions.add("--remove");
   if (command === "triggers" && subcommand === "runs")
     for (const name of ["--count", "--json"]) allowedOptions.add(name);
   if (command === "server" && subcommand === "token") allowedOptions.add("--new");
@@ -316,8 +322,7 @@ export function parseArgs(argv: readonly string[]): CliInput {
   if (command === "tui" || command === "run")
     for (const name of ["--continue", "--trust-workspace", "--server", "--standalone"])
       allowedOptions.add(name);
-  if (["triggers", "reflect", "pause", "resume"].includes(command) && subcommand !== "secret")
-    allowedOptions.add("--server");
+  if (["triggers", "reflect", "pause", "resume"].includes(command)) allowedOptions.add("--server");
   if (command === "reflect") for (const name of ["--dry-run", "--since", "--last"]) allowedOptions.add(name);
   if (command === "tui") allowedOptions.add("--resume");
   if (command === "run") allowedOptions.add("--session");
@@ -403,7 +408,6 @@ export function parseArgs(argv: readonly string[]): CliInput {
       allowAnyAddress: flags.has("--allow-any-address"),
       standalone: flags.has("--standalone"),
       newToken: flags.has("--new"),
-      remove: flags.has("--remove"),
       dryRun: flags.has("--dry-run"),
       last: flags.has("--last"),
       follow: flags.has("--follow"),

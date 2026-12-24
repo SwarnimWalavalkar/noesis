@@ -9,6 +9,7 @@ Usage:
                                Look after the server that works in the background
   noesis triggers              See what runs on a schedule or when a webhook arrives
   noesis pause | resume        Stop everything triggers started, or let them run again
+  noesis secrets               List the named secrets, such as those that webhooks sign with
   noesis reflect               Look for lessons in the last turns now
   noesis onboard               Set Noesis up
   noesis update                Install the newest release
@@ -19,6 +20,7 @@ More about one subject, with noesis help SUBJECT:
   server        Run, inspect, restart, and install the server
   triggers      Runs, checks, pauses, and the names of triggers
   webhooks      Start a trigger when something happens elsewhere
+  secrets       Keep named secrets, such as the signing secret of a webhook
   reflection    What Noesis learns from past turns
   devices       Use this Noesis from another computer
   agent         Choose the provider, the model, and the reasoning level
@@ -74,7 +76,6 @@ Both take the options of \`noesis help agent\` and --server of \`noesis help dev
   noesis triggers              List them: when each runs next and how it last went
   noesis triggers runs NAME    Print its last runs. -n COUNT prints more or fewer, --json as data
   noesis triggers check NAME   Look at everything it needs to run, and say what to do about the rest
-  noesis triggers secret NAME  Keep the secret of a webhook. See noesis help webhooks
   noesis pause                 Stop everything triggers started, and start nothing more
   noesis resume                Let triggers run again
   --server URL                 The triggers of a server on another device`,
@@ -84,10 +85,17 @@ Both take the options of \`noesis help agent\` and --server of \`noesis help dev
                                internet, and senders use https://YOUR-MACHINE/hooks/TRIGGER
   noesis server restart        Start the server again, so that it does
   noesis serve --webhooks HOST:PORT   The same for one server in this terminal
-  noesis triggers secret NAME  Ask for the secret that a trigger file names, or read it from standard
-                               input, and keep it. --remove forgets it. The environment variable
-                               NOESIS_WEBHOOK_SECRET_NAME of the server replaces it
+  noesis secrets set NAME      Keep the secret that a trigger file names. See noesis help secrets
   noesis triggers check NAME   Send a signed test delivery that starts nothing, and say what is wrong`,
+  secrets: `Secrets:
+  Named secrets are kept on this computer in secrets.json of the home, readable only by you.
+  A webhook trigger names the secret its sender signs with. Noesis can also ask you for one.
+
+  noesis secrets               List their names, never their values
+  noesis secrets set NAME      Ask for the secret without showing it, or read it from standard input,
+                               and keep it
+  noesis secrets remove NAME   Forget it
+  The environment variable NOESIS_SECRET_NAME of the server replaces the kept one`,
   reflection: `Reflection:
   noesis reflect               Look for lessons in the turns since the last reflection, now. It also
                                runs once a day, as its file triggers/reflect.md in the home says

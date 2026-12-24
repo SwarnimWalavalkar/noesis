@@ -17,6 +17,7 @@ const isolatedRoleMessageNames = {
     "denied_actions",
     "recent_actions",
     "task",
+    "tool_descriptions",
     "action",
   ],
   reflector: [
