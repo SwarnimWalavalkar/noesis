@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream, createWriteStream, lstatSync, realpathSync, type WriteStream } from "node:fs";
-import { lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, matchesGlob, relative, resolve, sep } from "node:path";
 import { createConditionalObject, type JsonValue, sha256 } from "@noesis/domain";
@@ -828,8 +828,31 @@ async function searchWithoutRipgrep(input: {
   }
   return Object.freeze({ matches: Object.freeze(matches), truncated });
 }
+/**
+ * Whether a path names one of the refused files: the same path once links are resolved, or the same
+ * file under another name, such as a hard link or other letter case on a disk that ignores it.
+ */
+async function isRefusedFile(path: string, refused: readonly string[]): Promise<boolean> {
+  if (refused.length === 0) return false;
+  const real = await realpath(path).catch(() => path);
+  const file = await stat(real, { bigint: true }).catch(() => undefined);
+  for (const candidate of refused) {
+    const candidateReal = await realpath(candidate).catch(() => candidate);
+    if (candidateReal === real) return true;
+    const other = file && (await stat(candidateReal, { bigint: true }).catch(() => undefined));
+    if (file && other && other.dev === file.dev && other.ino === file.ino) return true;
+  }
+  return false;
+}
+const refusedRead = (path: string): Error =>
+  new Error(
+    `${path} holds Noesis's own credentials, so the file tools do not read it. secrets.list names the secrets that are set, and the user manages them with \`noesis secrets\`.`,
+  );
+
 export interface CreateLocalWorkToolsOptions {
   readonly cwd: string;
+  /** Files that `files.read` and `files.search` refuse, such as Noesis's own credential files. */
+  readonly refusedFiles?: () => Promise<readonly string[]>;
   /** Existing directories outside `cwd` that the file tools may list, search, and write as well. */
   readonly otherDirectories?: readonly string[];
   readonly fileMutationCoordinator?: FileMutationCoordinator;
@@ -880,6 +903,18 @@ export function createLocalWorkTools(options: CreateLocalWorkToolsOptions): read
   const writeArtifact = options.writeArtifact;
   const importArtifact = options.importArtifact;
   const fileMutationCoordinator = options.fileMutationCoordinator ?? createFileMutationCoordinator();
+  const refusedFiles = options.refusedFiles ?? (async () => []);
+  /** Leaves out what a search found in a refused file. */
+  const withoutRefused = async <Found extends { readonly matches: readonly { readonly path: string }[] }>(
+    found: Found,
+  ): Promise<Found> => {
+    const refused = await refusedFiles();
+    if (refused.length === 0) return found;
+    const kept = [];
+    for (const match of found.matches)
+      if (!(await isRefusedFile(resolve(cwd, match.path), refused))) kept.push(match);
+    return { ...found, matches: kept };
+  };
   const identity = (tool: string, extra: JsonValue = null): JsonValue =>
     Object.freeze({
       adapterRevision: "local-work-tools-v1",
@@ -924,6 +959,7 @@ export function createLocalWorkTools(options: CreateLocalWorkToolsOptions): read
     }),
     execute: async ({ path, startLine = 1, endLine }) => {
       const absolute = resolvedPath(cwd, path);
+      if (await isRefusedFile(absolute, await refusedFiles())) throw refusedRead(absolute);
       const result = await readBoundedFile(absolute, startLine, endLine);
       return {
         path: absolute,
@@ -1006,6 +1042,7 @@ export function createLocalWorkTools(options: CreateLocalWorkToolsOptions): read
     execute: async ({ query, path = ".", glob, maxMatches = 200 }, context) => {
       const absolute = workPath(path);
       const reportedPath = resolvedPath(cwd, path);
+      if (await isRefusedFile(absolute, await refusedFiles())) throw refusedRead(reportedPath);
       const args = [
         "--line-number",
         "--color",
@@ -1029,18 +1066,20 @@ export function createLocalWorkTools(options: CreateLocalWorkToolsOptions): read
       } catch (error) {
         if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT")
           // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
-          return await searchWithoutRipgrep(
-            createConditionalObject({
-              path: absolute,
-              reportedPath,
-              query,
-            } as const)
-              .addOptional(glob ? { glob } : undefined)
-              .add({
-                maxMatches,
-                signal: context.signal,
+          return await withoutRefused(
+            await searchWithoutRipgrep(
+              createConditionalObject({
+                path: absolute,
+                reportedPath,
+                query,
               } as const)
-              .finish(),
+                .addOptional(glob ? { glob } : undefined)
+                .add({
+                  maxMatches,
+                  signal: context.signal,
+                } as const)
+                .finish(),
+            ),
           );
         throw error;
       }
@@ -1061,7 +1100,7 @@ export function createLocalWorkTools(options: CreateLocalWorkToolsOptions): read
           },
         ];
       });
-      return { matches, truncated: result.truncated || lines.length > maxMatches };
+      return await withoutRefused({ matches, truncated: result.truncated || lines.length > maxMatches });
     },
   });
   const write = defineTool({

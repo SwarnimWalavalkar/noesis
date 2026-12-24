@@ -12,6 +12,7 @@
     "@noesis/codemode": "workspace:*",
     "@noesis/config": "workspace:*",
     "@noesis/context": "workspace:*",
+    "@noesis/credentials": "workspace:*",
     "@noesis/domain": "workspace:*",
     "@noesis/intelligence": "workspace:*",
     "@noesis/learning": "workspace:*",

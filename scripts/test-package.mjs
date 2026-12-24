@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { constants } from "node:fs";
 import { copyFile, mkdir, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -112,6 +112,29 @@ try {
     Array.isArray(JSON.parse(inspection.stdout).trails),
     "Installed package cannot open its store",
   );
+  // A fixed key in the environment, so that the check never touches a keychain or systemd-creds.
+  const sealing = {
+    ...process.env,
+    NOESIS_DISABLE_BROWSER_OPEN: "1",
+    NOESIS_SECRETS_KEY: Buffer.alloc(32, 5).toString("base64"),
+  };
+  execFileSync(binary, ["secrets", "set", "smoke", "--home", home], {
+    cwd: project,
+    env: sealing,
+    input: "package-smoke-value",
+    stdio: ["pipe", "ignore", "pipe"],
+  });
+  const sealed = await readFile(join(home, "secrets.json"), "utf8");
+  requireCondition(
+    JSON.parse(sealed).noesis === "sealed" && !sealed.includes("package-smoke-value"),
+    "Installed package does not seal secrets.json",
+  );
+  const listed = execFileSync(binary, ["secrets", "list", "--home", home], {
+    cwd: project,
+    env: sealing,
+    encoding: "utf8",
+  });
+  requireCondition(listed.trim() === "smoke", "Installed package cannot read the secret it sealed");
 
   const packageRoot = join(installRoot, "node_modules", ...sourceManifest.name.split("/"));
   const manifest = JSON.parse(await readFile(join(packageRoot, "package.json"), "utf8"));

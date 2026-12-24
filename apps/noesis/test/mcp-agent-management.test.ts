@@ -1,3 +1,4 @@
+import { openCredentialFile } from "@noesis/credentials";
 import type { FormElicitationResult } from "@noesis/protocol";
 import { createServer, type IncomingMessage } from "node:http";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -511,7 +512,7 @@ test("stdio credentials survive restart, remain scoped, and are forgotten on log
     await restored.mutateMcp({ type: "logout", scope: "global", name: "alpha" });
     expect(restored.host.inspectServer("alpha")?.status).not.toBe("connected");
     await restored.mutateMcp({ type: "remove", scope: "global", name: "beta" });
-    expect(JSON.parse(await readFile(join(home, "mcp-secrets.json"), "utf8"))).toEqual({});
+    expect(JSON.parse((await openCredentialFile(join(home, "mcp-secrets.json"))) ?? "null")).toEqual({});
   } finally {
     await restored.close();
   }

@@ -74,7 +74,7 @@ async function removeStaleLock(path: string, staleAfter: number): Promise<void> 
       throw error;
     }
     if (metadata.isSymbolicLink() || !metadata.isFile()) {
-      throw new Error(`${path}: MCP lock path must be a regular file`);
+      throw new Error(`${path}: lock path must be a regular file`);
     }
     if (Date.now() - metadata.mtimeMs <= staleAfter) return;
     const record = await readLockRecord(path);
@@ -95,7 +95,7 @@ async function hasActiveReaper(path: string, staleAfter: number): Promise<boolea
   try {
     const metadata = await lstat(reaperPath);
     if (metadata.isSymbolicLink() || !metadata.isFile()) {
-      throw new Error(`${path}.reap: MCP lock reaper path must be a regular file`);
+      throw new Error(`${path}.reap: lock reaper path must be a regular file`);
     }
     if (Date.now() - metadata.mtimeMs <= staleAfter) return true;
     await unlink(reaperPath).catch((cause: unknown) => {
@@ -109,7 +109,7 @@ async function hasActiveReaper(path: string, staleAfter: number): Promise<boolea
 }
 
 /** Serialize a short read-modify-write transaction across Noesis processes. */
-export async function withMcpFileLock<T>(
+export async function withFileLock<T>(
   targetPath: string,
   operation: () => Promise<T>,
   options: Readonly<{ timeout?: number; staleAfter?: number }> = {},
@@ -128,7 +128,7 @@ export async function withMcpFileLock<T>(
 
   while (true) {
     if (await hasActiveReaper(lockPath, staleAfter)) {
-      if (Date.now() >= deadline) throw new Error(`${targetPath}: timed out waiting for MCP file lock`);
+      if (Date.now() >= deadline) throw new Error(`${targetPath}: timed out waiting for its file lock`);
       await new Promise<void>((resolve) => setTimeout(resolve, LOCK_RETRY_DELAY));
       continue;
     }
@@ -147,7 +147,7 @@ export async function withMcpFileLock<T>(
     } catch (error) {
       if (!isCode(error, "EEXIST")) throw error;
       await removeStaleLock(lockPath, staleAfter);
-      if (Date.now() >= deadline) throw new Error(`${targetPath}: timed out waiting for MCP file lock`);
+      if (Date.now() >= deadline) throw new Error(`${targetPath}: timed out waiting for its file lock`);
       await new Promise<void>((resolve) => setTimeout(resolve, LOCK_RETRY_DELAY));
     }
   }

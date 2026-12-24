@@ -1,6 +1,16 @@
 import { createConditionalObject } from "@noesis/domain";
 import { createHash } from "node:crypto";
-import { access, chmod, copyFile, mkdir, mkdtemp, readFile, symlink, writeFile } from "node:fs/promises";
+import {
+  access,
+  chmod,
+  copyFile,
+  link,
+  mkdir,
+  mkdtemp,
+  readFile,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { JsonValue } from "@noesis/domain";
@@ -250,6 +260,43 @@ describe("local work tools", () => {
     ]);
 
     await expect(readFile(path, "utf8")).resolves.toBe("gamma");
+  });
+  it("refuses Noesis's credential files to reads and searches, also by a link or another name", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "noesis-tools-refused-"));
+    const secrets = join(cwd, "secrets.json");
+    await writeFile(secrets, '{"deploy":"findable-credential"}\n', "utf8");
+    await writeFile(join(cwd, "notes.txt"), "findable-credential is mentioned here\n", "utf8");
+    await symlink(secrets, join(cwd, "linked.json"));
+    await link(secrets, join(cwd, "hard-linked.json"));
+    for (const searchCommand of ["rg", "noesis-rg-does-not-exist"]) {
+      const tools = createLocalWorkTools({
+        cwd,
+        searchCommand,
+        refusedFiles: async () => [secrets],
+        writeArtifact: async () => ({ path: "", bytes: 0, contentDigest: "" }),
+        importArtifact: async ({ path }) => ({ path }),
+      });
+      for (const path of ["secrets.json", secrets, "linked.json", "hard-linked.json", "./SECRETS.json"]) {
+        if (
+          path === "./SECRETS.json" &&
+          !(await access(join(cwd, path)).then(
+            () => true,
+            () => false,
+          ))
+        )
+          continue;
+        await expect(tool(tools, "files.read").execute({ path }, context())).rejects.toThrow(
+          "holds Noesis's own credentials",
+        );
+      }
+      await expect(
+        tool(tools, "files.search").execute({ path: "secrets.json", query: "findable" }, context()),
+      ).rejects.toThrow("holds Noesis's own credentials");
+      const found = await tool(tools, "files.search").execute({ query: "findable-credential" }, context());
+      expect(JSON.stringify(found)).toContain("notes.txt");
+      for (const name of ["secrets.json", "linked.json", "hard-linked.json"])
+        expect(JSON.stringify(found)).not.toContain(name);
+    }
   });
   it("rejects project paths that escape through symbolic links", async () => {
     const cwd = await mkdtemp(join(tmpdir(), "noesis-tools-symlink-project-"));

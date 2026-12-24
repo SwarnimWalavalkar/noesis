@@ -17,7 +17,7 @@ import type {
 
 const ResultSchema = z.enum(["completed", "failed"]);
 const StartedBySchema = z.enum(["schedule", "webhook", "user"]);
-const RefusalSchema = z.enum(["signature", "timestamp", "id", "size"]);
+const RefusalSchema = z.enum(["signature", "timestamp", "id", "size", "secrets"]);
 
 /** How far a run came, by what it recorded and by what became of its inbox item. */
 const runState = (row: DatabaseRow) => {

@@ -14,6 +14,8 @@ import {
   MAX_REMOTE_ATTACHMENT_BYTES,
   type NoesisClientPort,
   type ProtocolHandshake,
+  type ServerSecretsReply,
+  type ServerSecretsRequest,
   type ServerStatus,
   type WireErrorCode,
   type WireReply,
@@ -38,7 +40,15 @@ export const serverSocketPath = (home: string): string => join(home, "run", "noe
 export interface ServerControl {
   readonly status: () => ServerStatus;
   readonly stop: () => void;
+  readonly secrets?: (request: ServerSecretsRequest) => Promise<ServerSecretsReply>;
 }
+
+/** BOUNDARY: What `POST /server/secrets` was sent. */
+const SecretsRequestSchema = z.discriminatedUnion("op", [
+  z.strictObject({ op: z.enum(["status", "list", "export"]) }),
+  z.strictObject({ op: z.literal("set"), name: z.string().min(1), value: z.string().min(1) }),
+  z.strictObject({ op: z.literal("remove"), name: z.string().min(1) }),
+]);
 
 export interface NetworkAddress {
   /** As the user gave it. Clients may use this name or the address it stands for. */
@@ -149,7 +159,7 @@ async function serveClients(port: NoesisClientPort, options: ListenerOptions): P
   const reply = (
     response: ServerResponse,
     status: number,
-    body: WireReply<ClientPortResult | ProtocolHandshake | ServerStatus>,
+    body: WireReply<ClientPortResult | ProtocolHandshake | ServerStatus | ServerSecretsReply>,
   ): void => {
     const payload = JSON.stringify(body);
     response.writeHead(status, { "content-type": "application/json" }).end(payload);
@@ -196,6 +206,21 @@ async function serveClients(port: NoesisClientPort, options: ListenerOptions): P
     if (control && incoming.method === "POST" && name === "server/stop") {
       reply(response, 200, { result: control.status() });
       return control.stop();
+    }
+    if (control?.secrets && incoming.method === "POST" && name === "server/secrets") {
+      let request: ServerSecretsRequest;
+      try {
+        request = SecretsRequestSchema.parse(await readInput(incoming, 64 * 1024));
+      } catch {
+        // What was sent may hold a secret, so it is not quoted.
+        return refuse(response, 400, "invalid-request", "server/secrets: the request is not valid.");
+      }
+      try {
+        return reply(response, 200, { result: await control.secrets(request) });
+      } catch (cause) {
+        log("server/secrets failed");
+        return refuse(response, 500, "failed", errorMessage(cause));
+      }
     }
     const route = incoming.method === "POST" ? routes.get(name) : undefined;
     if (!route)

@@ -1,16 +1,21 @@
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
-import { createSecureCredentialStore } from "@noesis/mcp";
+import { createSecureCredentialStore } from "@noesis/credentials";
 import { z } from "zod";
 
 const TokensSchema = z.record(z.string().min(1), z.string().min(1));
 const newToken = (): string => randomBytes(32).toString("base64url");
 
+/** The two files of tokens: the one this home's server asks for, and those of other servers by URL. */
+export const serverTokenStores = (home: string) =>
+  [
+    createSecureCredentialStore(join(home, "server-token.json"), TokensSchema),
+    createSecureCredentialStore(join(home, "server-tokens.json"), TokensSchema),
+  ] as const;
+
 /** The tokens of a home: the one its own server asks for, and those it was given for other servers. */
 export function createServerTokens(home: string) {
-  const ownStore = createSecureCredentialStore(join(home, "server-token.json"), TokensSchema);
-  /** By the URL of the server. */
-  const store = createSecureCredentialStore(join(home, "server-tokens.json"), TokensSchema);
+  const [ownStore, store] = serverTokenStores(home);
   return Object.freeze({
     /** What clients on other devices need to reach this home's server. Created on first use. */
     async own(): Promise<string> {

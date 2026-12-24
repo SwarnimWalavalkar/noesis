@@ -5,9 +5,18 @@ import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { connectToServer, type NoesisConnection, readServerStatus, requestServerStop } from "@noesis/client";
 import type { ResolvedNoesisConfig } from "@noesis/config";
+import { homeKey } from "@noesis/credentials";
 import { createConditionalObject } from "@noesis/domain";
-import type { ServerListeners, ServerProcess, ServerStatus } from "@noesis/protocol";
+import type {
+  ServerListeners,
+  ServerProcess,
+  ServerSecretsReply,
+  ServerSecretsRequest,
+  ServerStatus,
+} from "@noesis/protocol";
+import { protectionOf, sealCredentialFiles } from "./credential-files.ts";
 import { createApplicationHost } from "./host.ts";
+import { createSecrets, isOverridden, SecretNameSchema, secretVariable } from "./secrets.ts";
 import { resolveListenAddress } from "./server-address.ts";
 import { createServerTokens } from "./server-tokens.ts";
 import { type ClientServer, listenForClients, listenForDevices, serverSocketPath } from "./server.ts";
@@ -148,6 +157,25 @@ export async function startServer(
   }
 }
 
+/** `noesis secrets` for a server that holds the key. Nothing here is logged. */
+async function answerSecrets(home: string, request: ServerSecretsRequest): Promise<ServerSecretsReply> {
+  const secrets = createSecrets(home);
+  const key = homeKey(home);
+  if (request.op === "status") return { protection: protectionOf(await key.status()) };
+  if (request.op === "export") return { key: await key.exportKey() };
+  if (request.op === "list")
+    return {
+      secrets: (await secrets.names()).map((name) =>
+        createConditionalObject({ name })
+          .addOptional(isOverridden(name) ? { overriddenBy: secretVariable(name) } : undefined)
+          .finish(),
+      ),
+    };
+  if (request.op === "remove") await secrets.remove(SecretNameSchema.parse(request.name));
+  if (request.op === "set") await secrets.save(SecretNameSchema.parse(request.name), request.value);
+  return {};
+}
+
 /** The options of `noesis serve` that choose these listeners. */
 export const listenerOptions = ({
   listen,
@@ -185,6 +213,16 @@ export async function serve(config: ResolvedNoesisConfig, options: ServerListene
   process.once("SIGINT", stopped.resolve);
   process.once("SIGTERM", stopped.resolve);
   const log = await openServerLog(home);
+  // The key is read once, here, and held. A server that cannot read it still starts, so that the user
+  // can reach it, and every read of a credential says why it fails and asks the provider again. A home
+  // without a key gets one when its first credential is sealed, not before.
+  const key = homeKey(home);
+  await key.status();
+  const protection = (): ReturnType<typeof protectionOf> => protectionOf(key.known());
+  const told = protection().sentence;
+  log(told);
+  const problem = protection().problem;
+  if (problem !== undefined) log(`The secrets key cannot be read: ${problem}`);
   // It outlives the terminal it was started from, so it must not keep that terminal's directory busy.
   process.chdir(home);
   let host: Awaited<ReturnType<typeof createApplicationHost>>;
@@ -200,6 +238,9 @@ export async function serve(config: ResolvedNoesisConfig, options: ServerListene
   }
   const servers: ClientServer[] = [];
   try {
+    // After the host owns the home, so that no other server seals the same files.
+    if (problem === undefined) for (const line of await sealCredentialFiles(home)) log(line);
+    if (protection().sentence !== told) log(protection().sentence);
     const startedAt = new Date().toISOString();
     const devices =
       network &&
@@ -221,8 +262,9 @@ export async function serve(config: ResolvedNoesisConfig, options: ServerListene
     // Last, because terminals take the server as started once its socket answers.
     servers.push(
       await listenForClients(host, socketPath, log, {
-        status: () => status,
+        status: () => ({ ...status, secrets: protection() }),
         stop: () => stopped.resolve("request"),
+        secrets: async (request) => await answerSecrets(home, request),
       }),
     );
     log("Serving");

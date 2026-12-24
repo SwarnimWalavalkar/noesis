@@ -143,7 +143,8 @@ export interface TriggerHistoryRecord {
 }
 
 /** Why a webhook request was not taken. Nothing of the request itself is kept. */
-export type WebhookRefusal = "signature" | "timestamp" | "id" | "size";
+/** `secrets`: the store of secrets could not be read, so nothing could be verified. */
+export type WebhookRefusal = "signature" | "timestamp" | "id" | "size" | "secrets";
 export interface WebhookRefusalRecord {
   readonly trigger: string;
   readonly reason: WebhookRefusal;

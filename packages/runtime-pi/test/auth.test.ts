@@ -1,3 +1,4 @@
+import { openCredentialFile } from "@noesis/credentials";
 import { chmod, lstat, mkdir, mkdtemp, readFile, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -328,7 +329,7 @@ describe("Pi authentication", () => {
       prompt: async () => "go-stored-secret",
       notify: () => undefined,
     });
-    const stored = JsonValueSchema.parse(JSON.parse(await readFile(piAuthPath(home), "utf8")));
+    const stored = JsonValueSchema.parse(JSON.parse((await openCredentialFile(piAuthPath(home))) ?? "null"));
     if (!isJsonObject(stored)) throw new Error("Expected the credential file to contain an object");
     expect(stored["opencode"]).toMatchObject({ type: "api_key", key: "zen-stored-secret" });
     expect(stored["opencode-go"]).toMatchObject({ type: "api_key", key: "go-stored-secret" });
@@ -902,7 +903,8 @@ describe("Pi authentication", () => {
 
     expect(JSON.stringify(status)).not.toContain(secret);
     expect(await readFile(configPath, "utf8")).toBe(config);
-    expect(await readFile(piAuthPath(home), "utf8")).toContain(secret);
+    expect(await openCredentialFile(piAuthPath(home))).toContain(secret);
+    expect(await readFile(piAuthPath(home), "utf8")).not.toContain(secret);
   });
 
   test("fails before execution with an actionable error when OpenRouter credentials are missing", async () => {
@@ -1129,7 +1131,9 @@ describe("Pi authentication", () => {
         store.modify(`provider-${index}`, async () => ({ type: "api_key", key: `secret-${index}` })),
       ),
     );
-    const persisted = JsonValueSchema.parse(JSON.parse(await readFile(piAuthPath(home), "utf8")));
+    const persisted = JsonValueSchema.parse(
+      JSON.parse((await openCredentialFile(piAuthPath(home))) ?? "null"),
+    );
     if (!isJsonObject(persisted)) throw new Error("Expected credential file to contain a JSON object");
     expect(Object.keys(persisted)).toHaveLength(8);
   });

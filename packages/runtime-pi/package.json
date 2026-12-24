@@ -11,6 +11,7 @@
     "@earendil-works/pi-ai": "0.85.0",
     "@earendil-works/pi-coding-agent": "0.85.0",
     "@noesis/agent-types": "workspace:*",
+    "@noesis/credentials": "workspace:*",
     "@noesis/domain": "workspace:*",
     "@noesis/intelligence": "workspace:*",
     "ajv": "8.20.0",

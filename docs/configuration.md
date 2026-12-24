@@ -253,7 +253,7 @@ A line compares one text, number, or true and false. It never matches a list or 
 
 Three steps are left to you:
 
-1. Run `noesis secrets set github` on the computer that runs Noesis, or let Noesis ask you for it in a masked input. It asks for the secret without showing it, or reads it from standard input. Enter the same secret at the sender. Noesis keeps it in `~/.noesis/secrets.json`, which only your user can read. `noesis secrets` lists the names, and `noesis secrets remove github` deletes it. The environment variable `NOESIS_SECRET_GITHUB` of the server counts first, with the name in capitals and `_` for every other character.
+1. Run `noesis secrets set github` on the computer that runs Noesis, or let Noesis ask you for it in a masked input. It asks for the secret without showing it, or reads it from standard input. Enter the same secret at the sender. Noesis keeps it encrypted in `~/.noesis/secrets.json` (see [Where credentials are kept](#where-credentials-are-kept)). `noesis secrets` lists the names, and `noesis secrets remove github` deletes it. The environment variable `NOESIS_SECRET_GITHUB` of the server counts first, with the name in capitals and `_` for every other character.
 2. Run `noesis config set --webhooks 127.0.0.1:7790`, then `noesis server restart`. From then on, the server takes webhooks at that address. `noesis serve --webhooks 127.0.0.1:7790` does it for one server, and `off` turns it off. `noesis server status` shows the address.
 3. Make the port reachable with [Tailscale Funnel](https://tailscale.com/kb/1223/funnel): `tailscale funnel 7790`. At the sender, enter `https://YOUR-MACHINE.YOUR-TAILNET.ts.net/hooks/review-pr`. The last part is the name of the file. On GitHub, choose the content type `application/json`.
 
@@ -407,7 +407,7 @@ noesis server login http://100.101.102.103:4710   # asks for the token, so it is
 noesis --server http://100.101.102.103:4710
 ```
 
-The token is all it takes to run commands as your user on that computer, so treat it like a password. The server's own token is in `<home>/server-token.json`, and the tokens you entered for other servers are in `<home>/server-tokens.json` on the device you use. Only you can read them. Set `NOESIS_SERVER_TOKEN` to use a token without keeping it. To replace the server's token, run `noesis server token --new` on the computer that runs Noesis and start the server again.
+The token is all it takes to run commands as your user on that computer, so treat it like a password. The server's own token is in `<home>/server-token.json`, and the tokens you entered for other servers are in `<home>/server-tokens.json` on the device you use. Both are encrypted like every credential of the home. Set `NOESIS_SERVER_TOKEN` to use a token without keeping it. To replace the server's token, run `noesis server token --new` on the computer that runs Noesis and start the server again.
 
 The server speaks plain HTTP, and Tailscale encrypts it on the way. Noesis therefore listens only on Tailscale addresses and on the computer itself. `--allow-any-address` lifts this, also for `0.0.0.0` and addresses of your local network. Use it only if you protect the connection yourself. The server refuses every request that a web page sends.
 
@@ -416,6 +416,30 @@ From another device:
 - The directory you are in means nothing to the server. `noesis --server` asks which of the server's projects a new session works in, or offers `<home>/workspace`. `noesis --server URL --continue` opens the latest session of any project. `noesis run --server URL` works in `<home>/workspace`, or in an existing session with `--session` or `--continue`. A session can start only in a directory that already has one on the server.
 - Files you attach are sent to the server, up to 32 MB per message.
 - You can't trust a directory, add or edit an MCP server that runs a command, or sign in to an MCP server. Do this on the computer that runs Noesis. A page that such a sign-in opens is left to a terminal there.
+
+## Where credentials are kept
+
+Noesis keeps every credential in six files of the home: `auth.json` for model providers, `mcp-auth.json` and `mcp-secrets.json` for MCP servers, `secrets.json` for named secrets, and `server-token.json` and `server-tokens.json` for servers. Only your user can read them, and their content is encrypted with one key for the home. The operating system keeps that key:
+
+| Computer                        | Where the key is                                                                                                                             |
+| ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| macOS                           | The login keychain, as the item `ai.noesis.secrets`.                                                                                         |
+| Linux with systemd 256 or later | A systemd user credential in `~/.config/credstore.encrypted/`. Only your user on this computer can decrypt it, also without a login session. |
+| Anywhere else                   | The file `<home>/secrets.key`, next to the credentials.                                                                                      |
+
+The first credential that is saved makes the key, and Noesis then keeps using the place it chose. When the keychain or systemd cannot keep it, Noesis uses the key file and says why. A key file protects nothing against someone who can read your files, and a copy of the home can open the credentials. `NOESIS_SECRETS_KEY` gives the key in the environment instead, as 32 bytes in base64, and `NOESIS_SECRETS_PROVIDER=file` chooses the key file on purpose.
+
+`noesis secrets status` says in one sentence how the home's credentials are protected, and `noesis server status` and the top of the server log say the same. The agent's file tools refuse to read the credential files and the key, also through a link. The reviewer is told to flag commands that read them or ask the system for the key. This keeps them out of a conversation by mistake. It does not keep them from an agent that sets out to read them with your user's rights.
+
+Keep the key when you move or back up the home:
+
+- `noesis secrets key export` prints the key. Keep it like a password.
+- `noesis secrets key import` reads it from standard input on another computer, or after the keychain item was lost. It refuses a key that does not open the home's files.
+- `noesis secrets unseal` writes the credentials back as plain JSON, for an older version of Noesis. This version seals them again at the next server start.
+
+When the key cannot be read, the server still starts. Every model call that needs a credential fails with the reason and what to do, and a webhook gets `503` and counts as refused. Noesis asks for the key again at the next use. A file that was sealed with another key is reported as such and never overwritten. Credential files from an older version are sealed at the first server start. A file that is not what it should hold is left as it is, and the log says so.
+
+When a server runs, `noesis secrets set`, `list`, `remove`, and `status` go through it, and it already holds the key. A command over SSH on a Mac then does not need the keychain, which may be locked there. Stop the server before `key import` or `unseal`.
 
 ## Connect MCP servers
 
@@ -441,7 +465,7 @@ Project skills and project MCP servers stay disabled unless you start with `--tr
 
 The agent can also manage servers through codemode: `mcp.configure`, `mcp.status`, `mcp.authenticate`, `mcp.set_enabled`, `mcp.reconnect`, `mcp.logout`, `mcp.remove`, and `mcp.reload`. The bundled `noesis` skill explains scope, transport, and authentication settings. Configuration changes reconnect servers in the current session.
 
-`mcp.authenticate` waits for the OAuth callback and reconnect, or collects header/stdio credentials in a masked form outside the conversation. OAuth and manually entered credentials persist in protected storage and restore automatically across sessions and restarts. Header/stdio credentials live in `~/.noesis/mcp-secrets.json`, with owner-only file permissions, and remain bound to the scoped server and its connection settings. They never enter `mcp.json` or the conversation. `mcp.logout` clears saved credentials and disconnects the server; removing a server also deletes its saved header/stdio credentials. Credentials supplied by the launch environment remain environment-owned. Cancellation and connection failure are returned to the agent as failures. If OAuth sign-in succeeds and the subsequent MCP connection fails, the browser confirms that sign-in completed and the tool error directs the agent to `mcp.reconnect`. Saved credentials remain available; a second sign-in is not required to retry the connection.
+`mcp.authenticate` waits for the OAuth callback and reconnect, or collects header/stdio credentials in a masked form outside the conversation. OAuth and manually entered credentials persist in protected storage and restore automatically across sessions and restarts. Header/stdio credentials live in `~/.noesis/mcp-secrets.json`, encrypted like every credential of the home, and remain bound to the scoped server and its connection settings. They never enter `mcp.json` or the conversation. `mcp.logout` clears saved credentials and disconnects the server; removing a server also deletes its saved header/stdio credentials. Credentials supplied by the launch environment remain environment-owned. Cancellation and connection failure are returned to the agent as failures. If OAuth sign-in succeeds and the subsequent MCP connection fails, the browser confirms that sign-in completed and the tool error directs the agent to `mcp.reconnect`. Saved credentials remain available; a second sign-in is not required to retry the connection.
 
 A newly connected server can be used in the same turn through `mcp.call_tool`, using the exact tool identity and native schema returned by management/status tools. The ordinary catalog remains frozen until the next turn. Server-requested MCP forms and URLs continue through the existing interaction UI.
 

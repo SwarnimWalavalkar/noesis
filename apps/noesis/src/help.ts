@@ -20,7 +20,7 @@ More about one subject, with noesis help SUBJECT:
   server        Run, inspect, restart, and install the server
   triggers      Runs, checks, pauses, and the names of triggers
   webhooks      Start a trigger when something happens elsewhere
-  secrets       Keep named secrets, such as the signing secret of a webhook
+  secrets       Keep named secrets, and see what protects every credential of the home
   reflection    What Noesis learns from past turns
   devices       Use this Noesis from another computer
   agent         Choose the provider, the model, and the reasoning level
@@ -88,14 +88,25 @@ Both take the options of \`noesis help agent\` and --server of \`noesis help dev
   noesis secrets set NAME      Keep the secret that a trigger file names. See noesis help secrets
   noesis triggers check NAME   Send a signed test delivery that starts nothing, and say what is wrong`,
   secrets: `Secrets:
-  Named secrets are kept on this computer in secrets.json of the home, readable only by you.
-  A webhook trigger names the secret its sender signs with. Noesis can also ask you for one.
+  Named secrets and every other credential of the home (auth.json, mcp-auth.json, mcp-secrets.json,
+  secrets.json, server-token.json, server-tokens.json) are encrypted on this computer. Their key is in
+  the macOS login keychain, in a systemd credential on Linux, or, where neither works, in secrets.key
+  next to them, which protects nothing more than a file only you can read. A webhook trigger names
+  the secret its sender signs with. Noesis can also ask you for one.
 
   noesis secrets               List their names, never their values
   noesis secrets set NAME      Ask for the secret without showing it, or read it from standard input,
                                and keep it
   noesis secrets remove NAME   Forget it
-  The environment variable NOESIS_SECRET_NAME of the server replaces the kept one`,
+  noesis secrets status        Say what protects them, and why the key cannot be read when it can't
+  noesis secrets key export    Print the key. Keep it somewhere safe: a restored or copied home needs
+                               it, and Noesis cannot read the files without it
+  noesis secrets key import    Take that key on another machine, from standard input or a masked input
+  noesis secrets unseal        Write the files back as plain JSON, before going back to an older Noesis
+  These go through the running server, which holds the key. Import and unseal need it stopped.
+  The environment variable NOESIS_SECRET_NAME of the server replaces the kept one. NOESIS_SECRETS_KEY
+  gives the key itself, for a container or a secrets manager, and NOESIS_SECRETS_PROVIDER=file chooses
+  the key file when the key is first made`,
   reflection: `Reflection:
   noesis reflect               Look for lessons in the turns since the last reflection, now. It also
                                runs once a day, as its file triggers/reflect.md in the home says

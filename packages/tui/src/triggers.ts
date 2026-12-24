@@ -48,6 +48,7 @@ const REFUSALS = {
   timestamp: "its time is missing or more than five minutes off",
   id: "no usable delivery id",
   size: "the body is too large",
+  secrets: "the server could not read its secrets, so it answered 503",
 } as const satisfies Record<NonNullable<TriggerSummary["refused"]>["reason"], string>;
 
 /** The last request to a webhook that was not taken, so that its sender can be set right. */

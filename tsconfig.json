@@ -22,6 +22,7 @@
       "@noesis/client": ["packages/client/src/index.ts"],
       "@noesis/config": ["packages/config/src/index.ts"],
       "@noesis/context": ["packages/context/src/index.ts"],
+      "@noesis/credentials": ["packages/credentials/src/index.ts"],
       "@noesis/codemode": ["packages/codemode/src/index.ts"],
       "@noesis/domain": ["packages/domain/src/index.ts"],
       "@noesis/intelligence": ["packages/intelligence/src/index.ts"],

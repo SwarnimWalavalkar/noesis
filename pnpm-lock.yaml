@@ -110,6 +110,9 @@ importers:
       '@noesis/context':
         specifier: workspace:*
         version: link:../../packages/context
+      '@noesis/credentials':
+        specifier: workspace:*
+        version: link:../../packages/credentials
       '@noesis/domain':
         specifier: workspace:*
         version: link:../../packages/domain
@@ -198,6 +201,15 @@ importers:
         specifier: 4.6.7
         version: 4.6.7
 
+  packages/credentials:
+    dependencies:
+      '@noesis/domain':
+        specifier: workspace:*
+        version: link:../domain
+      zod:
+        specifier: 4.6.7
+        version: 4.6.7
+
   packages/domain:
     dependencies:
       zod:
@@ -246,6 +258,9 @@ importers:
       '@modelcontextprotocol/sdk':
         specifier: 1.32.2
         version: 1.32.2(zod@4.6.7)
+      '@noesis/credentials':
+        specifier: workspace:*
+        version: link:../credentials
       '@noesis/domain':
         specifier: workspace:*
         version: link:../domain
@@ -318,6 +333,9 @@ importers:
       '@noesis/agent-types':
         specifier: workspace:*
         version: link:../agent-types
+      '@noesis/credentials':
+        specifier: workspace:*
+        version: link:../credentials
       '@noesis/domain':
         specifier: workspace:*
         version: link:../domain
