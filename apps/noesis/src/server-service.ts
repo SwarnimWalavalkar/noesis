@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { HOME_IN_USE_EXIT_CODE, STOP_TIMEOUT_MS, prepareServerLog, serverLogPath } from "./serve.ts";
 
 /** The server as macOS or Linux starts it when the user logs in, and again when it dies. */
@@ -115,6 +116,9 @@ WantedBy=default.target
   return undefined;
 }
 
+/** How long the system may take to let go of a server it was told to stop. */
+const STOP_CHECK_MS = 10_000;
+
 export interface CommandResult {
   readonly ok: boolean;
   readonly output: string;
@@ -134,6 +138,7 @@ export interface ServiceSystem {
   readonly directory?: string;
   readonly run?: RunCommand;
   readonly userId?: number;
+  readonly stopCheckMs?: number;
 }
 
 /** Puts the server of one home under the system's care, and takes it out again. */
@@ -161,6 +166,11 @@ export function createServerService(home: string, system: ServiceSystem = {}) {
   const target = `${domain}/${unit?.name ?? ""}`;
   const installedText = async (): Promise<string | undefined> =>
     path === undefined ? undefined : await readFile(path, "utf8").catch(() => undefined);
+  /** Whether the system still has the server, started or about to start it. */
+  const isKept = async (): Promise<boolean> =>
+    platform === "darwin"
+      ? (await run("launchctl", ["print", target])).ok
+      : (await run("systemctl", ["--user", "is-active", unit?.name ?? ""])).ok;
   const isLoaded = async (): Promise<boolean> =>
     platform === "darwin"
       ? (await run("launchctl", ["print", target])).ok
@@ -193,8 +203,21 @@ export function createServerService(home: string, system: ServiceSystem = {}) {
     async uninstall(): Promise<boolean> {
       const { unit: current, path: file } = supported();
       if ((await installedText()) === undefined) return false;
-      if (platform === "darwin") await run("launchctl", ["bootout", target]);
-      else await run("systemctl", ["--user", "disable", "--now", current.name]);
+      const stop =
+        platform === "darwin"
+          ? await run("launchctl", ["bootout", target])
+          : await run("systemctl", ["--user", "disable", "--now", current.name]);
+      // The system may answer before the server is gone. A definition that is removed while the system
+      // still keeps the server would leave one that nothing shows as installed.
+      for (
+        const deadline = Date.now() + (system.stopCheckMs ?? STOP_CHECK_MS);
+        !stop.ok && (await isKept());
+        await delay(200)
+      )
+        if (Date.now() > deadline)
+          throw new Error(
+            `The system did not stop the Noesis server, so it is still installed. ${stop.output}`,
+          );
       await rm(file, { force: true });
       if (platform === "linux") await run("systemctl", ["--user", "daemon-reload"]);
       return true;
