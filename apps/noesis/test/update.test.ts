@@ -1,4 +1,5 @@
 import { describe, expect, test, vi } from "vitest";
+import { versionDifference } from "../src/server-commands.ts";
 import { checkForUpdate, isNewerVersion, updateNoesis } from "../src/update.ts";
 
 describe("Noesis updates", () => {
@@ -77,21 +78,61 @@ describe("Noesis updates", () => {
   ])("updates %s globally on %s", async (currentVersion, channel) => {
     const run = vi.fn().mockResolvedValue(undefined);
     const writeLine = vi.fn();
-    await updateNoesis({ currentVersion, run, writeLine });
+    await updateNoesis({ currentVersion, run, writeLine, installed: async () => "9.9.9\n" });
     expect(run).toHaveBeenCalledExactlyOnceWith(["install", "--global", `noesisai@${channel}`]);
-    expect(writeLine).toHaveBeenLastCalledWith("Noesis updated. Run noesis to start the installed version.");
+    expect(writeLine).toHaveBeenLastCalledWith(
+      `Updated Noesis ${currentVersion} → 9.9.9. No server was running.`,
+    );
   });
 
-  test("does not claim success when installation fails", async () => {
-    const writeLine = vi.fn();
-    await expect(
-      updateNoesis({
-        run: async () => {
-          throw new Error("permission denied");
+  test("a running server stops before the installation and is started by the installed program", async () => {
+    const steps: string[] = [];
+    const lines: string[] = [];
+    const update = async (work: readonly string[], now: boolean, npmFails = false) =>
+      await updateNoesis({
+        currentVersion: "0.0.2",
+        now,
+        server: {
+          work,
+          stop: async () => void steps.push("stop"),
+          start: ["server", "start", "--home", "/home"],
         },
-        writeLine,
-      }),
-    ).rejects.toThrow("permission denied");
-    expect(writeLine).toHaveBeenCalledTimes(1);
+        run: async () => {
+          steps.push("install");
+          if (npmFails) throw new Error("permission denied");
+        },
+        installed: async (args) => {
+          steps.push(args.join(" "));
+          return "0.0.3\n";
+        },
+        writeLine: (line) => lines.push(line),
+      });
+
+    // Work that an update would cut off cannot go on afterwards, so nothing is touched.
+    await expect(update(["the turn “Fix the build”", "2 subagent tasks"], false)).rejects.toThrow(
+      /the turn “Fix the build”, 2 subagent tasks[^]*noesis update --now/u,
+    );
+    expect(steps).toEqual([]);
+
+    await update(["the turn “Fix the build”"], true);
+    expect(steps).toEqual(["stop", "install", "--version", "server start --home /home"]);
+    expect(lines.at(-1)).toBe(
+      "Updated Noesis 0.0.2 → 0.0.3. The server was stopped for that and runs the installed version now.",
+    );
+
+    steps.length = 0;
+    await expect(update([], false, true)).rejects.toThrow("permission denied");
+    expect(steps).toEqual(["stop", "install", "server start --home /home"]);
+    expect(lines.at(-1)).toBe("The update failed, so the server was started again as it was.");
+  });
+
+  test("a server and a program of different releases get one line that names the fix", () => {
+    expect(versionDifference("0.0.3", false, "0.0.3")).toBeUndefined();
+    expect(versionDifference("0.0.2", false, "0.0.3")).toBe(
+      "The server runs Noesis 0.0.2 and this program is 0.0.3. Run noesis server restart to start the server with this version",
+    );
+    // On another device the older side is the one to update.
+    expect(versionDifference("0.0.2", true, "0.0.3")).toContain("Run noesis update on the server's computer");
+    expect(versionDifference("0.0.4", true, "0.0.3")).toContain("Run noesis update here");
   });
 });

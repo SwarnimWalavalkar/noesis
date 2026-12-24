@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import manifest from "../../../package.json" with { type: "json" };
 
 export const NOESIS_VERSION = manifest.version;
@@ -63,20 +63,100 @@ export async function checkForUpdate(
   }
 }
 
-/** Explicit CLI action, independent of the agent runtime and workspace. */
+/** The running server of the home, as an update has to handle it. */
+export interface ServerToUpdate {
+  /** What works in it now, each in a few words. */
+  readonly work: readonly string[];
+  /** Resolves once its process has ended. */
+  readonly stop: () => Promise<void>;
+  /** The arguments of `noesis` that start it again as it ran. */
+  readonly start: readonly string[];
+}
+
+/**
+ * Installs the newest release. A server that runs is stopped first and started again afterwards by the
+ * installed program, so that no process ever runs old code over new files. Work that would be cut off
+ * cannot go on in another version, so it stops the update unless `now` says otherwise.
+ */
 export async function updateNoesis(
   options: {
     readonly currentVersion?: string;
+    readonly server?: ServerToUpdate;
+    readonly now?: boolean;
     readonly run?: (args: readonly string[]) => Promise<void>;
+    /** Runs the program that is installed now, and resolves to what it printed. */
+    readonly installed?: (args: readonly string[]) => Promise<string>;
     readonly writeLine?: (message: string) => void;
   } = {},
 ): Promise<void> {
-  const channel = updateChannel(options.currentVersion ?? NOESIS_VERSION);
-  const args = ["install", "--global", `noesisai@${channel}`];
-  const writeLine = options.writeLine ?? console.log;
+  const current = options.currentVersion ?? NOESIS_VERSION;
+  const channel = updateChannel(current);
+  const { server, installed = runInstalled, writeLine = console.log } = options;
+  if (server && server.work.length > 0 && !options.now)
+    throw new Error(
+      [
+        `The Noesis server is working: ${server.work.join(", ")}.`,
+        "An update stops it, and work that was cut off cannot go on in another version, so it would end as aborted.",
+        "Nothing was changed. Run `noesis update` again when the work is done, or `noesis update --now` to stop it at its next step and update.",
+      ].join("\n"),
+    );
+  if (server) {
+    writeLine(
+      server.work.length > 0
+        ? "Stopping the Noesis server. Its work gets up to 30 seconds to finish a step…"
+        : "Stopping the Noesis server…",
+    );
+    await server.stop();
+  }
   writeLine(`Updating Noesis (${channel})…`);
-  await (options.run ?? runNpm)(args);
-  writeLine("Noesis updated. Run noesis to start the installed version.");
+  try {
+    await (options.run ?? runNpm)(["install", "--global", `noesisai@${channel}`]);
+  } catch (error) {
+    if (server)
+      writeLine(
+        (await installed(server.start).then(
+          () => true,
+          () => false,
+        ))
+          ? "The update failed, so the server was started again as it was."
+          : "The update failed, and the server did not start again. `noesis server start` starts it.",
+      );
+    throw error;
+  }
+  // From here on the files of this program are replaced, so everything new is left to the installed one.
+  const version = (await installed(["--version"]).catch(() => "")).trim();
+  const result =
+    version === "" || version === current
+      ? `Noesis ${current} is installed.`
+      : `Updated Noesis ${current} → ${version}.`;
+  if (!server) return writeLine(`${result} No server was running.`);
+  try {
+    await installed(server.start);
+  } catch (error) {
+    throw new Error(
+      `${result} Its server was stopped for that and did not start again. \`noesis server start\` starts it.`,
+      { cause: error },
+    );
+  }
+  writeLine(`${result} The server was stopped for that and runs the installed version now.`);
+}
+
+/** The program this one was started as. After an update that path holds the new release. */
+async function runInstalled(args: readonly string[]): Promise<string> {
+  const [, program] = process.argv;
+  if (!program) throw new Error("Noesis can't tell which program it was started as.");
+  return await new Promise<string>((resolve, reject) => {
+    execFile(
+      process.execPath,
+      [...process.execArgv, program, ...args],
+      { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
+      (error, stdout, stderr) => {
+        if (stderr.trim()) console.error(stderr.trim());
+        if (error) reject(new Error(`\`noesis ${args.join(" ")}\` failed.`));
+        else resolve(stdout);
+      },
+    );
+  });
 }
 
 async function runNpm(args: readonly string[]): Promise<void> {

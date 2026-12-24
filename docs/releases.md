@@ -37,6 +37,10 @@ The smoke test builds and installs the package in a temporary directory, exercis
 
 The published package is packed from a staging directory, not the repository root. `scripts/stage-release.mjs` builds the release and vendors `@earendil-works/pi-coding-agent` under `dist/node_modules` without its `npm-shrinkwrap.json`. That shrinkwrap pins transitive dependencies that npm installs for every user, and npm ignores our overrides inside it. The staged manifest declares Pi's dependencies instead, raising any pin that a `pnpm.overrides` security patch covers, so users receive the patched versions. Running `npm pack` at the repository root does not produce a releasable package.
 
+## Test an upgrade without publishing
+
+`noesis update` stops a running server, installs, and lets the installed program start the server again. To try that with real processes, pack the staged release twice, the second time from a copy whose version is lower in `package.json` and `dist/package.json.js`. Install the lower one with `npm install --global --prefix` into a temporary prefix. Put a script named `npm` first on `PATH` that installs the other archive into the same prefix. Then start a server with a temporary `--home`, run `noesis update --home` from that prefix, and read `noesis server status`. Use a temporary `HOME` as well, so that nothing touches your own home.
+
 ## Failed releases
 
 A failed check prevents npm publishing. Inspect the Actions logs before retrying. The workflow preserves the tested tarball as an Actions artifact before uploading it to the release.

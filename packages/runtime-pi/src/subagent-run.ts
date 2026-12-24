@@ -39,6 +39,7 @@ import {
 import {
   addAbsenceNotice,
   checkRunContract,
+  releasePart,
   holdAtSafePoint,
   readRunSoFar,
   RUNTIME_NAME,
@@ -260,9 +261,11 @@ async function awaitWithAbort<Value>(promise: Promise<Value>, signal: AbortSigna
 export function createPiSubAgentTaskRunner(
   cwd: string,
   models: Models,
-  now: () => string = () => new Date().toISOString(),
+  /** `release` is the Noesis release. A task that another one started does not go on. */
+  options: { readonly now?: () => string; readonly release?: string } = {},
 ): PiSubAgentTaskRunner {
   void cwd;
+  const now = options.now ?? (() => new Date().toISOString());
   interface ActiveTask {
     readonly controller: AbortController;
     readonly pendingSteers: {
@@ -433,6 +436,7 @@ export function createPiSubAgentTaskRunner(
       const pendingDirectInputs = new Map<string, JsonValue>();
       const tools = toolPlan.execute ? [executeTool, ...directTools] : [...directTools];
       const contract = {
+        ...releasePart(options.release),
         runtime: RUNTIME_NAME,
         model: `${model.provider}/${model.id}`,
         "thinking level": request.plan.thinkingLevel,

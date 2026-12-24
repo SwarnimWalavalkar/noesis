@@ -46,6 +46,7 @@ import {
 import {
   addAbsenceNotice,
   checkRunContract,
+  releasePart,
   holdAtSafePoint,
   readRunSoFar,
   RUNTIME_NAME,
@@ -405,6 +406,8 @@ export interface CreatePiAgentRuntimeOptions {
   readonly skills?: Pick<PiSkillLibrary, "claimPinnedSnapshot"> & Partial<Pick<PiSkillLibrary, "snapshot">>;
   readonly requirePinnedSkillSnapshot?: boolean;
   readonly now?: () => string;
+  /** The Noesis release. A run that another one started does not go on. */
+  readonly release?: string;
 }
 export function createPiAgentRuntime(
   cwd: string,
@@ -721,6 +724,7 @@ export function createPiAgentRuntime(
       const skillsSystemPrompt = formatSkillsForNoesisPrompt(piSkills, executeTool !== undefined);
       const completeSystemPrompt = [request.systemPrompt, skillsSystemPrompt].filter(Boolean).join("\n\n");
       const contract = {
+        ...releasePart(options.release),
         runtime: RUNTIME_NAME,
         model: `${model.provider}/${model.id}`,
         "thinking level": request.thinkingLevel,

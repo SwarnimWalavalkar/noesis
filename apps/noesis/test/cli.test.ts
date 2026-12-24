@@ -379,13 +379,13 @@ test.skipIf(process.platform === "win32")(
     const success = await runCli(["update"], directory, environment);
     expect(success.code, success.output).toBe(0);
     expect(success.output).toContain("install\n--global\nnoesisai@latest");
-    expect(success.output).toContain("Noesis updated");
+    expect(success.output).toContain("is installed. No server was running.");
     await expect(readFile(join(home, "config.json"))).rejects.toMatchObject({ code: "ENOENT" });
     await writeFile(npm, "#!/bin/sh\nexit 7\n");
     const failure = await runCli(["update"], directory, environment);
     expect(failure.code).toBe(1);
     expect(failure.output).toContain("npm exit 7");
-    expect(failure.output).not.toContain("Noesis updated");
+    expect(failure.output).not.toContain("is installed");
     const help = await runCli(["update", "--help"], directory, environment);
     expect(help.code).toBe(0);
     expect(help.output).toContain("noesis update");

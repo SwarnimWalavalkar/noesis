@@ -404,7 +404,7 @@ The server outlives the terminal that started it, so some things come from the s
 - **`--provider`, `--model`, `--thinking-level`** and their `NOESIS_*` variables apply to the new sessions of the terminal you set them in.
 - **`config.json`** is read by the server once, when it starts. New sessions still follow the `agent` settings in the file as it is when you open `noesis`. Changes you ask Noesis to make apply without a restart, as described above. For anything else you edit by hand, run `noesis server restart`.
 - **`--trust-workspace`** trusts the directory you start `noesis` in until the server stops. Other directories are not affected.
-- **Updates** reach the server when it starts again. After `noesis update`, run `noesis server restart`. `noesis` tells you when the server runs another version.
+- **Updates** reach the server when it starts again. `noesis update` does that itself. If you update another way, run `noesis server restart` afterwards. `noesis` and `noesis server status` tell you when the server runs another version than the program you started, also for a server on another device.
 
 The server listens on `<home>/run/noesis.sock`, which only your user can open. It writes starts, stops, and the names of failed calls to `<home>/logs/server.log`, and never what was sent. Servers are not supported on Windows, where `noesis` always runs everything in its own process.
 
@@ -526,7 +526,15 @@ Upgrade your global npm installation:
 noesis update
 ```
 
-The command installs from the current release channel: `latest` for stable versions and `beta` for prereleases. It uses npm's configured global prefix and reports installation errors. Afterwards run `noesis server restart`. For older versions without this command, use `npm install --global noesisai@latest`.
+The command installs from the current release channel: `latest` for stable versions and `beta` for prereleases. It uses npm's configured global prefix and reports installation errors. For older versions without this command, use `npm install --global noesisai@latest`.
+
+If a server runs for the home, the command stops it first, installs, and starts it again with the new release. An installed server comes back through launchd or systemd. If the installation fails, the old server is started again. Your sessions, triggers, and settings stay as they are. The first start of a new release changes the database where the release needs it.
+
+A turn or a subagent task that is cut off cannot go on in another version of Noesis. So while the server works, `noesis update` names what runs and changes nothing. Run it again when the work is done. `noesis update --now` does not wait: it lets each turn finish its step, for at most 30 seconds, and updates. Those turns end as aborted, and their sessions say that Noesis was updated. You can send the message again there.
+
+The command handles the server of the default home, or of the one you name with `--home`. A server of another home keeps its old version until `noesis server restart --home HOME`.
+
+Open terminals keep running the old program. Close them and start `noesis` again after an update.
 
 If you upgrade from Noesis 0.0.5 or earlier, the upgrade resets your learned Capabilities and keeps their text on disk. [Bring back your Capabilities](migrating-capabilities.md) explains how to recreate them.
 

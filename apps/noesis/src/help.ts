@@ -147,7 +147,9 @@ Both take the options of \`noesis help agent\` and --server of \`noesis help dev
                                --workspace means those of this directory, with --trust-workspace
   noesis inspect               Print the sessions and Capabilities of the home as data
   noesis rebuild               Build the search index again
-  noesis update                Install the newest release on your current npm channel globally
+  noesis update                Install the newest release on your current npm channel globally. A running
+                               server is stopped first and starts again with the new release. While
+                               it works, nothing is changed without --now
   NOESIS_NO_UPDATE_CHECK=1     Disable the background startup update check
 
 Home:

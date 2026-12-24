@@ -7025,6 +7025,7 @@ export async function createApplicationRuntimeComposition(
       clients: requests.clientCount(),
       sessions: trailStates.size,
       running: running.flat(),
+      agentTasks: (await workspace.operational.subAgents.listUnfinishedTasks()).length,
       ...(await unattendedWork.status()),
       approvals: (await requests.listRequests()).filter(({ kind }) => kind === "action").length,
     });
