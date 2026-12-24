@@ -20,10 +20,10 @@ Use `pnpm check` for formatting, lint, and typechecking; it does not run tests. 
 ## CI and release gates
 
 - Pull requests and pushes to `main` install dependencies and run static checks and unit tests. The CI production dependency audit runs only on pull requests; releases retain their audit.
-- Package smoke runs on Linux with the minimum supported Node and macOS with current Node when dependencies, packaging inputs, bundled skills or migrations, or release tooling change. The path list lives in `.github/workflows/package-smoke.yml`; add new packaging inputs there. It can also be run manually in Actions.
-- Every release requires the package-smoke matrix, static checks, the full test suite, and a smoke test of the exact tarball that will be published. A failed check prevents npm publishing.
+- Package smoke runs on Linux with the minimum supported Node when dependencies, packaging inputs, bundled skills or migrations, or release tooling change. The path list lives in `.github/workflows/package-smoke.yml`; add new packaging inputs there. It can also be run manually in Actions. CI does not cover macOS, so run `pnpm package:smoke` locally on macOS before each release.
+- Every release requires the Linux package smoke, static checks, the full test suite, and a smoke test of the exact tarball that will be published. A failed check prevents npm publishing.
 
-During development, run the affected integration tests and manually exercise the changed behavior. Ordinary source edits do not trigger the full suite or package-smoke matrix unless they touch a listed packaging input.
+During development, run the affected integration tests and manually exercise the changed behavior. Ordinary source edits do not trigger the full suite or package smoke unless they touch a listed packaging input.
 
 ## Choosing coverage
 
