@@ -45,13 +45,13 @@ OpenCode is the closest model for the split, and its history is useful.
 
 ### Two later sources: LangChain and Elo
 
-Both are vendor posts from December 2026, and their figures are self-reported. The design takes four things from them: the agent writes its own triggers, a daily pass that reviews past work, a stop command, and a spend cap.
+Both are vendor posts from December 2026, and their figures are self-reported. The design takes four things from them: the agent writes its own triggers, a daily pass that reviews past work, a stop command, and a spend cap. The spend cap was built and then removed on 2026-12-25: the owner decided that limits get in the way of the users this is for, and that showing what was spent is more useful. Where this plan names the cap below, that decision replaces it.
 
 **LangChain, "Building Persistent Agents".** It defines a persistent agent by four traits: it works toward a goal that outlasts one run, it is always on, it improves over time, and it serves several people on several surfaces. It then describes the runtime such an agent needs. Most of that runtime matches this plan: one API that user messages, webhooks, and finished subagents all call; a cron API where a scheduled run uses a fresh or an existing thread; streaming that a client can leave and rejoin; and approvals stored outside the process so a waiting run uses no compute. It adds points this plan did not have:
 
 - **Run priority.** Interactive work starts ahead of background work, even during a spike.
 - **Self-scheduling.** The agent creates its own one-time or recurring schedules during a conversation. A schedule made in a conversation inherits that person's identity and posts its follow-up back to the same place.
-- **Stopping an always-on agent.** Cancelling one run is not enough, because the next trigger wakes it again. A stop must halt running and queued work and keep triggers from firing. An hourly spend cap acts as an automatic stop for a retry loop.
+- **Stopping an always-on agent.** Cancelling one run is not enough, because the next trigger wakes it again. A stop must halt running and queued work and keep triggers from firing. An hourly spend cap would act as an automatic stop for a retry loop. Noesis has none since 2026-12-25.
 - **Approvals for unattended runs.** An approval that goes "to the caller" reaches nobody when the caller is a schedule. It must go to a named reviewer.
 - **Delayed outcomes.** A result such as a merged pull request or an edited draft may arrive days later and is attached to the run's record then.
 - **Approval in chat does not scale.** Their sales agent needed a separate review screen because approving items one at a time in Slack was too slow for bulk review.
@@ -222,7 +222,7 @@ A cron fire is the same with no ingest step. Its item id is the trigger name plu
 
 A trigger for one time (built 2026-12-24) is due from `at` on until that exact time has a row in `trigger_runs` or an item in the inbox. So it runs late after downtime, sleep, or a pause, and waits for a run that still goes. No migration was needed. The start of the server records the run of an item whose process ended between the two writes. The old runs that are deleted after 30 days leave the last one of the schedule, so a finished trigger stays finished.
 
-Noesis cannot tell which events the agent's own actions caused. `ignore` and `filter` are the tool against a trigger that wakes itself, for example `ignore` on `sender.login`. The spend cap and the pause are the backstop. The skill and the docs say so.
+Noesis cannot tell which events the agent's own actions caused. `ignore` and `filter` are the tool against a trigger that wakes itself, for example `ignore` on `sender.login`. The pause is the backstop, and the user has to use it. The skill and the docs say so.
 
 A filter on structured fields is validation and stays in code. Whether an event deserves action is a question of meaning, and the model decides it inside the turn. It is free to end the turn having done nothing.
 
@@ -241,7 +241,7 @@ This replaces the separate principal, the permission profiles, and the trust mar
 Two more controls, both small:
 
 - **Stop.** One command halts every running and queued unattended turn and pauses all triggers until the user resumes them. The pause is one flag in SQLite and does not edit the trigger files. Cancelling a single run does not stop an agent that wakes on its next trigger.
-- **Hourly spend cap.** One number in configuration, covering all unattended work, and a second one in tokens for models without a known price. Reaching it has the same effect as the stop command. It protects against a retry loop running overnight.
+- **No spend cap.** The first build had an hourly cap in configuration that paused all unattended work. It was removed on 2026-12-25. SQLite still records what unattended work spent in the last hour, in dollars and, for models without a known price, in tokens, and `noesis server status` shows it. Better ways to watch spending come later.
 
 The existing grants, reservations, and Capability gate stay as they are. This plan does not extend them.
 
@@ -327,7 +327,7 @@ Each phase ships by itself and leaves the product working.
 
 **Phase 3. Action review (built 2026-12-19).** `apps/noesis/src/action-review.ts` holds the rules, the fixed rule, and the reviewer call. The Broker calls it before each effect. The direct `execute` tool does not pass the Broker, so its source is reviewed at the same hook function before it runs. Verdicts are in `action_reviews`. Still to do on real sessions: measure the delay and the rate of wrong flags. The original scope was: add the reviewer hook at the Broker, the rules file, the stored request for a flagged action, and the fixed approval screen in the TUI. Measure the reviewer's delay and its rate of wrong flags on real sessions. This phase is useful in the TUI before any trigger exists, and it must be in place before unattended turns are.
 
-**Phase 4. Triggers and cron (built 2026-12-19).** `apps/noesis/src/trigger-files.ts` reads the files, and `apps/noesis/src/unattended.ts` fires them, limits them, counts what they spend, and pauses them. `user_intents` has a `source` column and accepts a caller's id. `trigger_runs`, `unread_results`, `unattended_pause`, and `unattended_spend` hold what happened. A fire puts an item into the ordinary inbox of a session, and an ordinary turn takes it. `/triggers`, `/pause`, and `/unpause` are in the TUI, and `noesis triggers`, `pause`, and `resume` on the command line. The client port also has `runTrigger`, which runs a trigger at once through the same scheduler, and `markTriggerRead`, which `/triggers` uses when a row is selected. A run can report to another conversation with `agents.send`. A review after this phase made the rule for unattended work total: a turn is attended only when its inbox item has the source `client`.
+**Phase 4. Triggers and cron (built 2026-12-19).** `apps/noesis/src/trigger-files.ts` reads the files, and `apps/noesis/src/unattended.ts` fires them, limits how many run at once, records what they spend, and pauses them. `user_intents` has a `source` column and accepts a caller's id. `trigger_runs`, `unread_results`, `unattended_pause`, and `unattended_spend` hold what happened. A fire puts an item into the ordinary inbox of a session, and an ordinary turn takes it. `/triggers`, `/pause`, and `/unpause` are in the TUI, and `noesis triggers`, `pause`, and `resume` on the command line. The client port also has `runTrigger`, which runs a trigger at once through the same scheduler, and `markTriggerRead`, which `/triggers` uses when a row is selected. A run can report to another conversation with `agents.send`. A review after this phase made the rule for unattended work total: a turn is attended only when its inbox item has the source `client`.
 
 **Phase 5. Scheduled reflection (built 2026-12-20; the comparison is still to do).** `apps/noesis/src/reflection.ts` holds the trigger file, the digest, the tool that records judgments, and the recorder of a dry run. `apps/noesis/src/reflection-comparison.ts` prints a dry run next to what per-turn reflection recorded. `reflection_state` is the cursor and `capability_loads` the load count. The method of a pass is the Reflection section of the `noesis` skill. `/reflect` and `noesis reflect` start a pass. `reflection.mode` selects `scheduled`, the default, or `per-turn`.
 
@@ -367,13 +367,13 @@ None are open. These were settled last, the first two on 2026-12-19 and the thir
 
 ## Risks
 
-- **The reviewer misses something.** It is a model and it will sometimes allow an action it should have flagged. Under this design that is the accepted cost of a capable agent. The reviewer not reading outside content, the stop command, and the spend cap limit the damage. Credentials stay out of prompts, as they do today.
+- **The reviewer misses something.** It is a model and it will sometimes allow an action it should have flagged. Under this design that is the accepted cost of a capable agent. The reviewer not reading outside content, and the stop command limit the damage. Credentials stay out of prompts, as they do today.
 - **A stranger's text steers the agent.** A webhook body or a Slack message can carry instructions. The data label helps, and the reviewer checks each action against the instruction that started the turn.
 - **The reviewer flags too much.** Then the agent is slow and the user stops reading the prompts. The rules file and the measurement in Phase 3 are how this gets tuned.
 - **One reflection pass changes too much at once.** A per-turn mistake touches one Capability. A bad pass could merge or pause several. The report, per-Capability revert, and a prompt that asks for few changes per pass limit this.
 - **A large pass misses small things.** A model reading a day of work may skip a detail that a per-turn call would have caught. The comparison in Phase 5 is the check.
 - **A trigger file is edited while it runs.** The running turn keeps the prompt it started with, and the next fire uses the new file.
-- **Cost with nobody watching.** The spend cap limits this.
+- **Cost with nobody watching.** Nothing limits this since the spend cap was removed. A retry loop can run overnight. The server status shows what the last hour cost, and the pause stops it.
 - **The agent talks too much.** One source calls over-responding the main failure of chat agents. The model must be free to end a turn with no message.
 - **The contract changes under clients.** OpenCode's rewrite broke every integration. Keep the contract small and carry a version in the handshake.
 - **The composition root.** `apps/noesis/src/runtime-composition.ts` is about 6,700 lines. Phase 2 took the single project out of it and did not split it up.

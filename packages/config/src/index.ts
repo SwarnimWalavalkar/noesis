@@ -42,16 +42,6 @@ export type ReflectionConfig = Readonly<z.infer<typeof ReflectionConfigSchema>>;
  */
 export const ReviewConfigSchema = AgentConfigSchema.extend({ enabled: z.boolean().optional() });
 export type ReviewConfig = Readonly<z.infer<typeof ReviewConfigSchema>>;
-const DollarsSchema = z.number().positive().max(10_000);
-const TokensSchema = z.number().int().positive();
-/**
- * What work that nobody started by hand may spend in any hour before all of it pauses. Tokens count only
- * for a model without a known price.
- */
-export const UnattendedConfigSchema = z.strictObject({
-  maxDollarsPerHour: DollarsSchema.optional(),
-  maxTokensPerHour: TokensSchema.optional(),
-});
 /** `listen` is the `HOST:PORT` every server of this home also serves other devices on. */
 export const ServerConfigSchema = z.strictObject({ listen: z.string().min(1).optional() });
 export type ServerConfig = Readonly<z.infer<typeof ServerConfigSchema>>;
@@ -67,7 +57,6 @@ export const NoesisConfigSchema = z.strictObject({
   titles: TitlesConfigSchema.optional(),
   reflection: ReflectionConfigSchema.optional(),
   review: ReviewConfigSchema.optional(),
-  unattended: UnattendedConfigSchema.optional(),
   server: ServerConfigSchema.optional(),
   webhooks: WebhooksConfigSchema.optional(),
 });
@@ -124,12 +113,6 @@ export const NoesisConfigPatchSchema = z.strictObject({
       thinkingLevel: ThinkingLevelSchema.nullable().optional(),
     })
     .optional(),
-  unattended: z
-    .strictObject({
-      maxDollarsPerHour: DollarsSchema.nullable().optional(),
-      maxTokensPerHour: TokensSchema.nullable().optional(),
-    })
-    .optional(),
   server: z.strictObject({ listen: z.string().min(1).nullable().optional() }).optional(),
   webhooks: z.strictObject({ listen: z.string().min(1).nullable().optional() }).optional(),
 });
@@ -162,10 +145,6 @@ export interface ResolvedReviewConfig {
   readonly model?: string;
   readonly thinkingLevel: ThinkingLevel;
 }
-export interface ResolvedUnattendedConfig {
-  readonly maxDollarsPerHour: number;
-  readonly maxTokensPerHour: number;
-}
 export type ConfigSource = "cli" | "environment" | "config" | "default";
 export type AgentDefaultSource = "configured" | "foreground";
 export interface ResolvedNoesisConfig {
@@ -180,7 +159,6 @@ export interface ResolvedNoesisConfig {
   readonly titles: ResolvedTitlesConfig;
   readonly reflection: ResolvedReflectionConfig;
   readonly review: ResolvedReviewConfig;
-  readonly unattended: ResolvedUnattendedConfig;
   readonly server: ServerConfig;
   readonly webhooks: WebhooksConfig;
   readonly sources: Readonly<Record<keyof ResolvedAgentConfig, ConfigSource>>;
@@ -234,11 +212,6 @@ export const BUILT_IN_REVIEW_DEFAULTS = {
   enabled: true,
   thinkingLevel: "low",
 } as const satisfies Pick<ResolvedReviewConfig, "enabled" | "thinkingLevel">;
-/** Room for a busy day of triggers, and little enough that a runaway one stops within its first hour. */
-export const BUILT_IN_UNATTENDED_DEFAULTS: ResolvedUnattendedConfig = {
-  maxDollarsPerHour: 5,
-  maxTokensPerHour: 5_000_000,
-};
 export const DEFAULT_NOESIS_CONFIG: NoesisConfig = {
   schemaVersion: NOESIS_CONFIG_SCHEMA_VERSION,
   agent: { ...BUILT_IN_AGENT_DEFAULTS },
@@ -361,7 +334,6 @@ export async function resolveNoesisConfig(input: ResolveConfigInput): Promise<Re
   const titles = loaded.value.config?.titles ?? {};
   const reflection = loaded.value.config?.reflection ?? {};
   const review = loaded.value.config?.review ?? {};
-  const unattended = loaded.value.config?.unattended ?? {};
   const [provider, providerSource] = pick(
     path,
     "provider",
@@ -420,10 +392,6 @@ export async function resolveNoesisConfig(input: ResolveConfigInput): Promise<Re
       .addOptional(review.provider !== undefined ? { provider: review.provider } : undefined)
       .addOptional(review.model !== undefined ? { model: review.model } : undefined)
       .finish(),
-    unattended: {
-      maxDollarsPerHour: unattended.maxDollarsPerHour ?? BUILT_IN_UNATTENDED_DEFAULTS.maxDollarsPerHour,
-      maxTokensPerHour: unattended.maxTokensPerHour ?? BUILT_IN_UNATTENDED_DEFAULTS.maxTokensPerHour,
-    },
     server: loaded.value.config?.server ?? {},
     webhooks: loaded.value.config?.webhooks ?? {},
     sources: {
@@ -582,7 +550,7 @@ export async function updateNoesisConfig(home: string, patch: unknown): Promise<
   )
     throw new NoesisConfigError(
       path,
-      "config update requires at least one agent, agents, context, titles, reflection, review, unattended, server, or webhooks field",
+      "config update requires at least one agent, agents, context, titles, reflection, review, server, or webhooks field",
     );
   return await withConfigWriter(home, async () => {
     const loaded = await readNoesisConfig(home);
@@ -620,13 +588,6 @@ export async function updateNoesisConfig(home: string, patch: unknown): Promise<
       model: patched(current.review?.model, changes.review?.model),
       thinkingLevel: patched(current.review?.thinkingLevel, changes.review?.thinkingLevel),
     });
-    const unattended = nonEmpty({
-      maxDollarsPerHour: patched(
-        current.unattended?.maxDollarsPerHour,
-        changes.unattended?.maxDollarsPerHour,
-      ),
-      maxTokensPerHour: patched(current.unattended?.maxTokensPerHour, changes.unattended?.maxTokensPerHour),
-    });
     const server = nonEmpty({ listen: patched(current.server?.listen, changes.server?.listen) });
     const webhooks = nonEmpty({ listen: patched(current.webhooks?.listen, changes.webhooks?.listen) });
     // JSON rendering drops fields left undefined by the patch.
@@ -645,7 +606,6 @@ export async function updateNoesisConfig(home: string, patch: unknown): Promise<
         .addOptional(titles ? { titles } : undefined)
         .addOptional(reflection ? { reflection } : undefined)
         .addOptional(review ? { review } : undefined)
-        .addOptional(unattended ? { unattended } : undefined)
         .addOptional(server ? { server } : undefined)
         .addOptional(webhooks ? { webhooks } : undefined)
         .finish(),

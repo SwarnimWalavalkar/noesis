@@ -45,10 +45,6 @@ Noesis stores local state under `~/.noesis/` by default. Set model options and t
     "enabled": true,
     "thinkingLevel": "low"
   },
-  "unattended": {
-    "maxDollarsPerHour": 5,
-    "maxTokensPerHour": 5000000
-  },
   "server": {},
   "webhooks": {}
 }
@@ -60,7 +56,7 @@ Noesis stores local state under `~/.noesis/` by default. Set model options and t
 
 `reflection.mode` selects how Noesis learns from past turns. `scheduled`, the default, reads all turns since the last time once a day. See [Reflection](#reflection). `per-turn` is the older way: one small model call for each turn, when you send your next message or after the session has been idle for `idleMinutes`. The two never run together. The other settings here count only for `per-turn`: `provider` and `model` select a smaller model, and reasoning defaults to `low`. A scheduled pass uses the model in `agent`. Changes apply when Noesis next starts. Reflections that still waited when it starts in `scheduled` mode do not run. The next pass reads their turns instead, and leaves out the ones that `per-turn` already learned from.
 
-`review` configures the model that checks the agent's actions. See [Review the agent's actions](#review-the-agents-actions). `unattended` limits what [triggers](#run-work-on-a-schedule) may spend. `server.listen` is the address on which the server answers [your other devices](#use-it-from-your-other-devices). `webhooks.listen` is the one on which it takes [webhooks](#run-work-when-a-webhook-arrives).
+`review` configures the model that checks the agent's actions. See [Review the agent's actions](#review-the-agents-actions). `server.listen` is the address on which the server answers [your other devices](#use-it-from-your-other-devices). `webhooks.listen` is the one on which it takes [webhooks](#run-work-when-a-webhook-arrives).
 
 Earlier versions also accepted `learning`, `autonomy`, and `experiments` sections. Noesis never applied them. Files that still contain them load normally, and the next configuration change removes them.
 
@@ -84,7 +80,7 @@ Changes made this way apply without a restart where possible:
 - Foreground model defaults apply the next time Noesis starts a session without a chosen route, normally the next launch. Use `/provider`, `/model`, or `/reasoning` to change the current session.
 - Command-line flags and `NOESIS_*` environment variables still take precedence. Noesis tells you when one of them overrides a change.
 
-A change to `review` applies from the next action and always asks you first. The same goes for a change to `unattended`, except that the reviewer decides whether to ask.
+A change to `review` applies from the next action and always asks you first.
 
 When Noesis needs you to sign in, it opens the sign-in overlay in the terminal. OAuth providers open your browser. API keys go into a masked field. The key goes directly to protected storage; it never appears in the conversation, tool results, or logs. Subagents cannot change configuration or credentials.
 
@@ -217,7 +213,7 @@ A due time of a schedule is skipped when the server was not running, the compute
 
 At most two runs work at the same time, and they never hold up a turn you start. What you send to a session that runs of a trigger share goes ahead of the ones that wait there. Otherwise the run that waits longest is next. The same limits, and `/pause`, hold for every turn that no person started, such as one that a message from another session or from a subagent woke while its session was idle. After a restart of the computer, opening `noesis` starts the background server. `noesis server install` makes it [start at login](#the-background-server) instead.
 
-`unattended.maxDollarsPerHour` is the most that triggers and the work they cause may spend in any hour. The default is $5, which is about 10 to 25 ordinary runs. Reaching it does what `/pause` does and says why, and resuming starts a new hour. Some models have no known price, such as those of a subscription. Their tokens count toward `unattended.maxTokensPerHour` instead, 5,000,000 by default. Calls of the action reviewer and of MCP servers that ask for a model count too, also when they fail. The amount is checked after each model call, so the last call can go over it.
+Noesis does not limit what triggers and the work they cause spend. `noesis server status` shows what they spent in the last hour. Some models have no known price, such as those of a subscription, and the line shows their tokens instead. Calls of the action reviewer and of MCP servers that ask for a model count too, also when they fail.
 
 ### Run work once
 
@@ -298,7 +294,7 @@ Noesis stores an event before it answers, and the run starts after that. An even
 
 The agent sees your prompt and, in a block of its own that is marked as data from outside, the first 32,000 characters of the event. The whole event is a file it can read, under `~/.noesis/artifacts/webhooks/`. Others can write what is in an event, such as the title of a pull request. The second model that [reviews the agent's actions](#review-the-agents-actions) sees your prompt and never the event.
 
-**A trigger can start itself.** When a run comments on a pull request, GitHub sends an event for that comment too. Noesis cannot tell that the event came from its own action. Use `ignore` with the account it acts as, such as `sender.login: my-bot`, or a `filter` for events that the run does not cause. The hourly spending limit and `/pause` stop a loop, but only after it has cost something.
+**A trigger can start itself.** When a run comments on a pull request, GitHub sends an event for that comment too. Noesis cannot tell that the event came from its own action. Use `ignore` with the account it acts as, such as `sender.login: my-bot`, or a `filter` for events that the run does not cause. Nothing else stops such a loop by itself. `noesis server status` shows what triggers spent in the last hour, and `/pause` stops a loop that runs.
 
 ## Reflection
 
