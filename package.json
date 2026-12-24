@@ -57,7 +57,7 @@
     "@silvia-odwyer/photon-node": "0.3.4",
     "acorn": "8.18.0",
     "arktype": "2.2.3",
-    "hono": "4.13.16",
+    "hono": "4.13.26",
     "import-meta-resolve": "4.2.0",
     "proper-lockfile": "4.1.2",
     "zod": "4.6.7"
@@ -69,8 +69,8 @@
     "oxlint": "1.79.0",
     "tsx": "4.23.0",
     "typescript": "5.9.3",
-    "vite": "7.3.6",
-    "vitest": "4.1.8"
+    "vite": "7.3.8",
+    "vitest": "4.1.12"
   },
   "engines": {
     "node": ">=22.19.0"
