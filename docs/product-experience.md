@@ -61,7 +61,7 @@ Long sessions may compact older settled turns into independent, immutable contin
 
 Automatic compaction is enabled by default. `context.autoCompact: false` disables the automatic trigger, not manual `/compact` or existing notebooks. Over-budget turns then stop with guidance. Startup and resumed-session context previews show the same assembled notebook used for turn admission.
 
-When Noesis stops or crashes during a turn, the turn goes on where it was as soon as Noesis runs again, with nothing done twice. The session shows a short line, "Continued after a restart", at that place. An action that waited for the user's approval is shown again. A command that was cut in the middle is not run again: the model is told that it was cut and checks what it changed. Escape ends a turn for good. A turn that cannot go on exactly as it was, for example because an update changed a tool, ends there, and the session says why.
+When Noesis stops or crashes during a turn, the turn goes on where it was as soon as Noesis runs again, with nothing done twice. The session shows a short line, "Continued after a restart", at that place. An action that waited for the user's approval is shown again. A command that was cut in the middle is not run again: the model is told that it was cut and checks what it changed. Escape ends a turn for good. A turn that cannot go on exactly as it was, for example because an update changed a tool, ends there, and the session says why. The agents that Noesis started go on by the same rules, and each of their results reaches the conversation once.
 
 The visible user and assistant messages from a failed or aborted turn remain in later context and are labelled as unfinished. They are not queued again or retried automatically. A later request such as "keep going" can therefore refer to the same current-session history the user sees.
 
@@ -131,7 +131,7 @@ What gets flagged is up to the user. The rules are a short text in `review-rules
 
 ## Work nobody started by hand
 
-Noesis can act on a schedule, or when another service such as GitHub or Slack sends a webhook, while the user does something else. The user asks for it in their own words, and Noesis writes a trigger: one Markdown file that says when to start and has a prompt. The file is the whole trigger. The user can read it, change it, or delete it like any other file.
+Noesis can act on a schedule, once at a later time, or when another service such as GitHub or Slack sends a webhook, while the user does something else. The user asks for it in their own words, and Noesis writes a trigger: one Markdown file that says when to start and has a prompt. The file is the whole trigger. The user can read it, change it, or delete it like any other file.
 
 A triggered turn is an ordinary turn. It has the same permissions and the same action review, with the file's prompt as the instruction. The reviewer is told that this prompt comes from a file, which the agent may have written, and not from the user. An action that needs the user waits until they come back. Turns the user starts never wait for triggered ones.
 
@@ -145,7 +145,7 @@ Opening a run's session leaves the user's conversation, so the screen says whose
 
 Triggers run only while the server does. `noesis server install` starts it at login, and `noesis server status` says what it does now.
 
-One command stops all of it, also what is running now, until the user lets it go on. Every client shows that it is stopped. The same happens when this work spends more than its hourly limit. Runs that were missed are not made up for, except a missed reflection.
+One command stops all of it, also what is running now, until the user lets it go on. Every client shows that it is stopped. The same happens when this work spends more than its hourly limit. Runs that were missed are not made up for, except a missed reflection and work for one time, such as a reminder. That runs late rather than not at all, never twice, and the panel shows it as done afterwards.
 
 The same limits and the same stop hold for everything a person did not start: a triggered turn, the agents it uses, and a turn that another session's message woke. `noesis --continue` and the list of sessions show the sessions the user started. Those of triggers are in a list of their own. A run that had nothing to say is removed after a week.
 

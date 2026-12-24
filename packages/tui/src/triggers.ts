@@ -37,11 +37,17 @@ export function durationInWords(milliseconds: number): string {
 }
 export const since = (iso: string, now: number): string => `${distance(now - Date.parse(iso))} ago`;
 
-const triggerStatus = ({ error, enabled }: TriggerSummary): string =>
-  error !== undefined ? "error" : enabled ? "on" : "off";
+const triggerStatus = ({ error, enabled, once }: TriggerSummary): string =>
+  error !== undefined ? "error" : once?.done ? "done" : enabled ? "on" : "off";
 
-const triggerStart = ({ schedule, webhook }: TriggerSummary): string =>
-  schedule ? `${oneLine(schedule.words)} (${schedule.timezone})` : webhook ? `${webhook.scheme} webhook` : "";
+const triggerStart = ({ schedule, once, webhook }: TriggerSummary): string =>
+  schedule
+    ? `${oneLine(schedule.words)} (${schedule.timezone})`
+    : once
+      ? `once at ${localTime(once.at)}`
+      : webhook
+        ? `${webhook.scheme} webhook`
+        : "";
 
 const REFUSALS = {
   signature: "wrong signature",

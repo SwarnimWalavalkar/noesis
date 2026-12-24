@@ -175,10 +175,24 @@ export function createTriggerStateStore(database: WorkspaceDatabase): Operationa
   return Object.freeze({
     listRuns: async () => db.prepare(LAST_RUNS).all().map(decodeRun),
     listHistory: async (name, limit) => db.prepare(HISTORY).all(name, limit).map(decodeHistory),
+    isHandled: async ({ name, scheduledAt, intentId }) =>
+      db
+        .prepare(`SELECT 1 FROM trigger_runs
+             WHERE trigger_name = ? AND started_by = 'schedule' AND scheduled_at = ?
+           UNION ALL SELECT 1 FROM user_intents WHERE intent_id = ?`)
+        .get(name, scheduledAt, intentId) !== undefined,
     recordFire: async ({ name, startedBy, scheduledAt, intentId, sessionId, firedAt }) => {
       db.prepare(`INSERT INTO trigger_runs(
            trigger_name, started_by, scheduled_at, intent_id, session_id, fired_at
-         ) VALUES (?, ?, ?, ?, ?, ?)`).run(name, startedBy, scheduledAt, intentId, sessionId, firedAt);
+         ) SELECT ?1, ?2, ?3, ?4, ?5, ?6
+           WHERE NOT EXISTS (SELECT 1 FROM trigger_runs WHERE intent_id = ?4)`).run(
+        name,
+        startedBy,
+        scheduledAt,
+        intentId,
+        sessionId,
+        firedAt,
+      );
     },
     recordSkip: async ({ name, startedBy, scheduledAt, reason }) => {
       db.prepare(`INSERT INTO trigger_runs(trigger_name, started_by, scheduled_at, skipped_at, skip_reason)
@@ -215,14 +229,15 @@ export function createTriggerStateStore(database: WorkspaceDatabase): Operationa
            WHERE json_extract(metadata_json, '$.trigger.name') = ?2`).run(to, from);
       }),
     deleteRuns: async ({ before, keep }) => {
-      // The last run and the last skip of a trigger that is still there say what it did last.
+      // The last run and the last skip of a trigger that is still there say what it did last, and
+      // that of its schedule also says that a trigger for one time is done.
       db.prepare(`DELETE FROM trigger_runs
          WHERE COALESCE(finished_at, skipped_at, fired_at) < ?
            AND NOT EXISTS(SELECT 1 FROM user_intents WHERE user_intents.intent_id = trigger_runs.intent_id
              AND user_intents.status IN ('pending', 'dispatching'))
            AND NOT (
              trigger_name IN (SELECT value FROM json_each(?))
-             AND run_id IN (SELECT MAX(run_id) FROM trigger_runs GROUP BY trigger_name, fired_at IS NULL)
+             AND run_id IN (SELECT MAX(run_id) FROM trigger_runs GROUP BY trigger_name, started_by, fired_at IS NULL)
            )`).run(before, JSON.stringify(keep));
       db.prepare("DELETE FROM webhook_refusals WHERE refused_at < ?").run(before);
     },

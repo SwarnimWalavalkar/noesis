@@ -1113,7 +1113,8 @@ describe("production codemode journey", () => {
             "call-deferred-foreground-report",
           );
         }
-        if (lastUserText.includes("Deferred report: amber")) return "Foreground received deferred amber.";
+        if (JSON.stringify(context.messages).includes("Deferred report: amber"))
+          return "Foreground received deferred amber.";
         if (context.messages.at(-1)?.role === "toolResult") return "Messenger launched.";
         if (lastUserText.includes("Start messenger"))
           return controlledToolCallResponse(
@@ -1179,17 +1180,20 @@ describe("production codemode journey", () => {
       { kind: "message", content: "Deferred report: amber", status: "delivered" },
       { kind: "completion", status: "delivered" },
     ]);
-    // Both arrive as one reminder recorded in the foreground transcript, not as user authority.
-    const reminder = (await runtime.debug.workspace.operational.messages.listForSession(trail.trailId)).find(
-      (message) => message.metadata["origin"] === "collaboration",
+    // Each is a reminder recorded in the foreground transcript, not user authority.
+    const reminders = (
+      await runtime.debug.workspace.operational.messages.listForSession(trail.trailId)
+    ).filter((message) => message.metadata["origin"] === "collaboration");
+    expect(reminders).toMatchObject(
+      delivered.map(({ messageId }) => ({
+        role: "user",
+        metadata: { deliveryMode: "steer", mailboxMessageIds: [messageId] },
+      })),
     );
-    expect(reminder).toMatchObject({
-      role: "user",
-      metadata: { deliveryMode: "steer", mailboxMessageIds: delivered.map((message) => message.messageId) },
-    });
-    expect(reminder?.content).toMatch(
-      /^<system-reminder>\n[\s\S]*Message from subagent "messenger"[\s\S]*Deferred report: amber[\s\S]*Task update from subagent "messenger"[\s\S]*<\/system-reminder>$/u,
+    expect(reminders[0]?.content).toMatch(
+      /^<system-reminder>\n[\s\S]*Message from subagent "messenger"[\s\S]*Deferred report: amber[\s\S]*<\/system-reminder>$/u,
     );
+    expect(reminders[1]?.content).toContain('Task update from subagent "messenger"');
     await runtime.shutdown();
   });
 
@@ -1462,7 +1466,7 @@ describe("production codemode journey", () => {
     await runtime.shutdown();
   });
 
-  test("startup recovery marks an interrupted mailbox handoff as an unknown failed outcome", async () => {
+  test("a mailbox handoff that a restart cut off is made again", async () => {
     const home = await mkdtemp(join(tmpdir(), "noesis-mailbox-recovery-acceptance-"));
     roots.push(home);
     const resolved = await resolveNoesisConfig({
@@ -1487,7 +1491,8 @@ describe("production codemode journey", () => {
                 "call-recovery-report",
               );
         }
-        return context.messages.at(-1)?.role === "toolResult"
+        return context.messages.at(-1)?.role === "toolResult" ||
+          JSON.stringify(context.messages.at(-1)).includes("violet")
           ? "Foreground operation accepted."
           : controlledToolCallResponse(
               "execute",
@@ -1543,16 +1548,13 @@ describe("production codemode journey", () => {
     await first.shutdown();
 
     const recovered = await createRuntime();
-    expect(
-      (await recovered.inspectSubAgent(trail.trailId, messenger.agentId)).recentMessages.at(-1),
-    ).toMatchObject({
-      content: "Interrupted report: violet",
-      status: "failed",
-    });
-    const recoveredMessage = await recovered.debug.workspace.operational.subAgents.getMessage(
-      accepted.messageId,
+    await vi.waitFor(
+      async () =>
+        expect(
+          await recovered.debug.workspace.operational.subAgents.getMessage(accepted.messageId),
+        ).toMatchObject({ content: "Interrupted report: violet", status: "delivered" }),
+      { timeout: 5_000 },
     );
-    expect(recoveredMessage?.failure).toBe("Process exited while message delivery outcome was unresolved");
     await recovered.shutdown();
   });
 

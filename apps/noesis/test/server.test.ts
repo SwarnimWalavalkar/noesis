@@ -2173,4 +2173,121 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
     expect(transcript.filter(({ kind }) => kind === "action")).toMatchObject([{ status: "completed" }]);
     expect(transcript.at(-1)).toMatchObject({ text: "Done." });
   }, 60_000);
+
+  test("an agent that waits for approval after its turn waits again after a restart, and reports once", async () => {
+    const heard: string[] = [];
+    const { root, host, startHost } = await startServer(
+      async ({ context, lastUserText, systemPrompt }) => {
+        const done = context.messages.at(-1)?.role === "toolResult";
+        if (systemPrompt.includes("subagent inside Noesis"))
+          return done
+            ? "It is written."
+            : controlledToolCallResponse("shell", { command: "echo ran >> log" }, "w");
+        if (lastUserText.includes("Task update from")) {
+          heard.push(lastUserText);
+          return "The agent is done.";
+        }
+        return done
+          ? "It works on it."
+          : controlledToolCallResponse(
+              "execute",
+              { source: 'return await agents.spawn({ name: "writer", prompt: "Write the log." });' },
+              "spawn",
+            );
+      },
+      {
+        review: ({ lastUserText }) =>
+          JSON.stringify({ verdict: lastUserText.includes("echo ran") ? "flag" : "allow", reason: "A log." }),
+      },
+    );
+    const { trailId } = await host.startTrail({ title: "Delegates", directory: root });
+    const turn = follow(host, trailId);
+    await host.interact(trailId, { type: "submit", text: "Let an agent write the log." });
+    await turn.settled();
+    const waiting = async (port: NoesisClientPort) =>
+      await vi.waitFor(
+        async () => {
+          const [request] = await port.listRequests();
+          if (request?.kind !== "action") throw new Error("Nothing waits yet");
+          return request;
+        },
+        { timeout: 10_000 },
+      );
+    await waiting(host);
+    expect(await host.drain({ timeoutMs: 10_000, onWaiting: () => undefined })).toBe(1);
+    await host.shutdown();
+
+    const restarted = await startHost();
+    const request = await waiting(restarted);
+    await expect(stat(join(root, "log"))).rejects.toThrow();
+    await restarted.answerRequest(request.requestId, { kind: "action", result: { action: "approve" } });
+    await vi.waitFor(
+      async () =>
+        expect((await restarted.readSession(trailId)).transcript.at(-1)).toMatchObject({
+          text: "The agent is done.",
+        }),
+      { timeout: 10_000 },
+    );
+    expect(await readFile(join(root, "log"), "utf8")).toBe("ran\n");
+    expect(heard).toEqual([expect.stringContaining("It is written.")]);
+  }, 60_000);
+
+  test("a trigger for one time runs once, late when it has to, until its time changes", async () => {
+    let now = new Date("2026-03-02T08:00:00Z");
+    let checks = 0;
+    const { home, host, startHost } = await startServer(async () => "Call the dentist.", {
+      triggers: {
+        checkMs: 5,
+        now: () => {
+          checks += 1;
+          return now;
+        },
+      },
+    });
+    const looked = async (): Promise<void> => {
+      const seen = checks;
+      await vi.waitFor(() => expect(checks).toBeGreaterThan(seen + 10), { timeout: 10_000 });
+    };
+    const write = async (at: string, name = "dentist"): Promise<void> =>
+      await writeFile(
+        join(home, "triggers", `${name}.md`),
+        `---\nsource: once\nat: ${at}\ntimezone: Europe/Berlin\nsession: reminders\n---\nRemind me.\n`,
+      );
+    const find = async (port: NoesisClientPort, name = "dentist") =>
+      (await port.listTriggers()).find((trigger) => trigger.name === name);
+    await write("2026-03-02 10:00");
+    await looked();
+    expect(await find(host)).toMatchObject({
+      once: { at: "2026-03-02T09:00:00.000Z", done: false },
+      nextRun: "2026-03-02T09:00:00.000Z",
+    });
+    await host.shutdown();
+
+    // Its time passed while no server ran.
+    now = new Date("2026-03-02T14:00:00Z");
+    const restarted = await startHost();
+    const runs = async (name = "dentist") => await restarted.listTriggerRuns(name);
+    await vi.waitFor(async () => expect(await runs()).toMatchObject([{ state: "completed" }]), {
+      timeout: 10_000,
+    });
+    await restarted.updateTrigger("dentist", { description: "About my teeth" });
+    await looked();
+    await restarted.updateTrigger("dentist", { name: "teeth" });
+    await looked();
+    expect(await runs("teeth")).toHaveLength(1);
+    const done = await find(restarted, "teeth");
+    expect(done).toMatchObject({ once: { done: true } });
+    expect(done).not.toHaveProperty("nextRun");
+
+    await write("2026-03-02T16:00+01:00", "teeth");
+    await looked();
+    expect(await runs("teeth")).toHaveLength(1);
+    now = new Date("2026-03-02T15:00:01Z");
+    await vi.waitFor(
+      async () => expect(await runs("teeth")).toMatchObject([{ state: "completed" }, { state: "completed" }]),
+      { timeout: 10_000 },
+    );
+    const [second, first] = await runs("teeth");
+    expect(second?.sessionId).toBe(first?.sessionId);
+  }, 30_000);
 });

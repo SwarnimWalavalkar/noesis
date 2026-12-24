@@ -40,7 +40,7 @@ export const serverSocketPath = (home: string): string => join(home, "run", "noe
 /** What a program on this machine may ask of the server itself, besides the port. */
 export interface ServerControl {
   readonly status: () => ServerStatus;
-  /** Resolves once nothing keeps the server any more, to how many turns go on at the next start. */
+  /** Resolves once nothing keeps the server any more, to how many turns and agents go on at the next start. */
   readonly stop: (options: { readonly now: boolean }) => Promise<number>;
   readonly secrets?: (request: ServerSecretsRequest) => Promise<ServerSecretsReply>;
 }

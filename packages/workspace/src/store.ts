@@ -381,7 +381,7 @@ export async function createWorkspaceStore(
     db.prepare(`UPDATE foreground_turns
        SET status = 'aborted', settled_at = ?
        WHERE turn_id = ? AND status = 'running'`).run(interruptedAt, turnId);
-    closeRun(db, turnId, interruptedAt);
+    closeRun(db, { turnId }, interruptedAt);
     recordActivity(systemActor, "foreground_turn.interrupted", "foreground_turn", turnId, [
       {
         sessionId,
@@ -392,12 +392,13 @@ export async function createWorkspaceStore(
   };
   /**
    * Ends what the process that died left running. A turn with a journal stays as it is, because the
-   * runtime continues it or ends it with a reason.
+   * runtime continues it or ends it with a reason. A subagent task has the same rule.
    */
   const recoverInterruptedRuntimeSessions = (interruptedAt: string): number =>
     database.transaction(() => {
       db.exec(`DELETE FROM run_journals
-         WHERE run_id NOT IN (SELECT turn_id FROM foreground_turns WHERE status = 'running')`);
+         WHERE run_id NOT IN (SELECT turn_id FROM foreground_turns WHERE status = 'running')
+           AND run_id NOT IN (SELECT task_id FROM sub_agent_tasks WHERE status = 'running')`);
       const runningTurns = db
         .prepare(`SELECT turn_id, session_id
            FROM foreground_turns
@@ -3484,78 +3485,79 @@ function createOperationalRepositories(
       recordActivity(systemActor, `subagent.${record.status}`, "subagent", record.agentId);
     });
   };
-  const putSubAgentTask = async (record: SubAgentTaskRecord): Promise<void> => {
-    database.transaction(() => {
-      const currentRow = db.prepare("SELECT * FROM sub_agent_tasks WHERE task_id = ?").get(record.taskId);
-      const current = currentRow === undefined ? undefined : decodeSubAgentTask(currentRow);
-      if (current) {
-        const transitions = {
-          pending: ["pending", "running", "cancelled", "interrupted", "failed"],
-          running: ["running", "completed", "failed", "cancelled", "interrupted"],
-          completed: ["completed"],
-          failed: ["failed"],
-          cancelled: ["cancelled"],
-          interrupted: ["interrupted"],
-        } satisfies Readonly<Record<SubAgentTaskRecord["status"], readonly SubAgentTaskRecord["status"][]>>;
-        if (!permitsTransition(transitions, current.status, record.status))
-          throw new Error(`Invalid subagent task transition ${current.status} -> ${record.status}`);
-        const comparable = {
-          ...current,
-          status: record.status,
-          resultArtifactId: record.resultArtifactId,
-          resultPreview: record.resultPreview,
-          error: record.error,
-          usage: record.usage,
-          startedAt: record.startedAt,
-          completedAt: record.completedAt,
-        };
-        if (!isDeepStrictEqual(JSON.parse(JSON.stringify(comparable)), JSON.parse(JSON.stringify(record))))
-          throw new Error(`Subagent task ${record.taskId} changed its immutable identity`);
-        if (
-          current.status !== "pending" &&
-          current.status !== "running" &&
-          !isDeepStrictEqual(JSON.parse(JSON.stringify(current)), JSON.parse(JSON.stringify(record)))
-        )
-          throw new Error(`Terminal subagent task ${record.taskId} is immutable`);
-        const updated = db
-          .prepare(`UPDATE sub_agent_tasks SET
-            status = ?, result_artifact_id = ?, result_preview = ?, error = ?, usage_json = ?,
-            started_at = ?, completed_at = ?
-          WHERE task_id = ? AND status = ?`)
-          .run(
-            record.status,
-            record.resultArtifactId ?? null,
-            record.resultPreview ?? null,
-            record.error ?? null,
-            record.usage ? canonicalJson(record.usage) : null,
-            record.startedAt ?? null,
-            record.completedAt ?? null,
-            record.taskId,
-            current.status,
-          );
-        if (Number(updated.changes) !== 1)
-          throw new Error(`Subagent task ${record.taskId} changed during persistence`);
-      } else {
-        db.prepare(`INSERT INTO sub_agent_tasks(
-            task_id, agent_id, trigger_message_id, status, result_artifact_id, result_preview,
-            error, usage_json, created_at, started_at, completed_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
-          record.taskId,
-          record.agentId,
-          record.triggerMessageId,
+  /** The caller holds the transaction. */
+  const writeSubAgentTask = (record: SubAgentTaskRecord): void => {
+    const currentRow = db.prepare("SELECT * FROM sub_agent_tasks WHERE task_id = ?").get(record.taskId);
+    const current = currentRow === undefined ? undefined : decodeSubAgentTask(currentRow);
+    if (current) {
+      const transitions = {
+        pending: ["pending", "running", "cancelled", "interrupted", "failed"],
+        running: ["running", "completed", "failed", "cancelled", "interrupted"],
+        completed: ["completed"],
+        failed: ["failed"],
+        cancelled: ["cancelled"],
+        interrupted: ["interrupted"],
+      } satisfies Readonly<Record<SubAgentTaskRecord["status"], readonly SubAgentTaskRecord["status"][]>>;
+      if (!permitsTransition(transitions, current.status, record.status))
+        throw new Error(`Invalid subagent task transition ${current.status} -> ${record.status}`);
+      const comparable = {
+        ...current,
+        status: record.status,
+        resultArtifactId: record.resultArtifactId,
+        resultPreview: record.resultPreview,
+        error: record.error,
+        usage: record.usage,
+        startedAt: record.startedAt,
+        completedAt: record.completedAt,
+      };
+      if (!isDeepStrictEqual(JSON.parse(JSON.stringify(comparable)), JSON.parse(JSON.stringify(record))))
+        throw new Error(`Subagent task ${record.taskId} changed its immutable identity`);
+      if (
+        current.status !== "pending" &&
+        current.status !== "running" &&
+        !isDeepStrictEqual(JSON.parse(JSON.stringify(current)), JSON.parse(JSON.stringify(record)))
+      )
+        throw new Error(`Terminal subagent task ${record.taskId} is immutable`);
+      const updated = db
+        .prepare(`UPDATE sub_agent_tasks SET
+          status = ?, result_artifact_id = ?, result_preview = ?, error = ?, usage_json = ?,
+          started_at = ?, completed_at = ?
+        WHERE task_id = ? AND status = ?`)
+        .run(
           record.status,
           record.resultArtifactId ?? null,
           record.resultPreview ?? null,
           record.error ?? null,
           record.usage ? canonicalJson(record.usage) : null,
-          record.createdAt,
           record.startedAt ?? null,
           record.completedAt ?? null,
+          record.taskId,
+          current.status,
         );
-      }
-      recordActivity(systemActor, `subagent_task.${record.status}`, "subagent_task", record.taskId);
-    });
+      if (Number(updated.changes) !== 1)
+        throw new Error(`Subagent task ${record.taskId} changed during persistence`);
+    } else {
+      db.prepare(`INSERT INTO sub_agent_tasks(
+          task_id, agent_id, trigger_message_id, status, result_artifact_id, result_preview,
+          error, usage_json, created_at, started_at, completed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+        record.taskId,
+        record.agentId,
+        record.triggerMessageId,
+        record.status,
+        record.resultArtifactId ?? null,
+        record.resultPreview ?? null,
+        record.error ?? null,
+        record.usage ? canonicalJson(record.usage) : null,
+        record.createdAt,
+        record.startedAt ?? null,
+        record.completedAt ?? null,
+      );
+    }
+    recordActivity(systemActor, `subagent_task.${record.status}`, "subagent_task", record.taskId);
   };
+  const putSubAgentTask = async (record: SubAgentTaskRecord): Promise<void> =>
+    database.transaction(() => writeSubAgentTask(record));
   const insertAgentMessage = (record: AgentMailboxMessageRecord): void => {
     db.prepare(`INSERT INTO agent_messages(
         message_id, project_id, sender_kind, sender_id, recipient_kind, recipient_id,
@@ -3581,6 +3583,52 @@ function createOperationalRepositories(
       record.failure ?? null,
     );
   };
+  /** Gives a new message its place in its recipient's mailbox. The caller holds the transaction. */
+  const acceptAgentMessage = (
+    record: Omit<AgentMailboxMessageRecord, "sequence">,
+  ): AgentMailboxMessageRecord => {
+    const row = db
+      .prepare(`SELECT COALESCE(MAX(sequence), 0) AS maximum
+        FROM agent_messages WHERE recipient_kind = ? AND recipient_id = ?`)
+      .get(record.recipient.kind, record.recipient.id);
+    const message = Object.freeze({ ...record, sequence: requiredNumber(row, "maximum") + 1 });
+    insertAgentMessage(message);
+    recordActivity(systemActor, "agent_message.accepted", "agent_message", message.messageId);
+    return message;
+  };
+  const settleSubAgentTask: OperationalRepositories["subAgents"]["settleTask"] = async ({
+    task,
+    settledAt,
+    notice,
+  }) =>
+    database.transaction(() => {
+      const { taskId, agentId } = task;
+      const before = db.prepare("SELECT status FROM sub_agent_tasks WHERE task_id = ?").get(taskId);
+      writeSubAgentTask(task);
+      closeRun(db, { taskId, agentId }, settledAt);
+      db.prepare(`UPDATE agent_messages SET status = 'delivered', delivered_at = ?
+         WHERE status = 'claimed' AND message_id IN (
+           SELECT entry_id FROM sub_agent_timeline_entries WHERE task_id = ? AND entry_kind = 'mailbox')`).run(
+        settledAt,
+        taskId,
+      );
+      // What nobody read before the task was cancelled must not start another one later.
+      if (before !== undefined && requiredString(before, "status") === "pending")
+        db.prepare(`UPDATE agent_messages SET status = 'failed', failed_at = ?,
+             failure = 'The task ended before it read this message'
+           WHERE status = 'accepted' AND task_id = ?`).run(settledAt, taskId);
+      if (!notice) return undefined;
+      const active =
+        notice.recipient.kind === "subagent"
+          ? db
+              .prepare(`SELECT task_id FROM sub_agent_tasks
+                 WHERE agent_id = ? AND status IN ('pending', 'running')`)
+              .get(notice.recipient.id)
+          : undefined;
+      return acceptAgentMessage(
+        active === undefined ? notice : { ...notice, taskId: requiredString(active, "task_id") },
+      );
+    });
   const putAgentMessage = async (record: AgentMailboxMessageRecord): Promise<void> => {
     database.transaction(() => {
       const currentRow = db
@@ -4036,7 +4084,7 @@ function createOperationalRepositories(
             request.settledAt,
             requiredString(turn, "session_id"),
           );
-          closeRun(db, request.turnId, request.settledAt);
+          closeRun(db, { turnId: request.turnId }, request.settledAt);
           recordActivity(
             systemActor,
             `foreground_turn.${request.status}`,
@@ -4301,9 +4349,12 @@ function createOperationalRepositories(
       cancelWaiting: async (cancelledAt: string) => {
         db.prepare(`UPDATE action_reviews SET user_decision = 'cancelled', user_decided_at = ?
            WHERE verdict = 'flag' AND user_decision IS NULL
-             AND (subagent_id IS NOT NULL OR turn_id NOT IN (SELECT run_id FROM run_journals))`).run(
-          cancelledAt,
-        );
+             AND CASE WHEN subagent_id IS NULL
+               THEN turn_id NOT IN (SELECT run_id FROM run_journals)
+               ELSE subagent_id NOT IN (
+                 SELECT tasks.agent_id FROM run_journals AS journals
+                 JOIN sub_agent_tasks AS tasks ON tasks.task_id = journals.run_id)
+             END`).run(cancelledAt);
       },
     }),
     triggers: createTriggerStateStore(database),
@@ -4464,7 +4515,14 @@ function createOperationalRepositories(
           .prepare("SELECT * FROM sub_agent_tasks WHERE agent_id = ? ORDER BY created_at, task_id")
           .all(agentId)
           .map(decodeSubAgentTask),
+      listUnfinishedTasks: async () =>
+        db
+          .prepare(`SELECT * FROM sub_agent_tasks WHERE status IN ('pending', 'running')
+            ORDER BY status = 'pending', created_at, task_id`)
+          .all()
+          .map(decodeSubAgentTask),
       putTask: putSubAgentTask,
+      settleTask: settleSubAgentTask,
       claimTask: async (taskId: string, startedAt: string) =>
         database.transaction(() => {
           const claimed = db
@@ -4479,19 +4537,7 @@ function createOperationalRepositories(
           return task;
         }),
       appendMessage: async (record: Parameters<OperationalRepositories["subAgents"]["appendMessage"]>[0]) =>
-        database.transaction(() => {
-          const row = db
-            .prepare(`SELECT COALESCE(MAX(sequence), 0) AS maximum
-              FROM agent_messages WHERE recipient_kind = ? AND recipient_id = ?`)
-            .get(record.recipient.kind, record.recipient.id);
-          const message = Object.freeze({
-            ...record,
-            sequence: requiredNumber(row, "maximum") + 1,
-          });
-          insertAgentMessage(message);
-          recordActivity(systemActor, "agent_message.accepted", "agent_message", message.messageId);
-          return message;
-        }),
+        database.transaction(() => acceptAgentMessage(record)),
       admitMessageTask: async (
         request: Parameters<OperationalRepositories["subAgents"]["admitMessageTask"]>[0],
       ) =>
@@ -4647,6 +4693,11 @@ function createOperationalRepositories(
             ORDER BY sequence, message_id`)
           .all(recipient.kind, recipient.id)
           .map(decodeAgentMailboxMessage),
+      listWaitingMessages: async () =>
+        db
+          .prepare("SELECT * FROM agent_messages WHERE status = 'accepted' ORDER BY created_at, message_id")
+          .all()
+          .map(decodeAgentMailboxMessage),
       putMessage: putAgentMessage,
       appendTimeline: appendSubAgentTimeline,
       listTimeline: async (taskId: string) =>
@@ -4662,39 +4713,31 @@ function createOperationalRepositories(
           .map(decodeSubAgentModelCall),
       recoverInterrupted: async (interruptedAt: string) =>
         database.transaction(() => {
-          // A turn that goes on already has the messages that started it.
+          // A turn that goes on or was over already has the messages that started it.
+          db.prepare(`UPDATE agent_messages SET status = 'delivered', delivered_at = ?
+            WHERE status = 'claimed' AND recipient_kind = 'foreground' AND EXISTS (
+              SELECT 1 FROM foreground_turns AS turns
+              JOIN messages AS prompt ON prompt.message_id = turns.turn_id || ':user'
+              JOIN json_each(prompt.metadata_json, '$.mailboxMessageIds') AS mailbox
+              WHERE turns.session_id = agent_messages.recipient_id AND turns.status <> 'aborted'
+                AND mailbox.value = agent_messages.message_id)`).run(interruptedAt);
+          // What a task read is in its timeline. What nobody is recorded to have read waits again.
           db.prepare(`UPDATE agent_messages SET status = 'delivered', delivered_at = ?
             WHERE status = 'claimed' AND message_id IN (
-              SELECT mailbox.value FROM run_journals AS journals
-              JOIN messages AS prompt ON prompt.message_id = journals.run_id || ':user'
-              JOIN json_each(prompt.metadata_json, '$.mailboxMessageIds') AS mailbox)`).run(interruptedAt);
-          const activeTasks = db
-            .prepare("SELECT task_id FROM sub_agent_tasks WHERE status IN ('pending', 'running')")
-            .all();
-          const claimedMessages = db
-            .prepare("SELECT message_id FROM agent_messages WHERE status = 'claimed'")
-            .all();
-          db.prepare(`UPDATE sub_agent_tasks SET
-              status = 'interrupted', error = 'Process exited before task settled', completed_at = ?
-            WHERE status IN ('pending', 'running')`).run(interruptedAt);
-          db.prepare(`UPDATE sub_agents SET status = 'suspended', updated_at = ?
-            WHERE status IN ('starting', 'running', 'idle')`).run(interruptedAt);
+              SELECT entry_id FROM sub_agent_timeline_entries WHERE entry_kind = 'mailbox')`).run(
+            interruptedAt,
+          );
+          db.exec(
+            "UPDATE agent_messages SET status = 'accepted', claimed_at = NULL WHERE status = 'claimed'",
+          );
+          db.prepare(`UPDATE sub_agents SET status = 'idle', updated_at = ?
+            WHERE status IN ('starting', 'running') AND agent_id NOT IN (
+              SELECT agent_id FROM sub_agent_tasks WHERE status IN ('pending', 'running'))`).run(
+            interruptedAt,
+          );
           db.prepare(`UPDATE sub_agent_model_calls SET
               status = 'interrupted', error = 'Process exited before model call settled', completed_at = ?
             WHERE status = 'running'`).run(interruptedAt);
-          db.prepare(`UPDATE agent_messages SET
-              status = 'failed', failed_at = ?,
-              failure = 'Process exited while message delivery outcome was unresolved'
-            WHERE status = 'claimed'`).run(interruptedAt);
-          for (const row of activeTasks) {
-            const taskId = requiredString(row, "task_id");
-            recordActivity(systemActor, "subagent_task.interrupted", "subagent_task", taskId);
-          }
-          for (const row of claimedMessages) {
-            const messageId = requiredString(row, "message_id");
-            recordActivity(systemActor, "agent_message.failed", "agent_message", messageId);
-          }
-          return activeTasks.length;
         }),
     }),
     workflows: Object.freeze({

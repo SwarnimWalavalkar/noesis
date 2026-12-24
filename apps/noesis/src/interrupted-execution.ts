@@ -44,7 +44,6 @@ function callsWithin(calls: readonly ToolCallRecord[], callId: string): readonly
 export async function readInterruptedExecution(
   workspace: NoesisWorkspaceStore,
   sessionId: string,
-  turnId: string,
   callId: string,
 ) {
   const { codeExecutions, toolCalls, actionReviews } = workspace.operational;
@@ -70,9 +69,10 @@ export async function readInterruptedExecution(
   }
   if (execution.status === "failed") throw new Error(execution.error ?? "The code failed");
 
-  const calls = callsWithin(await toolCalls.listForTurn(sessionId, turnId), callId);
+  const calls = callsWithin(await toolCalls.listForSession(sessionId), callId);
   const waiting: ToolCallRecord[] = [];
   const cutOff: ToolCallRecord[] = [];
+  const joins: ToolCallRecord[] = [];
   const closedAt = new Date().toISOString();
   for (const call of calls) {
     if (call.status === "ambiguous") cutOff.push(call);
@@ -81,7 +81,7 @@ export async function readInterruptedExecution(
     const waited = review?.verdict === "flag" && !review.userDecision;
     // The code that made the call is gone, so nothing can take the answer any more.
     if (waited) await actionReviews.decide(review.reviewId, { decision: "cancelled", decidedAt: closedAt });
-    (waited ? waiting : cutOff).push(call);
+    (waited ? waiting : call.toolName === "agents.wait" ? joins : cutOff).push(call);
     await toolCalls.put({
       ...call,
       status: waited ? "failed" : "ambiguous",
@@ -105,6 +105,11 @@ export async function readInterruptedExecution(
       ...describe(
         "These calls waited for the user's approval and did not run. Make them again if they are still needed:",
         waiting,
+        false,
+      ),
+      ...describe(
+        "These waits for subagents were cut off. The subagents go on by themselves, and the result of one that still works reaches you as a reminder. Do not start them again. To join one, call agents.wait with the same taskId:",
+        joins,
         false,
       ),
     ].join("\n"),

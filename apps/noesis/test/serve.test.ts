@@ -143,6 +143,65 @@ describe.skipIf(process.platform === "win32")("noesis serve", () => {
     await expect(server.ended()).resolves.toMatchObject({ code: 0 });
   }, 90_000);
 
+  test("an agent whose server was killed goes on at the next start, and the turn that waited for it hears its result once", async () => {
+    const home = await realpath(await mkdtemp(join(tmpdir(), "noesis-serve-")));
+    homes.push(home);
+    const log = join(home, "effects");
+    const effects = async (): Promise<string> => await readFile(log, "utf8").catch(() => "");
+    const work = JSON.stringify([
+      ["shell", { command: `echo one >> ${log}` }],
+      ["shell", { command: `echo two >> ${log}; sleep 3` }],
+      ["shell", { command: `echo three >> ${log}` }],
+    ]);
+    const source = `const child = await agents.spawn({ name: "worker", prompt: ${JSON.stringify(`Call ${work}`)} }); return await agents.wait(child);`;
+    const killed = runNoesis(["serve"], home);
+    await killed.serves();
+    const first = await connectToServer(serverSocketPath(home));
+    const { trailId } = (await first?.port.startTrail({ title: "Killed" })) ?? { trailId: "" };
+    await first?.port.interact(trailId, {
+      type: "submit",
+      text: `Call ${JSON.stringify([["execute", { source }]])}`,
+    });
+    await vi.waitFor(async () => expect(await effects()).toBe("one\ntwo\n"), { timeout: 25_000 });
+    killed.child.kill("SIGKILL");
+    await killed.ended();
+    first?.close();
+
+    const server = runNoesis(["serve"], home);
+    await server.serves();
+    const connection = await connectToServer(serverSocketPath(home));
+    const read = async () => (await connection?.port.readSession(trailId))?.transcript ?? [];
+    const heard = async () =>
+      (await read()).filter(
+        (entry) =>
+          entry.kind === "message" && entry.role === "user" && entry.text.includes("Task update from"),
+      );
+    await vi.waitFor(
+      async () => {
+        expect(await heard()).toHaveLength(1);
+        expect((await connection?.port.inspectInteraction(trailId))?.phase).toBe("idle");
+      },
+      { timeout: 25_000 },
+    );
+    expect(await effects()).toBe("one\ntwo\nthree\n");
+    expect(JSON.stringify(await read())).toContain("Do not start them again.");
+    const { agents = [] } = (await connection?.port.readSubAgents(trailId)) ?? {};
+    expect(agents).toMatchObject([{ name: "worker", status: "idle" }]);
+    const transcript = await connection?.port.getSubAgentTranscript(trailId, agents[0]?.agentId ?? "");
+    expect(
+      transcript?.flatMap((entry) =>
+        entry.kind === "message"
+          ? [entry.role]
+          : entry.kind === "action" && entry.name === "shell.run"
+            ? [entry.status]
+            : [],
+      ),
+    ).toEqual(["system", "completed", "ambiguous", "system", "completed", "assistant"]);
+    connection?.close();
+    server.child.kill("SIGTERM");
+    await expect(server.ended()).resolves.toMatchObject({ code: 0 });
+  }, 90_000);
+
   test("of two servers started together on a new home one serves and the other says why not", async () => {
     const home = await mkdtemp(join(tmpdir(), "noesis-serve-"));
     homes.push(home);
@@ -268,7 +327,7 @@ describe.skipIf(process.platform === "win32")("noesis serve", () => {
     // The turn waits for its model for good, so it is cut there and asks again.
     expect(await server("restart", "--now")).toMatchObject({
       code: 0,
-      output: expect.stringContaining("1 turn goes on when the server starts again."),
+      output: expect.stringContaining("1 turn or agent goes on when the server starts again."),
     });
     expect(await held.ended()).not.toMatchObject({ code: 0 });
     const after = await status();

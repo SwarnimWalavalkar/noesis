@@ -190,9 +190,10 @@ and fix it if the fix is small. Tell me about the rest.
 
 The settings are:
 
-- `source`: `cron` or `webhook`
+- `source`: `cron`, `once`, or `webhook`
 - `schedule`, for `cron`: five cron fields
-- `timezone`, for `cron`: an IANA name, by default the server's
+- `at`, for `once`: a day and a time, local or with an offset
+- `timezone`, for `cron` and `once`: an IANA name, by default the server's
 - `scheme`, for `webhook`: `github`, `slack`, or `standard`
 - `secret`, for `webhook`: the name of the signing secret, one of the home's named secrets. The value is in the sealed `secrets.json` of the home (see `plans/noesis-secret-store-research.md`) or in `NOESIS_SECRET_<NAME>`, and `noesis secrets set <name>` or the tool `secrets.request` asks for it
 - `filter` (optional, for `webhook`): places in the JSON body or `header.<name>`, each with one value or a list of allowed values. All must match exactly. A condition compares one scalar value and never matches a list or an object in the body. Header names count in any case
@@ -218,6 +219,8 @@ Handling one event takes three steps.
 3. **Run.** An ordinary turn takes the item. Its result stays in the session, attached clients are notified, and the agent uses its normal tools if it wants to reply in Slack or on GitHub.
 
 A cron fire is the same with no ingest step. Its item id is the trigger name plus the scheduled time, so one tick cannot run twice. Runs missed while the server was down, while the computer slept, or during a pause are skipped, except a missed reflection pass, which runs once afterwards, and so is one that is due while the last run of the same trigger still goes. Deliveries of a webhook wait for each other instead, and none is skipped for a run that still goes. When a trigger is turned off or deleted, its waiting items are taken back and its deliveries recorded as skipped. A run that somebody asked for stays, because it may run with the file off.
+
+A trigger for one time (built 2026-12-24) is due from `at` on until that exact time has a row in `trigger_runs` or an item in the inbox. So it runs late after downtime, sleep, or a pause, and waits for a run that still goes. No migration was needed. The start of the server records the run of an item whose process ended between the two writes. The old runs that are deleted after 30 days leave the last one of the schedule, so a finished trigger stays finished.
 
 Noesis cannot tell which events the agent's own actions caused. `ignore` and `filter` are the tool against a trigger that wakes itself, for example `ignore` on `sender.login`. The spend cap and the pause are the backstop. The skill and the docs say so.
 
@@ -304,10 +307,10 @@ A turn that a crash or a stop cuts off goes on at the next start, as the same tu
 - **Stopping.** `noesis server stop`, `restart`, SIGTERM, and one Ctrl+C on `noesis serve` close the webhook listener, start nothing new, and wait at most 30 seconds until each turn is at a safe point. Pi's `before_request` and `before_tool` hooks hold it there, before Pi records that the next step begins, so its messages are those of a turn that never stopped. `--now` or a second Ctrl+C skips the wait. Quitting `noesis --standalone` waits at most 5 seconds. The launchd and systemd files allow 60 seconds.
 - **Starting.** Turns go on once the server answers, those of the user first.
 
-What comes next:
+- **Subagents.** Their tasks go on in the same way, with the same journal keyed by the task id. `packages/runtime-pi/src/run-resume.ts` has what both kinds of run share. The supervisor schedules unfinished tasks at the start, those that ran first, within the ordinary limit of eight. A task settles in one transaction with its journal and the notice for its requester. A message counts as read once it is in the journal of the run that reads it, and otherwise waits again. The code of an `execute` that waited for a child is gone, so its result says that the wait was cut and the child goes on, and the child's result comes as a notice.
+- **Waiting.** A trigger with `source: once` is the durable form of it. A turn that wants to look again tomorrow writes one and ends.
 
-- **Subagent runs that go on.** They still end with the process. The journal is keyed by a run id and not by a turn, so `packages/runtime-pi/src/subagent-run.ts` can use it as it is.
-- **One-time triggers.** A trigger file with `at:` and a time, as the durable form of waiting for something. A turn that wants to look again tomorrow then ends instead of staying open.
+One gap stays: a turn whose process dies in the short time between taking its item and the first write of its journal ends as aborted, and a trigger's run then as failed.
 
 ## Order of work
 

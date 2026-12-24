@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { nextDue, parseTriggerFile, scheduleInWords } from "../src/trigger-files.ts";
+import { nextDue, onceDue, parseTriggerFile, scheduleInWords } from "../src/trigger-files.ts";
 import { refusalOf } from "../src/webhooks.ts";
 
 test("signatures match the examples that GitHub, Slack, and Standard Webhooks publish", () => {
@@ -76,6 +76,27 @@ test("a schedule keeps its local time across a change to summer time, and never 
     "every Sunday at 08:05 and 18:05",
     "0 0 1 * *",
   ]);
+});
+
+test("one time is local without an offset, and anything that is no time is an error", () => {
+  const due = (at: string) => {
+    const file = `---\nsource: once\nat: ${at}\ntimezone: America/New_York\n---\nGo.`;
+    const trigger = parseTriggerFile("/triggers/later.md", file);
+    if (!trigger.ok) return trigger.error;
+    return trigger.settings.source === "once" && onceDue(trigger.settings)?.toISOString();
+  };
+  expect(
+    ["2026-03-07 09:00", "2026-03-08T09:00", "2026-03-08 09:00+02:00", "2026-03-08T09:00Z"].map(due),
+  ).toEqual([
+    "2026-03-07T14:00:00.000Z",
+    "2026-03-08T13:00:00.000Z",
+    "2026-03-08T07:00:00.000Z",
+    "2026-03-08T09:00:00.000Z",
+  ]);
+  // The clock jumps from 02:00 to 03:00 there.
+  expect(due("2026-03-08 02:30")).toBe("2026-03-08T07:00:00.000Z");
+  for (const at of ["tomorrow at 9", "2026-02-30 09:00", "2026-03-08", "2026-03-08 24:30", "09:00"])
+    expect(due(at)).toContain("at: must be a day and a time");
 });
 
 test("a setting that is there twice is an error, because only one of the two can be meant", () => {

@@ -23,6 +23,7 @@ import type {
   SubAgentRecord,
   SubAgentTaskRecord,
 } from "@noesis/workspace";
+import { isAgentRunNotResumable } from "@noesis/agent-types";
 import { createConditionalObject } from "@noesis/domain";
 import { createFollowLog } from "./follow-log.ts";
 
@@ -38,6 +39,8 @@ export interface SubAgentTaskExecutionPort {
     readonly agent: SubAgentRecord;
     readonly task: SubAgentTaskRecord;
     readonly messages: readonly AgentMailboxMessageRecord[];
+    /** Whether the process before this one had begun it. It goes on from its journal if it has one. */
+    readonly goesOn: boolean;
     readonly emit: (event: AgentRuntimeEvent) => void;
   }) => Promise<{
     readonly text: string;
@@ -54,6 +57,8 @@ export interface ForegroundReminder {
   readonly sessionId: string;
   readonly messages: readonly AgentMailboxMessageRecord[];
   readonly text: string;
+  /** The text of some of the messages alone, always the same for the same messages. */
+  readonly render: (messages: readonly AgentMailboxMessageRecord[]) => string;
 }
 
 export interface SubAgentSupervisor {
@@ -99,7 +104,14 @@ export interface SubAgentSupervisor {
   /** Lists a project's subagents together with the number their followers should continue from. */
   readonly read: (projectId: string) => Promise<SubAgentView>;
   readonly follow: (listener: (frame: SubAgentFrame) => void, after?: number) => () => void;
-  readonly shutdown: () => Promise<void>;
+  /** Goes on with the tasks and hands out the messages that the process before this one left. */
+  readonly resume: () => Promise<void>;
+  /** The tasks that this process has begun and not settled. */
+  readonly startedTasks: () => readonly { readonly taskId: string; readonly agentId: string }[];
+  /** Whether running code joins the task now. */
+  readonly isAwaited: (taskId: string) => boolean;
+  /** With `tasksGoOn`, nothing is settled, because the next start goes on with it. */
+  readonly shutdown: (stop: { readonly tasksGoOn: boolean }) => Promise<void>;
 }
 
 export interface CreateSubAgentSupervisorOptions {
@@ -248,8 +260,7 @@ export function createSubAgentSupervisor(options: CreateSubAgentSupervisorOption
     readonly actor?: AgentAddress;
   }
   const waiters = new Map<string, Set<TaskWaiter>>();
-  /** Actors whose `agents.wait` received a task's terminal value, consumed by notice routing. */
-  const joinedBy = new Map<string, readonly AgentAddress[]>();
+  const started = new Map<string, string>();
   const agentTails = new Map<string, Promise<void>>();
   const maxConcurrentTasks = options.maxConcurrentTasks ?? DEFAULT_MAX_CONCURRENT_SUBAGENT_TASKS;
   if (!Number.isSafeInteger(maxConcurrentTasks) || maxConcurrentTasks < 1)
@@ -258,6 +269,8 @@ export function createSubAgentSupervisor(options: CreateSubAgentSupervisorOption
   const slotQueue: (() => void)[] = [];
   const actorSlots = new Map<string, ActorSlot>();
   let closing = false;
+  /** The next start goes on with what is unfinished, so nothing that stops now may settle it. */
+  let goOnLater = false;
 
   /** A resuming actor was already running, so it takes the next free slot ahead of tasks that never started. */
   const acquireSlot = async (resuming = false): Promise<void> => {
@@ -325,8 +338,6 @@ export function createSubAgentSupervisor(options: CreateSubAgentSupervisorOption
     if (!pending) return;
     waiters.delete(task.taskId);
     const result = taskResult(task);
-    const actors = [...pending].flatMap((waiter) => (waiter.actor ? [waiter.actor] : []));
-    if (actors.length > 0) joinedBy.set(task.taskId, Object.freeze(actors));
     for (const waiter of pending) waiter.resolve(result);
   };
   const updateAgentStatus = async (
@@ -344,21 +355,73 @@ export function createSubAgentSupervisor(options: CreateSubAgentSupervisorOption
     publish({ type: "changed", agentId: agent.agentId });
     return updated;
   };
+  /**
+   * Ends a task once, together with the notice for the actor that requested it. Cancellation answers its
+   * caller directly, a joined wait already carries the value, and a task that a notice triggered never
+   * notifies back. The caller delivers the notice.
+   */
   const settleTask = async (
-    task: SubAgentTaskRecord,
+    { taskId }: Pick<SubAgentTaskRecord, "taskId">,
     settlement: Pick<SubAgentTaskRecord, "status" | "resultArtifactId" | "resultPreview" | "error" | "usage">,
-  ): Promise<SubAgentTaskRecord> => {
-    const settled = Object.freeze({
-      ...task,
+    resultText?: string,
+  ): Promise<{ readonly task: SubAgentTaskRecord; readonly notice?: AgentMailboxMessageRecord }> => {
+    const { subAgents } = options.workspace.operational;
+    const task = await subAgents.getTask(taskId);
+    if (!task) throw new Error(`Subagent task ${taskId} does not exist`);
+    const [agent, trigger] = await Promise.all([
+      subAgents.get(task.agentId),
+      subAgents.getMessage(task.triggerMessageId),
+    ]);
+    // From here to the stored settlement nothing else runs, so who waits now is who gets the value.
+    const latest = await subAgents.getTask(taskId);
+    if (latest && isTerminal(latest)) return Object.freeze({ task: latest });
+    const settledAt = now();
+    const settled: SubAgentTaskRecord = Object.freeze({
+      ...(latest ?? task),
       ...settlement,
-      completedAt: now(),
+      completedAt: settledAt,
     });
-    await options.workspace.operational.subAgents.putTask(settled);
+    const requester = trigger?.kind === "completion" ? undefined : trigger?.sender;
+    const joined = Array.from(waiters.get(taskId) ?? []).some(
+      ({ actor }) => actor && requester && sameAddress(actor, requester),
+    );
+    const notifies =
+      agent !== undefined &&
+      requester !== undefined &&
+      requester.id !== agent.agentId &&
+      !joined &&
+      !closing &&
+      settled.status !== "cancelled";
+    const notice = await subAgents.settleTask(
+      createConditionalObject({ task: settled, settledAt })
+        .addOptional(
+          notifies
+            ? {
+                notice: {
+                  messageId: options.createId("message"),
+                  projectId: agent.projectId,
+                  sender: { kind: "subagent" as const, id: agent.agentId },
+                  recipient: requester,
+                  kind: "completion" as const,
+                  content: completionNoticeContent(settled, resultText),
+                  sensitivity: "normal" as const,
+                  status: "accepted" as const,
+                  createdAt: settledAt,
+                },
+              }
+            : undefined,
+        )
+        .finish(),
+    );
     resolveWaiters(settled);
-    publish({ type: "changed", agentId: task.agentId, taskId: task.taskId });
-    return settled;
+    publish({ type: "changed", agentId: task.agentId, taskId });
+    return Object.freeze(
+      createConditionalObject({ task: settled })
+        .addOptional(notice ? { notice } : undefined)
+        .finish(),
+    );
   };
-  const schedule = (agentId: string, taskId: string): void => {
+  const schedule = (agentId: string, taskId: string, goesOn = false): void => {
     if (closing || running.has(taskId)) return;
     const execution = (async () => {
       // Queue outside the agent's serial tail so messages and cancellation still reach a queued task.
@@ -368,8 +431,10 @@ export function createSubAgentSupervisor(options: CreateSubAgentSupervisorOption
         start = await serializeAgent(agentId, async () => {
           if (closing) return undefined;
           const startedAt = now();
-          const claimed = await options.workspace.operational.subAgents.claimTask(taskId, startedAt);
-          if (!claimed) return undefined;
+          const claimed = goesOn
+            ? await options.workspace.operational.subAgents.getTask(taskId)
+            : await options.workspace.operational.subAgents.claimTask(taskId, startedAt);
+          if (!claimed || isTerminal(claimed)) return undefined;
           let agent = await options.workspace.operational.subAgents.get(agentId);
           if (!agent || agent.status === "closed" || agent.status === "suspended") {
             await settleTask(claimed, {
@@ -381,9 +446,29 @@ export function createSubAgentSupervisor(options: CreateSubAgentSupervisorOption
           agent = await updateAgentStatus(agent, "running", startedAt);
           const allMessages = await options.workspace.operational.subAgents.listMessages(agentId);
           // A follow-up task's trigger may be a message first addressed to an earlier task.
-          const messages = allMessages.filter(
-            (message) => message.taskId === taskId || message.messageId === claimed.triggerMessageId,
+          const own = allMessages.filter(
+            (message) =>
+              sameAddress(message.recipient, { kind: "subagent", id: agentId }) &&
+              (message.taskId === taskId || message.messageId === claimed.triggerMessageId),
           );
+          // What a task that goes on was given before is in its timeline. The rest reaches it as it runs.
+          const given = new Set(
+            goesOn
+              ? (await options.workspace.operational.subAgents.listTimeline(taskId)).map(
+                  ({ entryId }) => entryId,
+                )
+              : [],
+          );
+          const messages =
+            given.size === 0 ? own : allMessages.filter(({ messageId }) => given.has(messageId));
+          const waiting = goesOn
+            ? allMessages.filter(
+                (message) =>
+                  message.status === "accepted" &&
+                  message.recipient.id === agentId &&
+                  !messages.includes(message),
+              )
+            : [];
           for (const message of messages) {
             if (message.status !== "accepted") continue;
             await options.workspace.operational.subAgents.putMessage({
@@ -393,7 +478,7 @@ export function createSubAgentSupervisor(options: CreateSubAgentSupervisorOption
             });
           }
           publish({ type: "changed", agentId, taskId });
-          return Object.freeze({ agent, claimed, messages });
+          return { agent, claimed, messages, waiting };
         });
       } catch (cause) {
         releaseSlot();
@@ -403,21 +488,30 @@ export function createSubAgentSupervisor(options: CreateSubAgentSupervisorOption
         releaseSlot();
         return;
       }
-      const { agent, claimed, messages } = start;
+      const { agent, claimed, messages, waiting } = start;
+      started.set(taskId, agentId);
       const slot: ActorSlot = { holding: true, finished: false, joins: 0, reacquiring: undefined };
       actorSlots.set(agentId, slot);
-      let settledForNotice: SubAgentTaskRecord | undefined;
-      let resultText: string | undefined;
+      let notice: AgentMailboxMessageRecord | undefined;
       try {
         const result = await options.taskExecution.run({
           agent,
           task: claimed,
           messages,
-          emit: (event) => publish({ type: "live", agentId, taskId, event }),
+          goesOn,
+          emit: (event) => {
+            publish({ type: "live", agentId, taskId, event });
+            if (event.type !== "status" || event.status !== "started") return;
+            const late = waiting.splice(0);
+            trackDelivery(
+              (async () => {
+                for (const message of late) await deliverToRunningTask(agent, claimed, message);
+              })(),
+            );
+          },
         });
-        resultText = result.text;
         const persisted = await options.persistResult({ agent, task: claimed, text: result.text });
-        const settled = await settleTask(
+        ({ notice } = await settleTask(
           claimed,
           createConditionalObject({
             status: "completed" as const,
@@ -426,25 +520,19 @@ export function createSubAgentSupervisor(options: CreateSubAgentSupervisorOption
           })
             .addOptional(result.usage ? { usage: result.usage } : undefined)
             .finish(),
-        );
-        for (const message of messages) {
-          const current = await options.workspace.operational.subAgents.getMessage(message.messageId);
-          if (!current || current.status !== "claimed") continue;
-          await options.workspace.operational.subAgents.putMessage({
-            ...current,
-            status: "delivered",
-            deliveredAt: settled.completedAt ?? now(),
-          });
-        }
-        settledForNotice = settled;
+          result.text,
+        ));
       } catch (cause) {
-        const current = await options.workspace.operational.subAgents.getTask(taskId);
-        if (!current || isTerminal(current)) return;
+        if (goOnLater) return;
         const error = cause instanceof Error ? cause.message : String(cause);
-        settledForNotice = await settleTask(current, {
-          status: error === "Subagent task was cancelled" ? "cancelled" : "failed",
+        ({ notice } = await settleTask(claimed, {
+          status: isAgentRunNotResumable(cause)
+            ? "interrupted"
+            : error === "Subagent task was cancelled"
+              ? "cancelled"
+              : "failed",
           error,
-        });
+        }));
       } finally {
         if (actorSlots.get(agentId) === slot) actorSlots.delete(agentId);
         slot.finished = true;
@@ -453,30 +541,35 @@ export function createSubAgentSupervisor(options: CreateSubAgentSupervisorOption
           releaseSlot();
         }
         const currentAgent = await options.workspace.operational.subAgents.get(agentId);
-        if (currentAgent && currentAgent.status === "running")
+        if (!goOnLater && currentAgent?.status === "running")
           await updateAgentStatus(currentAgent, closing ? "suspended" : "idle", now());
       }
       // Notify only after the actor is idle again, so the requester can immediately follow up.
-      if (settledForNotice) await notifyRequester(agent, settledForNotice, resultText);
+      if (notice) deliverAccepted(notice);
+      for (const { messageId } of waiting.splice(0))
+        trackDelivery(redeliverAfterTask(agentId, taskId, messageId, "accepted"));
     })()
       .catch(async (cause: unknown) => {
-        const current = await options.workspace.operational.subAgents.getTask(taskId);
-        if (current && !isTerminal(current))
-          await settleTask(current, {
-            status: "failed",
-            error: cause instanceof Error ? cause.message : String(cause),
-          });
+        if (goOnLater) return;
+        await settleTask(
+          { taskId },
+          { status: "failed", error: cause instanceof Error ? cause.message : String(cause) },
+        );
         const agent = await options.workspace.operational.subAgents.get(agentId);
         if (agent?.status === "running" || agent?.status === "starting")
           await updateAgentStatus(agent, closing ? "suspended" : "idle", now());
       })
-      .finally(() => running.delete(taskId));
+      .finally(() => {
+        running.delete(taskId);
+        started.delete(taskId);
+      });
     running.set(taskId, execution);
     void execution;
   };
   const trackDelivery = (operation: Promise<void>): void => {
     deliveries.add(operation);
-    void operation.finally(() => deliveries.delete(operation));
+    const done = (): void => void deliveries.delete(operation);
+    void operation.then(done, done);
   };
 
   const spawn: SubAgentSupervisor["spawn"] = async (request) => {
@@ -506,9 +599,11 @@ export function createSubAgentSupervisor(options: CreateSubAgentSupervisorOption
     }
     return names;
   };
-  const reminderText = async (messages: readonly AgentMailboxMessageRecord[]): Promise<string> => {
-    const names = await senderNames(messages);
-    return renderCollaborationReminder(
+  const reminderText = (
+    messages: readonly AgentMailboxMessageRecord[],
+    names: ReadonlyMap<string, string>,
+  ): string =>
+    renderCollaborationReminder(
       messages.map((message) =>
         createConditionalObject({
           sender: message.sender,
@@ -523,7 +618,6 @@ export function createSubAgentSupervisor(options: CreateSubAgentSupervisorOption
           .finish(),
       ),
     );
-  };
   const publishMessage = (message: AgentMailboxMessageRecord, status: "accepted" | "delivered"): void =>
     publish({
       type: "message",
@@ -550,10 +644,12 @@ export function createSubAgentSupervisor(options: CreateSubAgentSupervisorOption
       claimed.push(next);
     }
     if (claimed.length === 0) return undefined;
+    const names = await senderNames(claimed);
     return Object.freeze({
       sessionId,
       messages: Object.freeze(claimed),
-      text: await reminderText(claimed),
+      text: reminderText(claimed, names),
+      render: (messages: readonly AgentMailboxMessageRecord[]) => reminderText(messages, names),
     });
   };
   const releaseForeground = async (reminder: ForegroundReminder): Promise<void> => {
@@ -626,6 +722,7 @@ export function createSubAgentSupervisor(options: CreateSubAgentSupervisorOption
     });
 
   const failUndelivered = async (messageId: string, failure: string): Promise<void> => {
+    if (goOnLater) return;
     const current = await options.workspace.operational.subAgents.getMessage(messageId);
     if (current?.status === "claimed" || current?.status === "accepted")
       await options.workspace.operational.subAgents.putMessage({
@@ -658,7 +755,7 @@ export function createSubAgentSupervisor(options: CreateSubAgentSupervisorOption
         .catch(() => undefined)
         .then(async (receipt) => {
           if (receipt?.status !== "consumed") {
-            await redeliverAfterTask(agent.agentId, task.taskId, message.messageId);
+            await redeliverAfterTask(agent.agentId, task.taskId, message.messageId, "claimed");
             return;
           }
           await options.persistDeliveredMessage({
@@ -682,11 +779,21 @@ export function createSubAgentSupervisor(options: CreateSubAgentSupervisorOption
     );
   };
   /** Once a task that missed a message has settled, give the message to the agent's next task. */
-  const redeliverAfterTask = async (agentId: string, taskId: string, messageId: string): Promise<void> => {
+  const redeliverAfterTask = async (
+    agentId: string,
+    taskId: string,
+    messageId: string,
+    held: "accepted" | "claimed",
+  ): Promise<void> => {
     await running.get(taskId);
+    await handOn(agentId, messageId, held);
+  };
+  /** Gives a message to the agent's running task, or starts a task with it. */
+  const handOn = async (agentId: string, messageId: string, held: "accepted" | "claimed"): Promise<void> => {
     await serializeAgent(agentId, async () => {
       const current = await options.workspace.operational.subAgents.getMessage(messageId);
-      if (current?.status !== "claimed") return;
+      // Another task may have taken it meanwhile.
+      if (current?.status !== held) return;
       const agent = await options.workspace.operational.subAgents.get(agentId);
       if (closing || !agent || agent.status === "closed" || agent.status === "suspended") {
         await failUndelivered(messageId, "The recipient became unavailable before it consumed this message");
@@ -698,9 +805,18 @@ export function createSubAgentSupervisor(options: CreateSubAgentSupervisorOption
         await deliverToRunningTask(agent, active, current);
         return;
       }
+      // A pending task gathers what was sent to it when it starts.
+      if (active && current.taskId === active.taskId) return;
+      if (held === "accepted")
+        await options.workspace.operational.subAgents.putMessage({
+          ...current,
+          status: "claimed",
+          claimedAt: now(),
+        });
       if (active) {
         // A pending task has already gathered its input; follow up once it settles.
-        if (running.has(active.taskId)) trackDelivery(redeliverAfterTask(agentId, active.taskId, messageId));
+        if (running.has(active.taskId))
+          trackDelivery(redeliverAfterTask(agentId, active.taskId, messageId, "claimed"));
         else await failUndelivered(messageId, "The recipient has an unscheduled pending task");
         return;
       }
@@ -716,35 +832,40 @@ export function createSubAgentSupervisor(options: CreateSubAgentSupervisorOption
       schedule(agentId, task.taskId);
     });
   };
+  /** Brings a stored message to its recipient. One that cannot take it now keeps it waiting. */
+  const deliverAccepted = (message: AgentMailboxMessageRecord): void => {
+    publishMessage(message, "accepted");
+    const { recipient, messageId } = message;
+    trackDelivery(
+      recipient.kind === "foreground"
+        ? deliverPendingForeground(recipient.id).then(
+            () => undefined,
+            () => undefined,
+          )
+        : handOn(recipient.id, messageId, "accepted").catch(
+            async (cause: unknown) =>
+              await failUndelivered(messageId, cause instanceof Error ? cause.message : String(cause)),
+          ),
+    );
+  };
 
-  const sendMessage = async (
-    request: Parameters<SubAgentSupervisor["send"]>[0] & {
-      readonly kind: AgentMessageKind;
-    },
-  ): Promise<AgentMessageReceipt> => {
+  const send: SubAgentSupervisor["send"] = async (request) => {
     if (closing) throw new Error("Subagent supervisor is shutting down");
     if (!request.content.trim()) throw new Error("Agent message must not be empty");
     const messageId = options.createId("message");
     if (request.recipient.kind === "foreground") {
-      const recipientId = request.recipient.id;
       const message = await options.workspace.operational.subAgents.appendMessage({
         messageId,
         projectId: request.projectId,
         sender: request.sender,
         recipient: request.recipient,
-        kind: request.kind,
+        kind: "message",
         content: request.content,
         sensitivity: request.sensitivity ?? "normal",
         status: "accepted",
         createdAt: now(),
       });
-      publishMessage(message, "accepted");
-      trackDelivery(
-        deliverPendingForeground(recipientId).then(
-          () => undefined,
-          () => undefined,
-        ),
-      );
+      deliverAccepted(message);
       return Object.freeze({ messageId, status: "accepted" as const });
     }
     return await serializeAgent(request.recipient.id, async () => {
@@ -759,7 +880,7 @@ export function createSubAgentSupervisor(options: CreateSubAgentSupervisorOption
           projectId: request.projectId,
           sender: request.sender,
           recipient: request.recipient,
-          kind: request.kind,
+          kind: "message",
           content: request.content,
           sensitivity: request.sensitivity ?? "normal",
           status: "accepted",
@@ -769,6 +890,9 @@ export function createSubAgentSupervisor(options: CreateSubAgentSupervisorOption
         publishMessage(message, "accepted");
         const currentTask = await options.workspace.operational.subAgents.getTask(active.taskId);
         if (currentTask?.status === "running") await deliverToRunningTask(agent, currentTask, message);
+        // It settled just now, so the message starts the next one.
+        else if (currentTask?.status !== "pending")
+          trackDelivery(redeliverAfterTask(agent.agentId, active.taskId, messageId, "accepted"));
         return Object.freeze({ messageId, taskId: active.taskId, status: "accepted" as const });
       }
       if (agent.status !== "idle") throw new Error(`Subagent ${agent.agentId} cannot accept new work`);
@@ -786,7 +910,7 @@ export function createSubAgentSupervisor(options: CreateSubAgentSupervisorOption
         projectId: request.projectId,
         sender: request.sender,
         recipient: request.recipient,
-        kind: request.kind,
+        kind: "message",
         content: request.content,
         sensitivity: request.sensitivity ?? "normal",
         status: "accepted" as const,
@@ -799,7 +923,7 @@ export function createSubAgentSupervisor(options: CreateSubAgentSupervisorOption
         agentId: agent.agentId,
         messageId,
         recipient: request.recipient,
-        kind: request.kind,
+        kind: "message",
         status: "accepted",
       });
       publish({ type: "changed", agentId: agent.agentId, taskId });
@@ -807,40 +931,6 @@ export function createSubAgentSupervisor(options: CreateSubAgentSupervisorOption
       return Object.freeze({ messageId, taskId, status: "accepted" as const });
     });
   };
-  const send: SubAgentSupervisor["send"] = async (request) =>
-    await sendMessage({ ...request, kind: "message" });
-
-  /**
-   * Tell the actor that requested a task how it settled. Cancellation answers its caller directly,
-   * a joined wait already carries the value, and a task triggered by a notice never notifies back.
-   */
-  const notifyRequester = async (
-    agent: SubAgentRecord,
-    task: SubAgentTaskRecord,
-    resultText: string | undefined,
-  ): Promise<void> => {
-    const joined = joinedBy.get(task.taskId) ?? [];
-    joinedBy.delete(task.taskId);
-    if (closing) return;
-    if (task.status !== "completed" && task.status !== "failed" && task.status !== "interrupted") return;
-    const trigger = await options.workspace.operational.subAgents.getMessage(task.triggerMessageId);
-    if (!trigger || trigger.kind === "completion") return;
-    const requester = trigger.sender;
-    if (requester.kind === "subagent" && requester.id === agent.agentId) return;
-    if (joined.some((actor) => sameAddress(actor, requester))) return;
-    try {
-      await sendMessage({
-        projectId: agent.projectId,
-        sender: Object.freeze({ kind: "subagent" as const, id: agent.agentId }),
-        recipient: requester,
-        kind: "completion",
-        content: completionNoticeContent(task, resultText),
-      });
-    } catch {
-      // A closed or busy requester cannot receive the notice; the result stays inspectable.
-    }
-  };
-
   /** A task of another project's agent is not there for this one. */
   const projectTask = async (projectId: string, taskId: string): Promise<SubAgentTaskRecord> => {
     const task = await options.workspace.operational.subAgents.getTask(taskId);
@@ -905,18 +995,20 @@ export function createSubAgentSupervisor(options: CreateSubAgentSupervisorOption
   const cancel: SubAgentSupervisor["cancel"] = async (projectId, taskId, reason) => {
     const task = await projectTask(projectId, taskId);
     if (isTerminal(task)) return taskResult(task);
-    await options.taskExecution.cancel(taskId);
-    const current = await options.workspace.operational.subAgents.getTask(taskId);
-    if (current && isTerminal(current)) return taskResult(current);
-    const settled = await settleTask(current ?? task, {
+    // First, so that a process that ends now does not go on with what was stopped.
+    const settled = await settleTask(task, {
       status: "cancelled",
       error: reason?.trim() || "Subagent task was cancelled",
     });
-    // A task cancelled while queued leaves its agent still `starting`.
-    const agent = await options.workspace.operational.subAgents.get(task.agentId);
-    if (agent && (agent.status === "running" || agent.status === "starting"))
-      await updateAgentStatus(agent, "idle", now());
-    return taskResult(settled);
+    try {
+      await options.taskExecution.cancel(taskId);
+    } finally {
+      // A task cancelled while queued leaves its agent still `starting`.
+      const agent = await options.workspace.operational.subAgents.get(task.agentId);
+      if (agent && (agent.status === "running" || agent.status === "starting"))
+        await updateAgentStatus(agent, "idle", now());
+    }
+    return taskResult(settled.task);
   };
 
   const close: SubAgentSupervisor["close"] = async (projectId, agentId, reason) => {
@@ -1013,9 +1105,29 @@ export function createSubAgentSupervisor(options: CreateSubAgentSupervisorOption
     return await options.transcript(agent, taskId);
   };
 
-  const shutdown: SubAgentSupervisor["shutdown"] = async () => {
+  const resume: SubAgentSupervisor["resume"] = async () => {
+    if (closing) return;
+    const { subAgents } = options.workspace.operational;
+    const unfinished = await subAgents.listUnfinishedTasks();
+    for (const { agentId, taskId, status } of unfinished) schedule(agentId, taskId, status === "running");
+    // A task that goes on takes its agent's messages itself once it runs.
+    const goingOn = new Set(
+      unfinished.flatMap(({ agentId, status }) => (status === "running" ? [agentId] : [])),
+    );
+    const foreground = new Map<string, AgentMailboxMessageRecord>();
+    for (const message of await subAgents.listWaitingMessages()) {
+      const { kind, id } = message.recipient;
+      // One delivery takes everything that waits for a session.
+      if (kind === "foreground") foreground.set(id, message);
+      else if (!goingOn.has(id)) deliverAccepted(message);
+    }
+    for (const message of foreground.values()) deliverAccepted(message);
+  };
+
+  const shutdown: SubAgentSupervisor["shutdown"] = async ({ tasksGoOn }) => {
     if (closing) return;
     closing = true;
+    goOnLater = tasksGoOn;
     try {
       // Queued tasks wake, see the shutdown, and end without starting.
       for (const grant of slotQueue.splice(0)) {
@@ -1031,6 +1143,7 @@ export function createSubAgentSupervisor(options: CreateSubAgentSupervisorOption
       );
       await Promise.allSettled(running.values());
       await Promise.allSettled(deliveries);
+      if (goOnLater) return;
       const interruptedAt = now();
       for (const task of agents) {
         if (!task) continue;
@@ -1067,6 +1180,9 @@ export function createSubAgentSupervisor(options: CreateSubAgentSupervisorOption
       return Object.freeze({ sequence, agents: await list(projectId) });
     },
     follow: events.follow,
+    resume,
+    startedTasks: () => Array.from(started, ([taskId, agentId]) => ({ taskId, agentId })),
+    isAwaited: (taskId: string) => waiters.has(taskId),
     shutdown,
   });
 }

@@ -218,7 +218,7 @@ export async function serve(config: ResolvedNoesisConfig, options: ServerListene
   }
   const stopped = Promise.withResolvers<string>();
   const hurry = new AbortController();
-  /** Once nothing keeps the server any more, how many turns go on at the next start. */
+  /** Once nothing keeps the server any more, how many turns and agents go on at the next start. */
   const drained = Promise.withResolvers<number>();
   let phase: "serving" | "waiting" | "stopping" = "serving";
   const onSignal = (signal: NodeJS.Signals): void => {
@@ -327,7 +327,7 @@ export async function serve(config: ResolvedNoesisConfig, options: ServerListene
     phase = "stopping";
     if (continues > 0)
       say(
-        `${continues === 1 ? "1 turn goes" : `${String(continues)} turns go`} on when Noesis starts again.`,
+        `${continues === 1 ? "1 turn or agent goes" : `${String(continues)} turns and agents go`} on when Noesis starts again.`,
       );
     drained.resolve(continues);
     for (const server of servers) server.stopAccepting();

@@ -1,6 +1,6 @@
 ---
 name: noesis
-description: Inspect and change Noesis itself. Use for its configuration (models, reasoning, subagent routes, context budget, compaction), the current session (model, reasoning, title, context use, compaction history), provider sign-in, MCP servers, built-in skills, triggers (anything to do on a schedule, every day, at a time, while the user is away, or when a webhook from GitHub, Slack, or another service arrives), reflection passes over past turns, and deliberate refinement of lasting Capabilities, learned behavior, feedback, scope, activation, or restoration.
+description: Inspect and change Noesis itself. Use for its configuration (models, reasoning, subagent routes, context budget, compaction), the current session (model, reasoning, title, context use, compaction history), provider sign-in, MCP servers, built-in skills, triggers (anything to do on a schedule, every day, once at a later time such as a reminder, while the user is away, or when a webhook from GitHub, Slack, or another service arrives), reflection passes over past turns, and deliberate refinement of lasting Capabilities, learned behavior, feedback, scope, activation, or restoration.
 ---
 
 # Working on Noesis itself
@@ -115,7 +115,7 @@ Check my open pull requests with `gh`. Start your answer with the ones whose che
 ```
 
 - `<name>` has only lowercase letters, digits, `-`, and `_`.
-- `source` is `cron` here. A [webhook](#work-when-a-webhook-arrives) has other settings. `schedule` has five fields: minute, hour, day of the month, month, day of the week. Once a minute is the fastest.
+- `source` is `cron` here. Work for [one time](#work-for-one-time) has `once`. A [webhook](#work-when-a-webhook-arrives) has other settings. `schedule` has five fields: minute, hour, day of the month, month, day of the week. Once a minute is the fastest.
 - `timezone` is an IANA name. Without it, the server's time zone counts.
 - `session` is `fresh` by default, so each run starts in a new session. Prefer that. Any other name is one session that all runs of this trigger share. Use it only when a run needs the conversation of the last ones, because that session keeps growing.
 - `project` is the absolute directory the turn works in. Without it, that is the home's own workspace.
@@ -123,21 +123,38 @@ Check my open pull requests with `gh`. Start your answer with the ones whose che
 - `notify` says when the user gets a notice. `always` is the default. Use `failures` for a check that runs often: then only a run that failed, could not start, or waits for approval gives one. `never` gives none about results, and the user still sees an action that waits for approval. The history keeps every run either way.
 - `enabled: false` turns the trigger off and keeps the file. Runs that wait are taken back, also when the file is deleted.
 
-No other settings exist for `cron`. Write each setting once. A file with the same setting twice is an error and does not run. Read the file again after a change only if you doubt it. The user sees every trigger, its next run, its past runs with their results, and errors in its file with `/triggers`. There the user can also run one at once to try it, rename it, or change its description and `notify`. `noesis triggers check NAME` prints the next due times, or what is wrong. To read a trigger's past runs and their results yourself, run `noesis triggers runs NAME` in the shell, with `-n COUNT` for more or fewer and `--json` for data.
+No other settings exist for `cron` and `once`. Write each setting once. A file with the same setting twice is an error and does not run. Read the file again after a change only if you doubt it. The user sees every trigger, its next run, its past runs with their results, and errors in its file with `/triggers`. There the user can also run one at once to try it, rename it, or change its description and `notify`. `noesis triggers check NAME` prints the next due times, or what is wrong. To read a trigger's past runs and their results yourself, run `noesis triggers runs NAME` in the shell, with `-n COUNT` for more or fewer and `--json` for data.
 
 Write the prompt for someone who knows nothing about this conversation, because a fresh session has none of it:
 
 - Name the repositories, files, people, and commands. Say what the run may change and what it must leave alone.
 - Say what to report. The last message of the run is the result. Its start becomes the notice the user sees, so the most important thing goes first.
 - Say when to stay silent. A run that ends with exactly `[silent]` gives no notice.
-- For something to do once, tell the run to delete its own trigger file when it is done.
 - To report back to this conversation, put this session's ID from `session.inspect` into the prompt and tell the run to end with `agents.send({ to: { kind: "foreground", id: "SESSION_ID" }, message })` through `execute`, then answer `[silent]`. The user sees the message here at once, marked as unread. It starts no turn. You read it at the start of the next one.
 
-A run has your usual permissions and the same review of its actions. An action that needs approval waits for the user, who gets a notice at once. Only a reflection pass does not wait. A due time is skipped, not made up for, when Noesis did not run, when the computer slept, or when the last run still goes. Reflection is the exception: a missed pass runs once Noesis is back. A trigger that cannot start, for example because its project is gone, gives one notice. Triggers run only while the server does.
+A run has your usual permissions and the same review of its actions. An action that needs approval waits for the user, who gets a notice at once. Only a reflection pass does not wait. A due time of a schedule is skipped, not made up for, when Noesis did not run, when the computer slept, or when the last run still goes. Reflection is the exception: a missed pass runs once Noesis is back. A trigger that cannot start, for example because its project is gone, gives one notice. Triggers run only while the server does.
+
+### Work for one time
+
+Use `source: once` with `at` instead of `schedule` for a reminder, and for your own waiting. When the user says "remind me tomorrow at 9", or when you have to look again later, for example at a build that takes an hour, write such a file and end the turn. Do not keep a turn open to wait, and do not use `sleep`.
+
+```markdown
+---
+source: once
+at: 2027-03-31 09:00
+---
+
+Remind me to call the dentist about the appointment in April. The number is in ~/notes/dentist.md.
+```
+
+- `at` is a day and a time, to the minute. It is local time in `timezone`, or in the server's time zone without that setting. An offset such as `2027-03-31T09:00+02:00`, or `Z`, says it exactly. Ask the shell for `date` first when you count from now.
+- It runs once. When its time passes while Noesis is off, asleep, or paused, it runs as soon as it can, so a time in the past runs at once.
+- Afterwards the file stays and `/triggers` shows it as done. An edit that leaves `at` alone does not run it again. A new `at` does. To look again later, a run may put a new time into its own file.
+- Its run has a session of its own, like every trigger. Give the prompt what it needs from this conversation, and tell it to report back here when that matters.
 
 A second model reads every trigger file you write, and judges whether its prompt follows from what the user asked for. Write what the user asked, and no more.
 
-To let triggers run after a reboot without opening Noesis, the user runs `noesis server install`. `noesis server status` shows what the server does now, `noesis server start` and `noesis server stop` start and stop it, and turns that run go on when it starts again. Your own `noesis server stop` or `restart` from the shell would wait for the call that makes it, so ask the user to run it. `noesis server logs` prints the end of its log, with `-f` to follow it, which helps when a trigger does not start. `noesis server invite` prints what another device needs to connect, once `server.listen` is set and the server was restarted. The user stops everything triggers started with `/pause` or `noesis pause`, and starts again with `/unpause` or `noesis resume`. Spending more than `unattended.maxDollarsPerHour` in an hour does the same by itself. Leave the pause and these limits to the user unless they ask for a change.
+To let triggers run after a reboot without opening Noesis, the user runs `noesis server install`. `noesis server status` shows what the server does now, `noesis server start` and `noesis server stop` start and stop it, and turns and subagents that run go on when it starts again. Your own `noesis server stop` or `restart` from the shell would wait for the call that makes it, so ask the user to run it. `noesis server logs` prints the end of its log, with `-f` to follow it, which helps when a trigger does not start. `noesis server invite` prints what another device needs to connect, once `server.listen` is set and the server was restarted. The user stops everything triggers started with `/pause` or `noesis pause`, and starts again with `/unpause` or `noesis resume`. Spending more than `unattended.maxDollarsPerHour` in an hour does the same by itself. Leave the pause and these limits to the user unless they ask for a change.
 
 ## Work when a webhook arrives
 

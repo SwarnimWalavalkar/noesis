@@ -3,17 +3,22 @@ import { parseJson, requiredNumber, requiredString, type WorkspaceDatabase } fro
 import type { OperationalRepositories } from "./types.ts";
 
 /** Deletes what a run kept to go on after a crash. The caller settles the run in the same transaction. */
-export function closeRun(db: DatabaseSync, runId: string, closedAt: string): void {
+export function closeRun(
+  db: DatabaseSync,
+  run: { readonly turnId: string } | { readonly taskId: string; readonly agentId: string },
+  closedAt: string,
+): void {
+  const [runId, asker, askerId] =
+    "turnId" in run
+      ? // A subagent of the turn asks for itself and may outlive it.
+        [run.turnId, "turn_id = ? AND subagent_id IS NULL", run.turnId]
+      : [run.taskId, "subagent_id = ?", run.agentId];
   db.prepare("DELETE FROM run_journals WHERE run_id = ?").run(runId);
-  // A subagent of the turn asks for itself and may outlive it.
   db.prepare(`UPDATE action_reviews SET user_decision = 'cancelled', user_decided_at = ?
-     WHERE turn_id = ? AND subagent_id IS NULL AND verdict = 'flag' AND user_decision IS NULL`).run(
-    closedAt,
-    runId,
-  );
+     WHERE ${asker} AND verdict = 'flag' AND user_decision IS NULL`).run(closedAt, askerId);
 }
 
-/** The recovery state of running turns. See the migration for what it is and is not. */
+/** The recovery state of running turns and subagent tasks. See the migration for what it is and is not. */
 export function createRunJournalStore(database: WorkspaceDatabase): OperationalRepositories["runJournals"] {
   const db = database.connection;
   const insertEntry = db.prepare(`INSERT INTO run_journal_entries(run_id, position, writes)

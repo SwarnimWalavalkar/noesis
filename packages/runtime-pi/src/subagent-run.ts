@@ -3,6 +3,8 @@ import { installPromptCacheKey } from "./prompt-cache.ts";
 import { AgentHarness, TODO_CONTEXT, type AgentLane } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, Models, UserMessage } from "@earendil-works/pi-ai";
 import type {
+  AgentRunJournal,
+  AgentRunResume,
   AgentRuntimeEvent,
   AgentSteerResult,
   AgentUsage,
@@ -11,6 +13,7 @@ import type {
 import {
   canonicalJson,
   createConditionalObject,
+  sha256,
   toJsonValue,
   type JsonObject,
   type JsonValue,
@@ -29,13 +32,23 @@ import {
   FOREGROUND_DIRECT_TOOL_NAMES,
 } from "./broker-tools.ts";
 import {
-  createEphemeralPiSession,
+  createJournaledPiSession,
   NOESIS_PI_COMPACTION_SETTINGS,
   NOESIS_PI_LANE_NAME,
 } from "./session-lifecycle.ts";
 import {
+  addAbsenceNotice,
+  checkRunContract,
+  holdAtSafePoint,
+  readRunSoFar,
+  RUNTIME_NAME,
+  type TakenSteer,
+  userMessageText,
+} from "./run-resume.ts";
+import {
   compileSubAgentOutput,
   decodeCompiledSubAgentOutput,
+  isSubAgentOutputRepair,
   renderSubAgentOutputContract,
   renderSubAgentOutputRepair,
 } from "./subagent-output.ts";
@@ -128,6 +141,13 @@ export interface PiSubAgentTaskRequest {
     readonly timelineSequence: number;
   }) => Promise<PiSubAgentModelCallLease>;
   readonly emit: (event: AgentRuntimeEvent) => void;
+  /** Where the task keeps what it needs to go on in another process. */
+  readonly journal?: AgentRunJournal;
+  /** Go on with a task that another process began, instead of starting it with `prompt`. */
+  readonly resume?: AgentRunResume & {
+    /** The model calls it has recorded. The next one follows them. */
+    readonly modelCalls: number;
+  };
 }
 
 export interface PiSubAgentTaskResult {
@@ -145,6 +165,10 @@ export interface PiSubAgentTaskRunner {
   /** Queue a runtime reminder without skipping tool calls the child has already proposed. */
   readonly remind: (taskId: string, text: string) => Promise<AgentSteerResult>;
   readonly abort: (taskId: string) => Promise<void>;
+  /** From now on tasks wait before their next model request or tool call, except awaited ones. */
+  readonly holdAtSafePoints: (isAwaited: (taskId: string) => boolean) => void;
+  /** Whether the task waits like that. */
+  readonly isAtSafePoint: (taskId: string) => boolean;
 }
 
 function assistantText(message: AssistantMessage): string {
@@ -195,13 +219,6 @@ function priorAssistantMessage(
     stopReason: "stop",
     timestamp,
   };
-}
-
-function queuedUserText(content: string | readonly { readonly type: string }[]): string {
-  if (typeof content === "string") return content;
-  return content
-    .flatMap((part) => ("text" in part && typeof part.text === "string" ? [part.text] : []))
-    .join("");
 }
 
 function historyTimestamp(createdAt: string | undefined, fallback: number): number {
@@ -255,6 +272,8 @@ export function createPiSubAgentTaskRunner(
       readonly promise: Promise<AgentSteerResult>;
       forwarded: boolean;
     }[];
+    readonly takenSteers: TakenSteer[];
+    readonly consumed: () => AgentSteerResult;
     harness?: AgentHarness;
     lane?: AgentLane;
     acceptsSteering: boolean;
@@ -266,7 +285,9 @@ export function createPiSubAgentTaskRunner(
     answerOnly: boolean;
     requestAbort?: () => Promise<void>;
     abortError?: unknown;
+    atSafePoint: boolean;
   }
+  let isHeld: (taskId: string) => boolean = () => false;
   const active = new Map<string, ActiveTask>();
   const notConsumed = (reason: "not-running" | "turn-ended" | "aborted"): AgentSteerResult =>
     Object.freeze({ status: "not-consumed", reason });
@@ -277,9 +298,16 @@ export function createPiSubAgentTaskRunner(
 
   const run = async (request: PiSubAgentTaskRequest): Promise<PiSubAgentTaskResult> => {
     if (active.has(request.taskId)) throw new Error(`Subagent task ${request.taskId} is already active`);
+    const { resume } = request;
+    let timelineSequence = request.startingTimelineSequence;
+    const claimSequence = (): number => timelineSequence++;
     const task: ActiveTask = {
       controller: new AbortController(),
       pendingSteers: [],
+      takenSteers: [],
+      consumed: () =>
+        Object.freeze({ status: "consumed", timelineSequence: claimSequence(), consumedAt: now() }),
+      atSafePoint: false,
       acceptsSteering: false,
       hasQueuedSteering: false,
       answerOnly: false,
@@ -311,7 +339,7 @@ export function createPiSubAgentTaskRunner(
       void task.requestAbort?.();
     };
     task.controller.signal.addEventListener("abort", abortHarness, { once: true });
-    let modelCalls = 0;
+    let modelCalls = resume?.modelCalls ?? 0;
     let toolCalls = 0;
     let usage: AgentUsage = Object.freeze({
       inputTokens: 0,
@@ -320,15 +348,13 @@ export function createPiSubAgentTaskRunner(
       estimatedCost: 0,
     });
     const assistantMessages: string[] = [];
-    let timelineSequence = request.startingTimelineSequence;
-    const claimSequence = (): number => timelineSequence++;
     try {
       if (!model)
         throw new Error(`Pi model not found: ${request.plan.route.provider}/${request.plan.route.model}`);
       if (task.controller.signal.aborted) throw new Error("Subagent task was cancelled");
       const auth = await awaitWithAbort(models.getAuth(model), task.controller.signal);
       if (!auth) throw new Error(missingAuthMessage(request.plan.route.provider));
-      const resources = await createEphemeralPiSession();
+      const resources = createJournaledPiSession(request);
       closePiSession = resources.close;
       const aliases = createBrokerToolAliases(selectedPrepared.catalog);
       const brokerRecorded = new Set<string>();
@@ -405,6 +431,20 @@ export function createPiSubAgentTaskRunner(
         }),
       );
       const pendingDirectInputs = new Map<string, JsonValue>();
+      const tools = toolPlan.execute ? [executeTool, ...directTools] : [...directTools];
+      const contract = {
+        runtime: RUNTIME_NAME,
+        model: `${model.provider}/${model.id}`,
+        "thinking level": request.plan.thinkingLevel,
+        "system prompt": sha256(request.plan.renderedSystemPrompt),
+        tools: sha256(
+          canonicalJson([
+            selectedPrepared.catalog.tools,
+            tools.map(({ name, description, parameters }) => ({ name, description, parameters })),
+          ]),
+        ),
+      };
+      checkRunContract(resources.resumed, contract);
       let requestBudgetFailure: Error | undefined;
       const requestModels = createPiRequestGuardedModels(models, () => requestBudgetFailure);
       const { harness } = await AgentHarness.create(
@@ -412,10 +452,8 @@ export function createPiSubAgentTaskRunner(
           session: resources.session,
           models: requestModels,
           model,
-          tools: toolPlan.execute ? [executeTool, ...directTools] : [...directTools],
-          activeToolNames: definitionsOffered
-            ? [...(toolPlan.execute ? [executeTool.name] : []), ...directTools.map((tool) => tool.name)]
-            : [],
+          tools,
+          activeToolNames: definitionsOffered ? tools.map((tool) => tool.name) : [],
           thinkingLevel: request.plan.thinkingLevel,
           compaction: NOESIS_PI_COMPACTION_SETTINGS,
           steeringMode: "all",
@@ -441,6 +479,10 @@ export function createPiSubAgentTaskRunner(
       };
       task.requestAbort = requestAbort;
       if (task.controller.signal.aborted) throw new Error("Subagent task was cancelled");
+      const unsubscribeNotice = resume ? addAbsenceNotice(harness, resume.writtenAt, now()) : () => undefined;
+      const unsubscribeHold = holdAtSafePoint(harness, task, task.controller.signal, () =>
+        isHeld(request.taskId),
+      );
       const budgetProjector = createPiRequestBudgetProjector();
       const unsubscribeBudget = harness.hooks.on("transform_context", async ({ messages }, context) => {
         try {
@@ -495,8 +537,28 @@ export function createPiSubAgentTaskRunner(
           TODO_CONTEXT,
         );
       }
-      let initialUserObserved = false;
+      let initialUserObserved = resume !== undefined;
       let terminalAssistant: AssistantMessage | undefined;
+      const deliverReasoning = (message: AssistantMessage): void => {
+        const text = assistantReasoning(message);
+        if (text)
+          request.emit({
+            type: "reasoning-message",
+            text,
+            timelineSequence: claimSequence(),
+            createdAt: now(),
+          });
+      };
+      const deliverText = (message: AssistantMessage): void => {
+        const text = assistantText(message);
+        if (text)
+          request.emit({
+            type: "assistant-message",
+            text,
+            timelineSequence: claimSequence(),
+            createdAt: now(),
+          });
+      };
       const unsubscribers = [
         harness.events.on("queue_update", (event) => {
           task.hasQueuedSteering = event.queues.some(
@@ -510,65 +572,53 @@ export function createPiSubAgentTaskRunner(
                   (receipt) =>
                     !receipt.interruptsTools &&
                     "content" in item.message &&
-                    receipt.text === queuedUserText(item.message.content),
+                    receipt.text === userMessageText(item.message),
                 )
               ),
           );
         }),
-        harness.events.on("message_end", async (event) => {
-          if (event.message.role === "user") {
+        // Pi says this after its commit, so what is delivered here is always in the journal too.
+        harness.events.on("entry_added", ({ entry }) => {
+          if (entry.type !== "message") return;
+          const { message } = entry;
+          if (message.role === "user") {
             if (!initialUserObserved) {
               initialUserObserved = true;
               return;
             }
-            const text = queuedUserText(event.message.content);
+            const text = userMessageText(message);
             const index = task.pendingSteers.findIndex((receipt) => receipt.text === text);
             if (index >= 0) {
               const [receipt] = task.pendingSteers.splice(index, 1);
-              receipt?.resolve(
-                Object.freeze({
-                  status: "consumed",
-                  timelineSequence: claimSequence(),
-                  consumedAt: now(),
-                }),
-              );
+              receipt?.resolve(task.consumed());
+              return;
             }
+            const takenIndex = task.takenSteers.findIndex((steer) => !steer.consumed && steer.text === text);
+            if (takenIndex >= 0) task.takenSteers.splice(takenIndex, 1, { text, consumed: true });
             return;
           }
-          if (event.message.role !== "assistant") return;
-          terminalAssistant = event.message;
-          if (settlementFailure) return;
-          const messageUsage = usageOf(event.message);
-          usage = addUsage(usage, messageUsage);
-          const reasoning = assistantReasoning(event.message);
-          if (reasoning)
-            request.emit({
-              type: "reasoning-message",
-              text: reasoning,
-              timelineSequence: claimSequence(),
-              createdAt: now(),
-            });
-          const text = assistantText(event.message);
-          if (text) {
-            assistantMessages.push(text);
-            request.emit({
-              type: "assistant-message",
-              text,
-              timelineSequence: claimSequence(),
-              createdAt: now(),
-            });
-          }
+          if (message.role !== "assistant") return;
+          terminalAssistant = message;
+          usage = addUsage(usage, usageOf(message));
+          const text = assistantText(message);
+          if (text) assistantMessages.push(text);
+          deliverReasoning(message);
+          deliverText(message);
+        }),
+        harness.events.on("message_end", async ({ message }) => {
+          if (message.role !== "assistant" || settlementFailure) return;
+          const messageUsage = usageOf(message);
           const lease = activeLease;
           try {
-            if (event.message.stopReason === "error" || event.message.stopReason === "aborted")
+            if (message.stopReason === "error" || message.stopReason === "aborted")
               await lease?.fail(
-                event.message.stopReason === "aborted"
+                message.stopReason === "aborted"
                   ? "Subagent task was cancelled"
-                  : event.message.errorMessage?.trim() || "Subagent provider request failed",
+                  : message.errorMessage?.trim() || "Subagent provider request failed",
                 messageUsage,
-                event.message.stopReason === "aborted" ? "cancelled" : "failed",
+                message.stopReason === "aborted" ? "cancelled" : "failed",
               );
-            else await lease?.complete({ output: text, usage: messageUsage });
+            else await lease?.complete({ output: assistantText(message), usage: messageUsage });
             activeLease = undefined;
           } catch (cause) {
             settlementFailure = cause instanceof Error ? cause : new Error(String(cause));
@@ -654,7 +704,28 @@ export function createPiSubAgentTaskRunner(
           ? { payload: forbidToolCallsInPayload(model.api, payload) }
           : undefined,
       );
-      task.acceptsSteering = true;
+      if (resume && resources.resumed) {
+        const before = await readRunSoFar(lane, resources.resumed.firstSeq, resume.delivered);
+        const { answers } = before;
+        terminalAssistant = answers.at(-1);
+        for (const message of answers) usage = addUsage(usage, usageOf(message));
+        toolCalls = before.toolResults;
+        answeredRounds = answers.filter(
+          ({ stopReason }) => stopReason !== "error" && stopReason !== "aborted",
+        ).length;
+        repairing = before.said.some(isSubAgentOutputRepair);
+        task.answerOnly ||= repairing || (maxRounds !== undefined && answeredRounds >= maxRounds - 1);
+        definitionsOffered = (await lane.getActiveTools(TODO_CONTEXT)).length > 0;
+        const reasoned = answers.filter((message) => assistantReasoning(message));
+        const spoken = answers.filter((message) => assistantText(message));
+        assistantMessages.push(...spoken.map(assistantText));
+        // The process may have ended between Pi's commit and the delivery of what it committed.
+        for (const message of reasoned.slice(resume.delivered.reasoningMessages)) deliverReasoning(message);
+        for (const message of spoken.slice(resume.delivered.assistantMessages.length)) deliverText(message);
+        request.emit({ type: "resumed", timelineSequence: claimSequence(), createdAt: now() });
+        task.hasQueuedSteering = before.hasQueuedSteering;
+        task.takenSteers.push(...before.takenSteers);
+      } else await resources.begin(contract);
       request.emit({
         type: "model",
         provider: model.provider,
@@ -664,16 +735,17 @@ export function createPiSubAgentTaskRunner(
       request.emit({ type: "status", status: "started" });
       try {
         if (task.controller.signal.aborted) throw new Error("Subagent task was cancelled");
-        const prompt = lane.prompt(request.prompt, undefined, TODO_CONTEXT);
-        for (const pending of task.pendingSteers.slice()) {
-          if (pending.forwarded || task.answerOnly) continue;
-          pending.forwarded = true;
-          await lane.steer(pending.text, undefined, TODO_CONTEXT).catch(() => undefined);
-        }
+        const prompt = resume
+          ? lane.resume(TODO_CONTEXT)
+          : lane.prompt(request.prompt, undefined, TODO_CONTEXT);
+        task.acceptsSteering = true;
+        for (const pending of task.pendingSteers.slice()) await forward(task, lane, pending);
         /** The settled answer of one lane run, or the failure that replaces it. */
         const settledAnswer = async (run: Awaited<typeof prompt>): Promise<AssistantMessage> => {
-          if (!run.ok) throw run.error;
-          if (run.value.status === "suspended") {
+          // The model may have finished before the process ended. Then its last answer is the result.
+          if (!run.ok && !(resume && run.error._tag === "NothingToResume" && terminalAssistant))
+            throw run.error;
+          if (run.ok && run.value.status === "suspended") {
             await requestAbort();
             if (task.abortError) throw task.abortError;
             if (settlementFailure) throw settlementFailure;
@@ -682,7 +754,9 @@ export function createPiSubAgentTaskRunner(
           if (settlementFailure) throw settlementFailure;
           const final = terminalAssistant;
           if (!final) {
-            const detail = run.value.error?.message ?? `operation ${run.value.status}`;
+            const detail = run.ok
+              ? ("error" in run.value && run.value.error?.message) || `operation ${run.value.status}`
+              : run.error.message;
             throw new Error(`Pi subagent run ended without a terminal assistant response: ${detail}`);
           }
           if (final.stopReason === "pending" || final.stopReason === "deferred")
@@ -699,7 +773,7 @@ export function createPiSubAgentTaskRunner(
         if (request.plan.output) {
           const outputSchema = compileSubAgentOutput(request.plan.output);
           let decoded = decodeCompiledSubAgentOutput(assistantText(final), outputSchema);
-          if (!decoded.ok) {
+          if (!decoded.ok && !repairing) {
             task.answerOnly = true;
             repairing = true;
             // No tool calls in history, so nothing requires definitions. A tool choice without
@@ -736,6 +810,8 @@ export function createPiSubAgentTaskRunner(
         unsubscribeProviderAbort();
         unsubscribeAnswerOnlyPayload();
         unsubscribeBudget();
+        unsubscribeNotice();
+        unsubscribeHold();
         const lease = activeLease;
         activeLease = undefined;
         await lease?.fail(
@@ -776,6 +852,28 @@ export function createPiSubAgentTaskRunner(
     }
   };
 
+  /** Hands a message to the lane, unless the process before did that already. */
+  const forward = async (
+    task: ActiveTask,
+    lane: AgentLane,
+    receipt: ActiveTask["pendingSteers"][number],
+  ): Promise<void> => {
+    if (receipt.forwarded) return;
+    const takenIndex = task.takenSteers.findIndex(({ text }) => text === receipt.text);
+    const [taken] = takenIndex < 0 ? [] : task.takenSteers.splice(takenIndex, 1);
+    if (taken?.consumed) {
+      task.pendingSteers.splice(task.pendingSteers.indexOf(receipt), 1);
+      receipt.resolve(task.consumed());
+      return;
+    }
+    if (!taken && task.answerOnly) return;
+    receipt.forwarded = true;
+    // Otherwise it is still in the lane's own queue.
+    if (!taken) {
+      // Consumption or task settlement provides the durable answer, also when this fails.
+      await lane.steer(receipt.text, undefined, TODO_CONTEXT).catch(() => undefined);
+    }
+  };
   const queueSteer = async (
     taskId: string,
     text: string,
@@ -792,15 +890,7 @@ export function createPiSubAgentTaskRunner(
       forwarded: false,
     };
     task.pendingSteers.push(receipt);
-    if (task.lane && task.acceptsSteering && !task.answerOnly) {
-      receipt.forwarded = true;
-      try {
-        const queued = await task.lane.steer(text, undefined, TODO_CONTEXT);
-        if (!queued.ok) throw queued.error;
-      } catch {
-        // Consumption or task settlement provides the durable answer.
-      }
-    }
+    if (task.lane && task.acceptsSteering) await forward(task, task.lane, receipt);
     return deferred.promise;
   };
   const steer = async (taskId: string, text: string): Promise<AgentSteerResult> =>
@@ -817,5 +907,14 @@ export function createPiSubAgentTaskRunner(
     if (task.abortError) throw task.abortError;
   };
 
-  return Object.freeze({ run, steer, remind, abort });
+  return Object.freeze({
+    run,
+    steer,
+    remind,
+    abort,
+    holdAtSafePoints: (isAwaited: (taskId: string) => boolean) => {
+      isHeld = (taskId) => !isAwaited(taskId);
+    },
+    isAtSafePoint: (taskId: string) => active.get(taskId)?.atSafePoint ?? false,
+  });
 }
