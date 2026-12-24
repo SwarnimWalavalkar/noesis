@@ -42,6 +42,10 @@ export type ReflectionConfig = Readonly<z.infer<typeof ReflectionConfigSchema>>;
  */
 export const ReviewConfigSchema = AgentConfigSchema.extend({ enabled: z.boolean().optional() });
 export type ReviewConfig = Readonly<z.infer<typeof ReviewConfigSchema>>;
+/** How many turns that no person started may run at the same time. */
+const MaxConcurrentSchema = z.number().int().positive().max(100);
+export const UnattendedConfigSchema = z.strictObject({ maxConcurrent: MaxConcurrentSchema.optional() });
+export type UnattendedConfig = Readonly<z.infer<typeof UnattendedConfigSchema>>;
 /** `listen` is the `HOST:PORT` every server of this home also serves other devices on. */
 export const ServerConfigSchema = z.strictObject({ listen: z.string().min(1).optional() });
 export type ServerConfig = Readonly<z.infer<typeof ServerConfigSchema>>;
@@ -57,6 +61,7 @@ export const NoesisConfigSchema = z.strictObject({
   titles: TitlesConfigSchema.optional(),
   reflection: ReflectionConfigSchema.optional(),
   review: ReviewConfigSchema.optional(),
+  unattended: UnattendedConfigSchema.optional(),
   server: ServerConfigSchema.optional(),
   webhooks: WebhooksConfigSchema.optional(),
 });
@@ -113,6 +118,7 @@ export const NoesisConfigPatchSchema = z.strictObject({
       thinkingLevel: ThinkingLevelSchema.nullable().optional(),
     })
     .optional(),
+  unattended: z.strictObject({ maxConcurrent: MaxConcurrentSchema.nullable().optional() }).optional(),
   server: z.strictObject({ listen: z.string().min(1).nullable().optional() }).optional(),
   webhooks: z.strictObject({ listen: z.string().min(1).nullable().optional() }).optional(),
 });
@@ -145,6 +151,9 @@ export interface ResolvedReviewConfig {
   readonly model?: string;
   readonly thinkingLevel: ThinkingLevel;
 }
+export interface ResolvedUnattendedConfig {
+  readonly maxConcurrent: number;
+}
 export type ConfigSource = "cli" | "environment" | "config" | "default";
 export type AgentDefaultSource = "configured" | "foreground";
 export interface ResolvedNoesisConfig {
@@ -159,6 +168,7 @@ export interface ResolvedNoesisConfig {
   readonly titles: ResolvedTitlesConfig;
   readonly reflection: ResolvedReflectionConfig;
   readonly review: ResolvedReviewConfig;
+  readonly unattended: ResolvedUnattendedConfig;
   readonly server: ServerConfig;
   readonly webhooks: WebhooksConfig;
   readonly sources: Readonly<Record<keyof ResolvedAgentConfig, ConfigSource>>;
@@ -212,6 +222,8 @@ export const BUILT_IN_REVIEW_DEFAULTS = {
   enabled: true,
   thinkingLevel: "low",
 } as const satisfies Pick<ResolvedReviewConfig, "enabled" | "thinkingLevel">;
+/** Room for a busy home. Each run is a turn of its own, with its own model calls. */
+export const BUILT_IN_UNATTENDED_DEFAULTS: ResolvedUnattendedConfig = { maxConcurrent: 10 };
 export const DEFAULT_NOESIS_CONFIG: NoesisConfig = {
   schemaVersion: NOESIS_CONFIG_SCHEMA_VERSION,
   agent: { ...BUILT_IN_AGENT_DEFAULTS },
@@ -392,6 +404,10 @@ export async function resolveNoesisConfig(input: ResolveConfigInput): Promise<Re
       .addOptional(review.provider !== undefined ? { provider: review.provider } : undefined)
       .addOptional(review.model !== undefined ? { model: review.model } : undefined)
       .finish(),
+    unattended: {
+      maxConcurrent:
+        loaded.value.config?.unattended?.maxConcurrent ?? BUILT_IN_UNATTENDED_DEFAULTS.maxConcurrent,
+    },
     server: loaded.value.config?.server ?? {},
     webhooks: loaded.value.config?.webhooks ?? {},
     sources: {
@@ -550,7 +566,7 @@ export async function updateNoesisConfig(home: string, patch: unknown): Promise<
   )
     throw new NoesisConfigError(
       path,
-      "config update requires at least one agent, agents, context, titles, reflection, review, server, or webhooks field",
+      "config update requires at least one agent, agents, context, titles, reflection, review, unattended, server, or webhooks field",
     );
   return await withConfigWriter(home, async () => {
     const loaded = await readNoesisConfig(home);
@@ -588,6 +604,9 @@ export async function updateNoesisConfig(home: string, patch: unknown): Promise<
       model: patched(current.review?.model, changes.review?.model),
       thinkingLevel: patched(current.review?.thinkingLevel, changes.review?.thinkingLevel),
     });
+    const unattended = nonEmpty({
+      maxConcurrent: patched(current.unattended?.maxConcurrent, changes.unattended?.maxConcurrent),
+    });
     const server = nonEmpty({ listen: patched(current.server?.listen, changes.server?.listen) });
     const webhooks = nonEmpty({ listen: patched(current.webhooks?.listen, changes.webhooks?.listen) });
     // JSON rendering drops fields left undefined by the patch.
@@ -606,6 +625,7 @@ export async function updateNoesisConfig(home: string, patch: unknown): Promise<
         .addOptional(titles ? { titles } : undefined)
         .addOptional(reflection ? { reflection } : undefined)
         .addOptional(review ? { review } : undefined)
+        .addOptional(unattended ? { unattended } : undefined)
         .addOptional(server ? { server } : undefined)
         .addOptional(webhooks ? { webhooks } : undefined)
         .finish(),

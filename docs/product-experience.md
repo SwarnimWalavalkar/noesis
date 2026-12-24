@@ -147,7 +147,7 @@ Triggers run only while the server does. `noesis server install` starts it at lo
 
 One command stops all of it, also what is running now, until the user lets it go on. Every client shows that it is stopped. Nothing limits what this work spends. The server status shows what it spent in the last hour. Runs that were missed are not made up for, except a missed reflection and work for one time, such as a reminder. That runs late rather than not at all, never twice, and the panel shows it as done afterwards.
 
-The same limits and the same stop hold for everything a person did not start: a triggered turn, the agents it uses, and a turn that another session's message woke. `noesis --continue` and the list of sessions show the sessions the user started. Those of triggers are in a list of their own. A run that had nothing to say is removed after a week.
+The same limits and the same stop hold for everything a person did not start: a triggered turn, the agents it uses, and a turn that another session's message woke. How many such turns run at the same time is a setting, ten unless the user changes it, and they never hold up a turn the user starts. `noesis --continue` and the list of sessions show the sessions the user started. Those of triggers are in a list of their own. A run that had nothing to say is removed after a week.
 
 [Run work on a schedule](configuration.md#run-work-on-a-schedule) and [Run work when a webhook arrives](configuration.md#run-work-when-a-webhook-arrives) have the file format and the limits.
 

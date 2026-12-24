@@ -6899,6 +6899,7 @@ export async function createApplicationRuntimeComposition(
     directory: triggersRoot,
     now: options.triggers?.now ?? (() => new Date()),
     checkMs: options.triggers?.checkMs,
+    maxConcurrent: () => liveConfig.unattended.maxConcurrent,
     records: workspace.operational.triggers,
     secret: createSecrets(options.config.home).read,
     keepDelivery: async ({ trigger, deliveryId, fileName, body }) => {
