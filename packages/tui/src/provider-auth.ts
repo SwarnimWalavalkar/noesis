@@ -17,7 +17,7 @@ import {
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import { createConditionalObject } from "@noesis/domain";
-import { retryWhile } from "./retry.ts";
+import { ignoreFinalFailure, retryWhile } from "./retry.ts";
 import { drawModal } from "./overlay-frame.ts";
 import { createSecretEntry, type SecretEntry } from "./secret-entry.ts";
 import { ANSI, safeTerminalText, styled } from "./theme.ts";
@@ -306,7 +306,7 @@ export function createTuiProviderAuthOrchestration(options: {
                   kind: "sign-in-prompt",
                   result: { action: "accept", value },
                 }),
-            );
+            ).catch(ignoreFinalFailure);
             if (heard?.status === "invalid") {
               shownOverlay.notify({ type: "info", message: heard.message });
               answered.delete(promptId);

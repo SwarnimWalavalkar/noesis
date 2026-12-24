@@ -263,9 +263,16 @@ export async function serve(config: ResolvedNoesisConfig, options: ServerListene
     if (problem === undefined) for (const line of await sealCredentialFiles(home)) log(line);
     if (protection().sentence !== told) log(protection().sentence);
     const startedAt = new Date().toISOString();
-    const devices =
+    // Without its token the server still serves this machine, where the user can see what is wrong.
+    const token =
       network &&
-      (await listenForDevices(host, { ...network, token: await createServerTokens(home).own() }, log));
+      (await createServerTokens(home)
+        .own()
+        .catch((cause: unknown) => {
+          log(`Not listening for other devices: ${cause instanceof Error ? cause.message : String(cause)}`);
+          return undefined;
+        }));
+    const devices = network && token ? await listenForDevices(host, { ...network, token }, log) : undefined;
     if (devices) servers.push(devices);
     const webhooks = webhookAddress && (await listenForWebhooks(host.webhooks, webhookAddress, log));
     if (webhooks) servers.push(webhooks);

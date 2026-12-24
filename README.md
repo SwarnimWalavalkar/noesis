@@ -139,18 +139,18 @@ Press `?` in the terminal for the full command and keyboard reference.
 
 These run in your shell:
 
-| Command                                   | Result                                                                                                                                                   |
-| ----------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `noesis server start`, `stop`, `restart`  | Look after the server that works in the background.                                                                                                      |
-| `noesis server status`, `logs`            | Show what it does now, or the end of its log.                                                                                                            |
-| `noesis server install`, `uninstall`      | Start it at login, so that triggers go on after a reboot.                                                                                                |
-| `noesis server invite`                    | Print what to run on another device to use this Noesis.                                                                                                  |
-| `noesis triggers`, `triggers runs NAME`   | List the triggers, or the past runs of one.                                                                                                              |
-| `noesis triggers check NAME`              | Find out what keeps a trigger from running.                                                                                                              |
-| `noesis pause`, `noesis resume`           | Stop everything that triggers started, or let them run again.                                                                                            |
-| `noesis secrets`                          | List named secrets, such as the signing secrets of webhooks. `set` and `remove` change them, and `status` says how the home's credentials are encrypted. |
-| `noesis reflect`, `noesis reflect --last` | Reflect now, or print the last report.                                                                                                                   |
-| `noesis help SUBJECT`                     | Describe every command and option of one subject. `noesis help` lists the subjects.                                                                      |
+| Command                                        | Result                                                                                                                                                   |
+| ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `noesis server start`, `stop`, `restart`       | Look after the server that works in the background.                                                                                                      |
+| `noesis server status`, `logs`                 | Show what it does now, or the end of its log.                                                                                                            |
+| `noesis server install`, `uninstall`           | Start it at login, so that triggers go on after a reboot, or stop doing that.                                                                            |
+| `noesis server invite`                         | Print what to run on another device to use this Noesis.                                                                                                  |
+| `noesis triggers`, `noesis triggers runs NAME` | List the triggers, or the past runs of one.                                                                                                              |
+| `noesis triggers check NAME`                   | Find out what keeps a trigger from running.                                                                                                              |
+| `noesis pause`, `noesis resume`                | Stop everything that triggers started, or let them run again.                                                                                            |
+| `noesis secrets`                               | List named secrets, such as the signing secrets of webhooks. `set` and `remove` change them, and `status` says how the home's credentials are encrypted. |
+| `noesis reflect`, `noesis reflect --last`      | Reflect now, or print the last report.                                                                                                                   |
+| `noesis help SUBJECT`                          | Describe every command and option of one subject. `noesis help` lists the subjects.                                                                      |
 
 [The background server](docs/configuration.md#the-background-server) and [Run work on a schedule](docs/configuration.md#run-work-on-a-schedule) explain them.
 

@@ -188,7 +188,7 @@ After you wrote the file, tell the user what is left:
 
 1. The secret, from the masked input or from `noesis secrets set NAME`. It is the same secret that they enter at the sender.
 2. Noesis needs an address for webhooks. `webhooksUrl` from `config.inspect` is where the running server takes them, also when an option of `noesis serve` turned it on. When it is `null`, it takes none. Then look at `webhooks.listen` there, and when that is not set, offer to set it, for example to `127.0.0.1:7790`, and say that it counts after `noesis server restart`. `tailscale funnel 7790` makes that port reachable from the internet. Let the user decide to run it.
-3. At the sender, the URL is `https://MACHINE.TAILNET.ts.net/hooks/NAME-OF-THE-FILE`. On GitHub, the content type must be `application/json`.
+3. At the sender, the URL is `https://MACHINE.TAILNET.ts.net/hooks/NAME-OF-THE-FILE`, without `.md`. On GitHub, the content type must be `application/json`.
 
 Then `noesis triggers check NAME` tells the user whether everything on this computer is right. It sends one signed test event that starts no run. When the sender's events do not arrive, `noesis triggers` shows when one was last refused, and why.
 

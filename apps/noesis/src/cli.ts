@@ -312,8 +312,11 @@ async function openPort(input: CliInput, notes: ClientNotes): Promise<OpenedPort
       const close = async (): Promise<void> => {
         // A turn that runs goes on the next time this home is opened. `noesis run` has nothing to wait for.
         closing ??= input.command === "tui" ? host.drain({ timeoutMs: QUIT_TIMEOUT_MS }) : Promise.resolve();
-        await closing;
-        await host.shutdown();
+        try {
+          await closing;
+        } finally {
+          await host.shutdown();
+        }
       };
       return { port: host, close, attached: false };
     }

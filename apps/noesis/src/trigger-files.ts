@@ -244,8 +244,12 @@ export function parseTriggerFile(path: string, text: string): TriggerFile {
   if (!document.ok) return invalid(document.error);
   if (document.repeated !== undefined)
     return invalid(`${document.repeated}: it is there twice, so keep only one of the lines`);
-  for (const field of document.fields.keys())
+  for (const [field, value] of document.fields) {
     if (RESERVED.test(field)) return invalid(`${field}: this name cannot be used`);
+    // Without this, a setting such as `enabled: "false` would count as left out and get its default.
+    if (frontmatterValue(value) === undefined)
+      return invalid(`${field}: the quotes of its value do not match`);
+  }
   const parsed = TriggerSettingsSchema.safeParse(settingsOf(document.fields));
   if (!parsed.success)
     return invalid(

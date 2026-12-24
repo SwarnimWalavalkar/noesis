@@ -105,4 +105,10 @@ test("a setting that is there twice is an error, because only one of the two can
     ok: false,
     error: expect.stringContaining("enabled: it is there twice"),
   });
+  // A value with a broken quote is not taken for one that was left out.
+  const broken = '---\nsource: cron\nschedule: "* * * * *"\nenabled: "false\n---\nGo.';
+  expect(parseTriggerFile("/triggers/off.md", broken)).toMatchObject({
+    ok: false,
+    error: expect.stringContaining("enabled: the quotes"),
+  });
 });

@@ -593,6 +593,12 @@ export interface OperationalRepositories {
     }) => Promise<readonly RecentSessionRecord[]>;
     /** The directories those sessions work in, most recently active first. */
     readonly listProjectRoots: () => Promise<readonly string[]>;
+    /**
+     * Records the project of each session that lacks it and is not one of the home's own, from the plan
+     * of its latest turn. An older Noesis that used this home since leaves such sessions. Resolves to
+     * how many it filled.
+     */
+    readonly fillMissingProjects: (homeRoot: string) => Promise<number>;
     /** Removes a session from user-visible history; referenced evidence is retained as a tombstone. */
     readonly delete: (sessionId: string, deletedAt: string) => Promise<SessionDeletionResult>;
     /** Deletes or tombstones the session only when it contains no conversation or recoverable intent. */

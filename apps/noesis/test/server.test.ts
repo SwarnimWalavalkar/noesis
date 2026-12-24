@@ -2070,13 +2070,19 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
           )
         : "Both are done.";
     });
-    const { root, host, startHost } = server;
+    const { root, home, host, startHost } = server;
+    const skill = join(home, "agent", "skills", "both");
+    await mkdir(skill, { recursive: true });
+    await writeFile(
+      join(skill, "SKILL.md"),
+      "---\nname: both\ndescription: Does both.\n---\nDo one, then two.",
+    );
     const run = async (name: string) => {
       const directory = join(root, name);
       await mkdir(directory);
       const { trailId } = await host.startTrail({ title: name, directory });
       const turn = follow(host, trailId);
-      await host.interact(trailId, { type: "submit", text: "Do both." });
+      await host.interact(trailId, { type: "submit", text: "/both Now." });
       return { trailId, turn, log: async () => await readFile(join(directory, "log"), "utf8") };
     };
     const whole = await run("whole");
@@ -2092,7 +2098,7 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
     contexts.splice(0);
 
     const cut = await run("cut");
-    await vi.waitFor(() => expect(replayable(cut.turn.frames)).toHaveLength(2), { timeout: 10_000 });
+    await vi.waitFor(() => expect(replayable(cut.turn.frames)).toHaveLength(4), { timeout: 10_000 });
     const waitedFor: string[] = [];
     expect(
       await host.drain({ timeoutMs: 10_000, onWaiting: (titles) => void waitedFor.push(...titles) }),
@@ -2113,7 +2119,8 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
     expect(contexts).toEqual(expected);
     const { transcript } = await restarted.readSession(cut.trailId);
     expect(transcript.map((entry) => (entry.kind === "action" ? entry.status : entry.text))).toEqual([
-      "Do both.",
+      "/both Now.",
+      "completed",
       "completed",
       "Continued after a restart",
       "completed",

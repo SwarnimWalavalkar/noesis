@@ -99,6 +99,7 @@ export async function runPrompt(
     } else if (event.type === "steer-delivered" && event.intentId === intentId) {
       // Another client sent the waiting prompt into the running turn, which answers it now.
       turnId = event.turnId;
+      if (interrupt.aborted) stop();
     } else if (event.type === "agent" && event.turnId === turnId) {
       if (event.event.type === "delta") write(event.event.text);
       else if (event.event.type === "assistant-message") {
@@ -187,6 +188,8 @@ export async function runPrompt(
         .finish(),
     );
     intentId = submitted.intentId;
+    // Ctrl+C came while the prompt was on its way, when there was nothing to stop yet.
+    if (interrupt.aborted) stop();
     const held = early;
     early = undefined;
     for (const event of held) receive(event);

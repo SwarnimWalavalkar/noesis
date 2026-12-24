@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { chmod, mkdir } from "node:fs/promises";
+import { chmod, mkdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { createConditionalObject } from "@noesis/domain";
@@ -47,6 +47,15 @@ const KeyRecordSchema = z.strictObject({
   createdAt: z.string(),
 });
 export type KeyRecord = z.infer<typeof KeyRecordSchema>;
+
+/** Undefined for text that is no key record. */
+function parseRecord(text: string): KeyRecord | undefined {
+  try {
+    return KeyRecordSchema.safeParse(JSON.parse(text)).data;
+  } catch {
+    return undefined;
+  }
+}
 
 export interface CommandOutcome {
   /** Undefined when the program is not there or did not end in time. */
@@ -177,9 +186,9 @@ export function createHomeKey(givenHome: string, options: HomeKeyOptions = {}): 
   const readRecord = async (): Promise<KeyRecord | undefined> => {
     const text = await readOwnerFile(recordPath);
     if (text === undefined) return undefined;
-    const parsed = KeyRecordSchema.safeParse(JSON.parse(text));
-    if (!parsed.success) throw problem(`${recordPath} is damaged. Repair it, or import the key again.`);
-    return parsed.data;
+    const parsed = parseRecord(text);
+    if (!parsed) throw problem(`${recordPath} is damaged. Repair it, or import the key again.`);
+    return parsed;
   };
   const writeRecord = async (next: KeyRecord): Promise<void> => {
     await writeOwnerFile(recordPath, `${JSON.stringify(next, null, 2)}\n`);
@@ -313,13 +322,17 @@ export function createHomeKey(givenHome: string, options: HomeKeyOptions = {}): 
     },
   };
 
+  /** The key file is the one of this home, also when the home was moved or copied since. */
+  const locationOf = (provider: Exclude<KeyProvider, "env">, recorded: string | undefined): string =>
+    provider === "file" ? keyFile : (recorded ?? { keychain, systemd }[provider].location());
+
   const readFrom = async (from: KeyRecord): Promise<HeldKey> => {
     if (from.provider === "env") {
       throw problem(
         `The key of ${home} comes from ${KEY_VARIABLE}, and this process was started without it. Start it with the variable set, as the server was.`,
       );
     }
-    const location = from.location ?? { keychain, systemd, file }[from.provider].location();
+    const location = locationOf(from.provider, from.location);
     const key =
       from.provider === "keychain"
         ? await keychain.read(location)
@@ -400,21 +413,27 @@ export function createHomeKey(givenHome: string, options: HomeKeyOptions = {}): 
         await keepKey(fromVariable, false);
         return fromVariable;
       }
-      // A home made again where an earlier one was finds that one's key in the keychain.
+      // A key that is already kept for this home is its key, and may be the only copy. It is taken up
+      // again and never replaced: a home made again where an earlier one was, or one that lost its record.
       const planned = plannedProvider();
-      const found =
+      const adopt = async (provider: Exclude<KeyProvider, "env">, location: string, kept: HeldKey) => {
+        await writeRecord({ provider, keyId: kept.id, location, createdAt: new Date().toISOString() });
+        return kept;
+      };
+      const inKeychain =
         "provider" in planned && planned.provider === "keychain"
           ? await keychain.existing(keychain.location()).catch(() => undefined)
           : undefined;
-      if (found) {
-        await writeRecord({
-          provider: "keychain",
-          keyId: found.id,
-          location: keychain.location(),
-          createdAt: new Date().toISOString(),
-        });
-        return found;
-      }
+      if (inKeychain) return await adopt("keychain", keychain.location(), inKeychain);
+      if ((await readOwnerFile(keyFile)) !== undefined)
+        return await adopt("file", keyFile, await file.read(keyFile));
+      const credential = systemd.location();
+      if (
+        "provider" in planned &&
+        planned.provider === "systemd" &&
+        (await stat(credential).catch(() => undefined))
+      )
+        return await adopt("systemd", credential, await systemd.read(credential));
       const key = holdKey(randomBytes(KEY_BYTES));
       await keepKey(key, false);
       return key;
@@ -424,6 +443,10 @@ export function createHomeKey(givenHome: string, options: HomeKeyOptions = {}): 
     const fromVariable = fromEnvironment();
     record = await readRecord();
     if (fromVariable) {
+      if (record && record.keyId !== fromVariable.id)
+        throw problem(
+          `${KEY_VARIABLE} holds another key (${fromVariable.id}) than the one of ${home} (${record.keyId}). Set it to the key of this home or unset it. \`noesis secrets key import\` makes another key the home's.`,
+        );
       if (!record && allowCreate) await create();
       return fromVariable;
     }
@@ -459,7 +482,7 @@ export function createHomeKey(givenHome: string, options: HomeKeyOptions = {}): 
     if (from.provider === "env")
       return `Secrets are encrypted. The key comes from ${KEY_VARIABLE} in the environment of the process that reads them.`;
     return [
-      `Secrets are kept in files that only you can read, with their key next to them in ${from.location ?? keyFile}.`,
+      `Secrets are kept in files that only you can read, with their key next to them in ${keyFile}.`,
       "They are not protected against anyone who can read your files, and a copy of the home can read them.",
       from.fallback === undefined
         ? `The key file was chosen with ${PROVIDER_VARIABLE}=file.`
@@ -499,7 +522,14 @@ export function createHomeKey(givenHome: string, options: HomeKeyOptions = {}): 
     get,
     known,
     async status(): Promise<KeyStatus> {
-      record = await readRecord().catch(() => record);
+      await readRecord().then(
+        (read) => {
+          record = read;
+        },
+        (error: Error) => {
+          failure = { at: now(), error };
+        },
+      );
       if (record && !held) await get(false).catch(() => undefined);
       return known();
     },
@@ -507,7 +537,8 @@ export function createHomeKey(givenHome: string, options: HomeKeyOptions = {}): 
     importKey: async (text: string): Promise<HeldKey> => {
       const key = parseKeyText(text, "What was given");
       return await withFileLock(recordPath, async () => {
-        const existing = await readRecord();
+        // A damaged record is made again from the key that is imported.
+        const existing = await readRecord().catch(() => undefined);
         // Every sealed file must open with it, or importing it would leave them unreadable.
         for (const name of CREDENTIAL_FILES) {
           const content = readContent((await readOwnerFile(join(home, name))) ?? "null");
@@ -516,7 +547,12 @@ export function createHomeKey(givenHome: string, options: HomeKeyOptions = {}): 
               `This key does not open ${name}, which was sealed with key ${content.envelope.key}. Nothing was changed.`,
             );
         }
-        if (existing?.provider === "env" && !fromEnvironment())
+        const fromVariable = fromEnvironment();
+        if (fromVariable && fromVariable.id !== key.id)
+          throw problem(
+            `${KEY_VARIABLE} holds another key, and it is the one this process uses. Set the variable to this key, or unset it, and import again.`,
+          );
+        if (existing?.provider === "env" && !fromVariable)
           throw problem(
             `This home takes its key from ${KEY_VARIABLE}. Set the variable to this key instead.`,
           );
@@ -532,7 +568,7 @@ export function createHomeKey(givenHome: string, options: HomeKeyOptions = {}): 
           return key;
         }
         if (existing && existing.provider !== "env") {
-          const location = existing.location ?? { keychain, systemd, file }[existing.provider].location();
+          const location = locationOf(existing.provider, existing.location);
           if (existing.provider === "keychain") await keychain.keep(location, key, true);
           else if (existing.provider === "systemd") await systemd.keep(location, key);
           else await file.keep(location, key);
@@ -563,7 +599,7 @@ export async function protectedCredentialPaths(home: string): Promise<readonly s
   const resolved = resolve(home);
   const paths = [...CREDENTIAL_FILES, KEY_FILE].map((name) => join(resolved, name));
   const text = await readOwnerFile(join(resolved, KEY_RECORD_FILE)).catch(() => undefined);
-  const parsed = text === undefined ? undefined : KeyRecordSchema.safeParse(JSON.parse(text)).data;
+  const parsed = text === undefined ? undefined : parseRecord(text);
   if (parsed?.location !== undefined && parsed.provider !== "keychain") paths.push(parsed.location);
   return paths;
 }
