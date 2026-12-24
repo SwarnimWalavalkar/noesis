@@ -1,6 +1,6 @@
 ---
 name: noesis
-description: Inspect and change Noesis itself. Use for its configuration (models, reasoning, subagent routes, context budget, compaction), the current session (model, reasoning, title, context use, compaction history), provider sign-in, MCP servers, built-in skills, triggers (anything to do on a schedule, every day, once at a later time such as a reminder, while the user is away, or when a webhook from GitHub, Slack, or another service arrives), reflection passes over past turns, and deliberate refinement of lasting Capabilities, learned behavior, feedback, scope, activation, or restoration.
+description: Inspect and change Noesis itself. Use for its configuration (models, reasoning, subagent routes, context budget, compaction), the current session (model, reasoning, title, context use, compaction history), provider sign-in, MCP servers, built-in skills, triggers (anything to do on a schedule, every day, once at a later time such as a reminder, going on with this conversation after a time or when an event arrives, while the user is away, or when a webhook from GitHub, Slack, or another service arrives), reflection passes over past turns, and deliberate refinement of lasting Capabilities, learned behavior, feedback, scope, activation, or restoration.
 ---
 
 # Working on Noesis itself
@@ -117,7 +117,7 @@ Check my open pull requests with `gh`. Start your answer with the ones whose che
 - `<name>` has only lowercase letters, digits, `-`, and `_`.
 - `source` is `cron` here. Work for [one time](#work-for-one-time) has `once`. A [webhook](#work-when-a-webhook-arrives) has other settings. `schedule` has five fields: minute, hour, day of the month, month, day of the week. Once a minute is the fastest.
 - `timezone` is an IANA name. Without it, the server's time zone counts.
-- `session` is `fresh` by default, so each run starts in a new session. Prefer that. Any other name is one session that all runs of this trigger share. Use it only when a run needs the conversation of the last ones, because that session keeps growing.
+- `session` is `fresh` by default, so each run starts in a new session. Prefer that. A session's ID wakes that session, which is how you [go on in this conversation later](#wait-then-go-on-in-this-conversation). Any other name is one session that all runs of this trigger share. Use it only when a run needs the conversation of the last ones, because that session keeps growing.
 - `project` is the absolute directory the turn works in. Without it, that is the home's own workspace.
 - `description` is one line, up to 200 characters, about what the trigger is for. `/triggers` shows it next to the schedule. Write one when the name does not say it.
 - `notify` says when the user gets a notice. `always` is the default. Use `failures` for a check that runs often: then only a run that failed, could not start, or waits for approval gives one. `never` gives none about results, and the user still sees an action that waits for approval. The history keeps every run either way.
@@ -147,10 +147,10 @@ at: 2027-03-31 09:00
 Remind me to call the dentist about the appointment in April. The number is in ~/notes/dentist.md.
 ```
 
-- `at` is a day and a time, to the minute. It is local time in `timezone`, or in the server's time zone without that setting. An offset such as `2027-03-31T09:00+02:00`, or `Z`, says it exactly. Ask the shell for `date` first when you count from now.
+- `at` is a day and a time, to the minute or with seconds. It is local time in `timezone`, or in the server's time zone without that setting. An offset such as `2027-03-31T09:00+02:00`, or `Z`, says it exactly. Ask the shell for `date` first when you count from now.
 - It runs once. When its time passes while Noesis is off, asleep, or paused, it runs as soon as it can, so a time in the past runs at once.
 - Afterwards the file stays and `/triggers` shows it as done. An edit that leaves `at` alone does not run it again. A new `at` does. To look again later, a run may put a new time into its own file.
-- Its run has a session of its own, like every trigger. Give the prompt what it needs from this conversation, and tell it to report back here when that matters.
+- Its run has a session of its own, like every trigger. Give the prompt what it needs from this conversation, and tell it to report back here when that matters. When the run is your own work that goes on, [wake this session](#wait-then-go-on-in-this-conversation) instead.
 
 A second model reads every trigger file you write, and judges whether its prompt follows from what the user asked for. Write what the user asked, and no more.
 
@@ -180,7 +180,7 @@ A pull request was opened. Read its diff with `gh pr diff` and look for bugs. St
 - `scheme` says how the sender signs: `github`, `slack` (the Events API), or `standard` (Standard Webhooks, which many other services use). Noesis takes only signed JSON.
 - `secret` names one of the user's named secrets, the one the sender signs with: lowercase letters, digits, `-`, and `_`. It is not the secret itself. Several triggers may use one name.
 - `filter` starts a turn only when every line matches. `ignore` drops the event when any line matches. The left side is a place in the JSON, such as `pull_request.base.ref`, or `header.` and a header's name. The right side is one value or a list of allowed ones, compared exactly. A line compares one text, number, or true and false, and never matches a list or an object in the event. Name a place in the list instead, such as `labels.0`. Leave the rest to the prompt: what an event means is for you to judge in the turn.
-- `description`, `notify`, `session`, `project`, and `enabled` work as for a schedule. Nothing else exists.
+- `once: true` and `at` make it [wait for one event](#wait-then-go-on-in-this-conversation). `description`, `notify`, `session`, `project`, and `enabled` work as for a schedule. Nothing else exists.
 
 Never ask for a secret in the conversation, and never write one into a file. Noesis keeps every credential of the home encrypted, and the file tools refuse those files and their key. Do not read them or the key another way, such as with `security`, `systemd-creds`, or `noesis secrets key export`. When the user asks how their credentials are protected, `noesis secrets status` answers in one sentence. Noesis keeps named secrets for the user, and `secrets.list` says which are set and what uses them, never a value. After you write a webhook trigger file whose secret is not set, call `secrets.request({ name, reason })` through `execute`, with one short line of `reason` that says what it is for. It opens a masked input at the user's terminal, shows your reason marked as yours, and keeps what they type where `noesis secrets set NAME` keeps it. You never see the value. The result says whether it was saved or the user cancelled, and `overriddenBy` names an environment variable of the server that is used instead, which you tell the user. When the tool fails because nobody can answer, for example in a turn that a trigger started, tell the user to run `noesis secrets set NAME` on the computer that runs Noesis, which asks for it without showing it. Until the secret is set the trigger does not run, and `/triggers` says so. A saved secret counts from the next delivery, without a restart.
 
@@ -197,6 +197,39 @@ The event follows the prompt in a `<webhook-delivery>` block, with the start of 
 **Keep a trigger from starting itself.** Noesis cannot tell which events its own actions caused. When a run comments, pushes, or posts where its own trigger listens, that is a new event and starts a new run. Add an `ignore` line for the account it acts as, such as `sender.login: my-bot` on GitHub or `event.user` and `event.bot_id` on Slack. When that is the user's own account, the line would drop what the user does too, so filter on events that the run does not cause. Nothing else stops such a loop by itself: the user has to see it and pause.
 
 Events wait for each other and for a place under `unattended.maxConcurrent`. None is skipped because another run goes on. While triggers are paused, events are dropped and not made up for. When Noesis does not run, they do not arrive. The sender may send an event that never ran again, for example with "Redeliver" on GitHub. One that ran is not run twice.
+
+## Wait, then go on in this conversation
+
+When your own work has to go on later, after a time or when an event arrives, do not keep the turn open. Write a trigger whose `session` is this session's ID, `session.sessionId` from `session.inspect`, and end the turn. Its prompt arrives here later as a message from the trigger, and the turn it starts has this whole conversation. Nobody waits for that turn, and its message is not the user's.
+
+After a time, that is `source: once` with `at` and `session`. For an event, it is a webhook that runs once:
+
+```markdown
+---
+source: webhook
+scheme: github
+secret: github
+once: true
+at: 2027-03-31 18:00
+session: trail_3f0c9a52-6d1e-4b7a-9c35-1e2f4a5b6c7d
+filter:
+  header.x-github-event: workflow_run
+  action: completed
+  workflow_run.head_sha: 3f2a9c1d0b7e4a65c8d9e0f1a2b3c4d5e6f70812
+---
+
+You are releasing version 2.4 of me/app in this conversation. You pushed commit 3f2a9c1 and waited for its CI run. The event below says how it ended. If it passed, tag v2.4.0, check with `git ls-remote --tags origin v2.4.0` that the tag is there, and tell me. If it failed, or if no event came, look at the run with `gh run list` and tell me what is wrong.
+```
+
+- `once: true` belongs to a webhook only, and is not `source: once`. The trigger runs for the first event that passes `filter` and `ignore`, and then it is done. Later events are not taken.
+- `at` is the deadline, written like the `at` of `source: once`. When no event came by then, the trigger runs once without one, the prompt is followed by a line that says the event did not come, and it is done. When the event came first, the time does nothing. Always give one, because an event may never come. A new `at` arms a trigger that is done again. Without `at`, it stays done under its name, so the next wait needs another name.
+- A file with a mistake never runs, and then nothing wakes you. After you wrote it, run `noesis triggers check NAME` and read what it says.
+- Write the trigger first, and then start what you wait for. An event that arrives while this turn still runs waits behind it. What the user writes here goes first.
+- Write the prompt for yourself after a long pause: what you were doing, what you waited for, and what to do next, both when it came and when it did not. End it with a check, as the example does: a command or a file to read that shows the work was really done, to run before the report.
+- When this session is deleted before the trigger runs, the run happens in a new session, and its first line says so.
+- The file stays afterwards, and `/triggers` shows it as done, which does no harm. When the run should delete it, write the file's full path into the prompt, because the run knows nothing else about its trigger. Delete the file yourself when you stop waiting, which takes back a run that waits.
+
+A webhook needs its secret and an address, as [above](#work-when-a-webhook-arrives). When the event you wait for cannot reach Noesis, look again at a time with `source: once` instead.
 
 ## Choose the smallest lasting form
 

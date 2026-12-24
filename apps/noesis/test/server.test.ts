@@ -1595,6 +1595,120 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
     ends.get("a3")?.();
   }, 30_000);
 
+  test("a trigger wakes the session it names, once for a delivery or at its time, and says when that session is gone", async () => {
+    let now = new Date("2026-03-02T08:00:00Z");
+    let checks = 0;
+    let endFirstTurn = (): void => undefined;
+    const prompts: ControlledPiPrompt[] = [];
+    const { home, host } = await startServer(
+      async (prompt) => {
+        prompts.push(prompt);
+        if (prompt.lastUserText !== "Start the build.") return "[silent]";
+        await new Promise<void>((resolve) => (endFirstTurn = resolve));
+        return "Its number is build-41.";
+      },
+      {
+        triggers: {
+          checkMs: 5,
+          now: () => {
+            checks += 1;
+            return now;
+          },
+        },
+      },
+    );
+    const until = async (expectation: () => Promise<void> | void) =>
+      await vi.waitFor(expectation, { timeout: 10_000 });
+    const looked = async (): Promise<void> => {
+      const seen = checks;
+      await until(() => expect(checks).toBeGreaterThan(seen + 10));
+    };
+    const summary = async (name: string) => (await host.listTriggers()).find((found) => found.name === name);
+    const wait = async (name: string, at: string, session: string) =>
+      await writeFile(
+        join(home, "triggers", `${name}.md`),
+        `---\nsource: webhook\nscheme: github\nsecret: gh\nonce: true\nat: ${at}\ntimezone: UTC\nsession: ${session}\n---\nGo on with ${name}.\n`,
+      );
+    const deliver = async (trigger: string, deliveryId: string) =>
+      await host.webhooks.receive({ trigger, deliveryId, fileName: "event.json", body: Buffer.from("{}") });
+    await createSecrets(home).save("gh", "github-secret-value");
+
+    const { trailId } = await host.startTrail({ title: "Build" });
+    await host.interact(trailId, { type: "submit", text: "Start the build." });
+    await until(() => expect(prompts).toHaveLength(1));
+    // The trigger is written first, and the event comes while the turn that wrote it still runs.
+    await wait("ci", "2026-03-02 10:00", trailId);
+    expect(await summary("ci")).toMatchObject({
+      once: { at: "2026-03-02T10:00:00.000Z", done: false },
+      wakes: { sessionId: trailId, title: "Build" },
+    });
+    expect(await host.webhooks.find("ci")).toBeDefined();
+    expect(await deliver("ci", "d-1")).toBe("accepted");
+    await until(async () => expect((await host.inspectInteraction(trailId)).pending).toHaveLength(1));
+    expect(prompts).toHaveLength(1);
+    endFirstTurn();
+    await until(() => expect(prompts).toHaveLength(2));
+    // The turn it started is in the same session, with what was said there before.
+    expect(prompts[1]?.lastUserText).toMatch(/^Go on with ci\.\n\n<webhook-delivery>/u);
+    expect(prompts[1]?.lastUserText).toContain('"trigger":"ci"');
+    expect(JSON.stringify(prompts[1]?.context.messages)).toContain("build-41");
+    expect(prompts[1]?.systemPrompt).toContain("This turn was started by a trigger");
+    await until(async () =>
+      expect(await summary("ci")).toMatchObject({
+        once: { done: true },
+        lastRun: { state: "completed", sessionId: trailId },
+      }),
+    );
+    expect((await host.readSession(trailId)).transcript).toContainEqual(
+      expect.objectContaining({ text: "Go on with ci.", origin: "trigger" }),
+    );
+
+    // It is done: another delivery is not taken, one that slipped in starts nothing, and its time does nothing.
+    expect(await host.webhooks.find("ci")).toBeUndefined();
+    expect(await deliver("ci", "d-2")).toBe("accepted");
+    now = new Date("2026-03-02T10:00:01Z");
+    await looked();
+    expect(prompts).toHaveLength(2);
+    expect(await host.listTriggerRuns("ci")).toMatchObject([{ state: "skipped" }, { state: "completed" }]);
+
+    // The event never comes, so the time it waited until starts the one run.
+    await wait("deploy", "2026-03-02 11:00", trailId);
+    await looked();
+    expect(prompts).toHaveLength(2);
+    now = new Date("2026-03-02T11:00:01Z");
+    await until(() => expect(prompts).toHaveLength(3));
+    expect(prompts[2]?.lastUserText).toMatch(
+      /^Go on with deploy\.\n\nNo webhook delivery came with this run\./u,
+    );
+    expect(JSON.stringify(prompts[2]?.context.messages)).toContain("build-41");
+    await until(async () =>
+      expect(await summary("deploy")).toMatchObject({
+        once: { done: true },
+        lastRun: { sessionId: trailId },
+      }),
+    );
+    expect(await host.webhooks.find("deploy")).toBeUndefined();
+    await looked();
+    expect(prompts).toHaveLength(3);
+
+    // A session that is gone loses no run: it happens in a new one, which says so first.
+    await host.deleteTrail(trailId);
+    await wait("release", "2026-03-02 12:00", trailId);
+    expect((await summary("release"))?.wakes).toEqual({ sessionId: trailId });
+    expect(await deliver("release", "d-3")).toBe("accepted");
+    await until(() => expect(prompts).toHaveLength(4));
+    expect(prompts[3]?.lastUserText).toMatch(
+      new RegExp(
+        `^The session ${trailId} that this trigger was to wake no longer exists\\.[^\\n]*\\n\\nGo on with release\\.`,
+        "u",
+      ),
+    );
+    await until(async () =>
+      expect((await summary("release"))?.lastRun).toMatchObject({ state: "completed" }),
+    );
+    expect((await summary("release"))?.lastRun?.sessionId).not.toBe(trailId);
+  }, 30_000);
+
   test("reflection reads every turn since its last pass, and changes what Noesis learned from them", async () => {
     const local = (day: number, hour: number, second = 0) => new Date(2026, 2, day, hour, 0, second);
     let now = local(2, 1);

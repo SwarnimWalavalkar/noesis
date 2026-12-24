@@ -181,6 +181,12 @@ export function createTriggerStateStore(database: WorkspaceDatabase): Operationa
              WHERE trigger_name = ? AND started_by = 'schedule' AND scheduled_at = ?
            UNION ALL SELECT 1 FROM user_intents WHERE intent_id = ?`)
         .get(name, scheduledAt, intentId) !== undefined,
+    hadDelivery: async (name, scheduledAt) =>
+      db
+        .prepare(`SELECT 1 FROM trigger_runs
+           WHERE trigger_name = ?1 AND started_by = 'webhook' AND fired_at IS NOT NULL
+             AND skipped_at IS NULL AND (?2 IS NULL OR scheduled_at = ?2)`)
+        .get(name, scheduledAt ?? null) !== undefined,
     recordFire: async ({ name, startedBy, scheduledAt, intentId, sessionId, firedAt }) => {
       db.prepare(`INSERT INTO trigger_runs(
            trigger_name, started_by, scheduled_at, intent_id, session_id, fired_at

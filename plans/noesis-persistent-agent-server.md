@@ -198,7 +198,9 @@ The settings are:
 - `secret`, for `webhook`: the name of the signing secret, one of the home's named secrets. The value is in the sealed `secrets.json` of the home (see `plans/noesis-secret-store-research.md`) or in `NOESIS_SECRET_<NAME>`, and `noesis secrets set <name>` or the tool `secrets.request` asks for it
 - `filter` (optional, for `webhook`): places in the JSON body or `header.<name>`, each with one value or a list of allowed values. All must match exactly. A condition compares one scalar value and never matches a list or an object in the body. Header names count in any case
 - `ignore` (optional, for `webhook`): the same, and any match drops the event
-- `session`: `fresh` for a new session on each event, or the name of one session that this trigger keeps
+- `session`: `fresh` for a new session on each event, the ID of an existing session to wake (built 2026-12-25; a session that is gone gives a new one whose first line says so), or the name of one session that this trigger keeps
+- `once` (optional, for `webhook`): `true` runs it for the first delivery and then it is done, recorded in `trigger_runs` like a trigger for one time
+- `at` (optional, with `once: true`): until when it waits. Then it runs once without a delivery
 - `project` (optional): the absolute directory the turn works in, by default the home workspace
 - `description` (optional): one line about what the trigger is for
 - `notify`: `always`, the default, `failures`, or `never`. It says which runs leave an unread result. The history holds every run

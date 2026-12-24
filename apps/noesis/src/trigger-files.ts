@@ -54,7 +54,10 @@ const common = {
   /** One line about what the trigger is for. */
   description: z.string().trim().exactOptional(),
   notify: TriggerNotifySchema.default("always"),
-  /** `fresh` gives every run its own session. Any other name is one session that they share. */
+  /**
+   * `fresh` gives every run its own session. The ID of a session that is there wakes that one. Any other
+   * name is one session that the runs of this trigger share.
+   */
   session: z.string().trim().min(1).max(100).default("fresh"),
   project: z.string().refine(isAbsolute, "must be an absolute directory").exactOptional(),
   enabled: z
@@ -85,6 +88,14 @@ const TriggerSettingsSchema = z.discriminatedUnion("source", [
     filter: ConditionsSchema.exactOptional(),
     /** A delivery that matches any of these is dropped. */
     ignore: ConditionsSchema.exactOptional(),
+    /** It takes one delivery and is done, like a trigger for one time after its time. */
+    once: z
+      .enum(["true", "false"])
+      .default("false")
+      .transform((once) => once === "true"),
+    /** Until when it waits for that delivery. Then it runs once without one. */
+    at: z.string().exactOptional(),
+    timezone,
     ...common,
   }),
 ]);
@@ -92,6 +103,12 @@ export type TriggerSettings = z.output<typeof TriggerSettingsSchema>;
 export type CronSettings = Extract<TriggerSettings, { readonly source: "cron" }>;
 export type OnceSettings = Extract<TriggerSettings, { readonly source: "once" }>;
 export type WebhookSettings = Extract<TriggerSettings, { readonly source: "webhook" }>;
+
+/** What Noesis calls a session. No other value of `session` has this form, so it is never a name. */
+const SESSION_ID = /^trail_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u;
+/** The session that a trigger wakes, when its file names one by its ID. */
+export const wokenSession = ({ session }: Pick<TriggerSettings, "session">): string | undefined =>
+  SESSION_ID.test(session) ? session : undefined;
 
 export type TriggerFile = {
   readonly name: string;
@@ -158,9 +175,10 @@ export function nextDue(settings: CronSettings, after: Date): Date | undefined {
   return new Date(instantOrJumpEnd(timezone, shown.getTime()));
 }
 
-const AT = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})(Z|[+-]\d{2}:\d{2})?$/u;
+/** Seconds may follow the minute, because a time that was counted from now often has them. */
+const AT = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}(?::\d{2})?)(Z|[+-]\d{2}:\d{2})?$/u;
 /** The one time a trigger is due. Undefined when `at` is no time. Without an offset it is local time. */
-export function onceDue({ at, timezone }: OnceSettings): Date | undefined {
+export function onceDue({ at, timezone }: Pick<OnceSettings, "at" | "timezone">): Date | undefined {
   const [, day, time, offset] = AT.exec(at) ?? [];
   if (day === undefined || time === undefined) return undefined;
   const shown = new Date(`${day}T${time}Z`);
@@ -263,10 +281,13 @@ export function parseTriggerFile(path: string, text: string): TriggerFile {
     return invalid(`The prompt is longer than ${PROMPT_CHARACTERS.toLocaleString("en")} characters`);
   if (name === REFLECTION_TRIGGER && parsed.data.source !== "cron")
     return invalid("source: reflection runs on a schedule");
-  if (parsed.data.source === "once" && !onceDue(parsed.data))
+  const at = parsed.data.source === "cron" ? undefined : parsed.data.at;
+  if (at !== undefined && !onceDue({ at, timezone: parsed.data.timezone }))
     return invalid(
       "at: must be a day and a time such as 2027-03-31 09:00, with an offset such as +02:00 or Z if it is not local time",
     );
+  if (parsed.data.source === "webhook" && at !== undefined && !parsed.data.once)
+    return invalid("at: only a webhook with once: true waits until a time");
   if (parsed.data.source === "cron")
     try {
       if (!nextDue(parsed.data, new Date())) return invalid("schedule: no such time ever comes");

@@ -28,8 +28,12 @@ export interface TriggerSummary {
   readonly prompt?: string;
   /** When it fires, as the file says it and in words. Missing when something else than time starts it. */
   readonly schedule?: { readonly expression: string; readonly timezone: string; readonly words: string };
-  /** The one time it is for, and whether that had its run. Then it does nothing until it gets a new time. */
-  readonly once?: { readonly at: string; readonly done: boolean };
+  /**
+   * It runs once, and whether it did. Without a webhook, `at` is the one time it is for. With one, it
+   * runs for the first delivery, or at `at` when none came by then. Done, it does nothing until it gets
+   * a new time.
+   */
+  readonly once?: { readonly at?: string; readonly done: boolean };
   /** What starts it, when that is a webhook. */
   readonly webhook?: {
     /** Where deliveries go on the webhook listener. */
@@ -42,6 +46,8 @@ export interface TriggerSummary {
   };
   /** The name of the session it keeps. Without one every run has a session of its own. */
   readonly session?: string;
+  /** The session its runs go to, which it did not start. Without a title that session is gone. */
+  readonly wakes?: { readonly sessionId: string; readonly title?: string };
   /** The directory its turns work in. Without one it is the home's own workspace. */
   readonly project?: string;
   /** Missing while it is off and while unattended work is paused. */
