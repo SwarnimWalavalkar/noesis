@@ -61,6 +61,8 @@ Long sessions may compact older settled turns into independent, immutable contin
 
 Automatic compaction is enabled by default. `context.autoCompact: false` disables the automatic trigger, not manual `/compact` or existing notebooks. Over-budget turns then stop with guidance. Startup and resumed-session context previews show the same assembled notebook used for turn admission.
 
+When Noesis stops or crashes during a turn, the turn goes on where it was as soon as Noesis runs again, with nothing done twice. The session shows a short line, "Continued after a restart", at that place. An action that waited for the user's approval is shown again. A command that was cut in the middle is not run again: the model is told that it was cut and checks what it changed. Escape ends a turn for good. A turn that cannot go on exactly as it was, for example because an update changed a tool, ends there, and the session says why.
+
 The visible user and assistant messages from a failed or aborted turn remain in later context and are labelled as unfinished. They are not queued again or retried automatically. A later request such as "keep going" can therefore refer to the same current-session history the user sees.
 
 If the user submits a prompt while a turn or a session command is still running, Noesis queues it and delivers it in order. Commands that change the session run one at a time, so later prompts always reach the resulting session.

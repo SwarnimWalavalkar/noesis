@@ -33,6 +33,12 @@ export interface ServerStatus {
   readonly secrets?: SecretsProtection;
 }
 
+/** What a server says when it is told to stop, once nothing more keeps it. One that is older says less. */
+export interface ServerStopping extends ServerStatus {
+  /** How many turns go on when it starts again. */
+  readonly continues?: number;
+}
+
 /** What protects the credential files of a home, in words for the user. */
 export interface SecretsProtection {
   readonly sentence: string;

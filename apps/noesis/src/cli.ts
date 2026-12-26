@@ -278,6 +278,8 @@ async function serverAgentOptions(input: CliInput): Promise<readonly string[]> {
   const { agent } = await resolveNoesisConfig({ home: input.home, cli: input.overrides });
   return ["--provider", agent.provider, "--model", agent.model, "--thinking-level", agent.thinkingLevel];
 }
+/** How long quitting with --standalone lets a turn finish its step. */
+const QUIT_TIMEOUT_MS = 5_000;
 /** Finds the runtime this program uses: a server elsewhere, the one of this home, or its own. */
 async function openPort(input: CliInput, notes: ClientNotes): Promise<OpenedPort> {
   if (input.server !== undefined)
@@ -306,7 +308,14 @@ async function openPort(input: CliInput, notes: ClientNotes): Promise<OpenedPort
     if (standalone) {
       // Triggers belong to a program that stays. One that prints an answer would end them with itself.
       const host = await createApplicationHost(config, { triggers: { fire: input.command === "tui" } });
-      return { port: host, close: host.shutdown, attached: false };
+      let closing: Promise<unknown> | undefined;
+      const close = async (): Promise<void> => {
+        // A turn that runs goes on the next time this home is opened. `noesis run` has nothing to wait for.
+        closing ??= input.command === "tui" ? host.drain({ timeoutMs: QUIT_TIMEOUT_MS }) : Promise.resolve();
+        await closing;
+        await host.shutdown();
+      };
+      return { port: host, close, attached: false };
     }
     server = await startHomeServer(input.home, await serverAgentOptions(input));
   }

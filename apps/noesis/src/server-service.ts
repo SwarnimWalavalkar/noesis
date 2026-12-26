@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { HOME_IN_USE_EXIT_CODE, prepareServerLog, serverLogPath } from "./serve.ts";
+import { HOME_IN_USE_EXIT_CODE, STOP_TIMEOUT_MS, prepareServerLog, serverLogPath } from "./serve.ts";
 
 /** The server as macOS or Linux starts it when the user logs in, and again when it dies. */
 export interface ServiceDefinition {
@@ -76,6 +76,8 @@ ${program.map((argument) => `    ${text(argument)}`).join("\n")}
   </dict>
   <key>ThrottleInterval</key>
   <integer>30</integer>
+  <key>ExitTimeOut</key>
+  <integer>${String(STOP_TIMEOUT_MS / 1000)}</integer>
   <key>StandardOutPath</key>
   ${text(log)}
   <key>StandardErrorPath</key>
@@ -100,6 +102,7 @@ Environment=${quoted(`PATH=${path}`).replaceAll("$$", "$")}
 WorkingDirectory=${home.replaceAll("%", "%%")}
 Restart=on-failure
 RestartSec=10
+TimeoutStopSec=${String(STOP_TIMEOUT_MS / 1000)}
 RestartPreventExitStatus=${String(HOME_IN_USE_EXIT_CODE)}
 StandardOutput=append:${log.replaceAll("%", "%%")}
 StandardError=append:${log.replaceAll("%", "%%")}

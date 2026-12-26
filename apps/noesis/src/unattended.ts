@@ -480,12 +480,12 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
         .finish(),
     );
   };
-  /** A process that died left items marked as running. Those that had begun are over. */
-  const recover = async (): Promise<void> => {
+  /** A process that ended left items marked as running. Those whose turn does not go on are over. */
+  const recover = async (goesOn: ReadonlySet<string>): Promise<void> => {
     for (const { intentId, sessionId, status } of await records.listOpenItems()) {
       await options.inspect(sessionId);
       if (state.paused) await takeBack(sessionId, intentId, PAUSED);
-      if (status === "pending") continue;
+      if (status === "pending" || goesOn.has(sessionId)) continue;
       if ((await records.listOpenItems()).some((item) => item.intentId === intentId)) continue;
       await reportStopped(intentId, sessionId);
     }
@@ -905,9 +905,15 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
         return () => void listeners.delete(listener);
       },
     } satisfies Partial<NoesisClientPort>),
+    /** A turn from before a restart goes on, in the place it had. Call it before `start`. */
+    continueTurn: (sessionId: string, triggerIntentId: string | undefined): void => {
+      unattended.set(sessionId, triggerIntentId === undefined ? undefined : triggerOf(triggerIntentId));
+      running.add(sessionId);
+    },
     /** Starts firing. Without it, triggers can be seen and changed and none runs. */
     start: async (): Promise<void> => {
-      await serialize(recover);
+      const goesOn = new Set(running);
+      await serialize(async () => await recover(goesOn));
       checkedAt = options.now();
       const next = (): void => {
         timer = setTimeout(() => {
@@ -921,10 +927,19 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
       };
       next();
     },
-    /** Call it before the turns are stopped, while it still shows which ones run. */
-    stop: async (): Promise<void> => {
+    /** Fires no trigger, takes no webhook, and starts no turn from now on. The turns that run go on. */
+    rest: (): void => {
       closed = true;
       clearTimeout(timer);
+    },
+    /**
+     * Call it before the turns are stopped, while it still shows which ones run. When they go on at the
+     * next start, nothing is reported now.
+     */
+    stop: async ({ turnsGoOn }: { readonly turnsGoOn: boolean }): Promise<void> => {
+      closed = true;
+      clearTimeout(timer);
+      if (turnsGoOn) return await last;
       for (const { intentId, sessionId, status } of await records.listOpenItems())
         if (status === "dispatching") await reportStopped(intentId, sessionId);
       await last;
@@ -934,6 +949,7 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
       sessionId: string,
       intentId: string,
       origin: TurnInputOrigin | undefined,
+      continued: boolean,
     ): Promise<boolean> => {
       if (!origin) {
         unattended.delete(sessionId);
@@ -944,6 +960,7 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
       if (origin.kind === "trigger") unattended.set(sessionId, triggerOf(intentId));
       else if (!unattended.has(sessionId)) unattended.set(sessionId, undefined);
       if (!state.paused) return true;
+      if (continued) return false;
       // The pause came just before. The queue takes the item back.
       await records.settleDelivery(intentId, "skipped");
       await records.recordTakenBack({ intentId, at: timestamp(), reason: PAUSED });

@@ -48,14 +48,15 @@ One prompt without the terminal interface:
   It exits with 0 when the turn completed, 1 when it failed and 130 when it was interrupted.
 
 The latest session is ordered by last activity, then full trail ID ascending on ties.
-A session still marked running is not recovered or resumed automatically.
+A turn that was cut off when Noesis stopped goes on when it starts again.
 Both take the options of \`noesis help agent\` and --server of \`noesis help devices\`.`,
   server: `Server:
   noesis and noesis run start a server in the background when none runs for this home, and use it.
   It serves every project, and its sessions and triggers go on when a terminal closes.
 
   noesis server start          Start it, if it does not run
-  noesis server stop           Stop it. Running turns are aborted
+  noesis server stop           Stop it once running turns finished their step, after at most 30 seconds.
+                               They go on when it starts again. --now does not wait
   noesis server restart        Stop it and start it again, with the listeners it was started with
   noesis server status         Show what it does now. --json prints the same as data
   noesis server logs           Print the end of its log. -n LINES prints more, -f goes on with it

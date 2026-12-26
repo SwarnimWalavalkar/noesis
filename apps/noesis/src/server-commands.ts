@@ -151,13 +151,18 @@ async function readFacts(home: string): Promise<ServerFacts | undefined> {
   }
 }
 
-/** Said before turns are lost, and only then. */
-async function announceAborts(home: string): Promise<void> {
+/** Stops the server when one runs, and says what it waits for and what goes on later. */
+async function stopHomeServer(home: string, now: boolean): Promise<boolean> {
   const turns = (await readFacts(home))?.state?.running ?? [];
-  if (turns.length > 0)
+  if (turns.length > 0 && !now)
     console.log(
-      `${counted(turns.length, "turn is", "turns are")} running and will be aborted: ${turns.map(({ title }) => `“${title}”`).join(", ")}`,
+      `${counted(turns.length, "turn is", "turns are")} running: ${turns.map(({ title }) => `“${title}”`).join(", ")}. Waiting up to 30 seconds for each to finish its step. \`noesis server stop --now\` in another terminal skips the wait.`,
     );
+  const stopped = await stopServer(home, now);
+  const continues = stopped?.continues ?? 0;
+  if (continues > 0)
+    console.log(`${counted(continues, "turn goes", "turns go")} on when the server starts again.`);
+  return stopped !== undefined;
 }
 
 /** What was asked for now wins over what the running server was started with, for each listener. */
@@ -316,15 +321,13 @@ export async function runServerCommand(input: CliInput, tools: ServerCommandTool
     await installedStart(home, listeners);
     await tools.agentOptions();
     if (running) {
-      await announceAborts(home);
-      await stopServer(home);
+      await stopHomeServer(home, input.now);
       console.log("Stopped the server. Starting it again.\n");
     } else console.log("No server was running. Starting one.\n");
     return await start(listeners);
   }
   if (subcommand === "stop") {
-    await announceAborts(home);
-    const stopped = await stopServer(home);
+    const stopped = await stopHomeServer(home, input.now);
     const installed = await createServerService(home).isInstalled();
     console.log(
       !stopped
@@ -341,8 +344,7 @@ export async function runServerCommand(input: CliInput, tools: ServerCommandTool
     const service = createServerService(home);
     if (await service.isCurrent()) console.log("The server is already installed.\n");
     else {
-      await announceAborts(home);
-      await stopServer(home);
+      await stopHomeServer(home, false);
       (await startServer(home, [], { start: service.install })).close();
       console.log(
         [
@@ -359,7 +361,8 @@ export async function runServerCommand(input: CliInput, tools: ServerCommandTool
   }
   if (subcommand === "uninstall") {
     const service = createServerService(home);
-    if (await service.isInstalled()) await announceAborts(home);
+    // Before the system stops it, so that what it says about its turns is seen here.
+    if (await service.isInstalled()) await stopHomeServer(home, false);
     console.log(
       (await service.uninstall())
         ? "Uninstalled the server and stopped it. `noesis` and `noesis server start` start one when you need it."

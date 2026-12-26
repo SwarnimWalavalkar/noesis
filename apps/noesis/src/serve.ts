@@ -13,6 +13,7 @@ import type {
   ServerSecretsReply,
   ServerSecretsRequest,
   ServerStatus,
+  ServerStopping,
 } from "@noesis/protocol";
 import { protectionOf, sealCredentialFiles } from "./credential-files.ts";
 import { createApplicationHost } from "./host.ts";
@@ -29,7 +30,10 @@ export const HOME_IN_USE_EXIT_CODE = 75;
 const START_TIMEOUT_MS = 30_000;
 /** How long a process that has the home may take to answer on its socket. */
 const OWNER_TIMEOUT_MS = 10_000;
-const STOP_TIMEOUT_MS = 30_000;
+/** How long a server that stops lets its turns get to where they can stop without losing anything. */
+const DRAIN_TIMEOUT_MS = 30_000;
+/** What the system waits before it kills a server it stops, so it is longer than the server's own wait. */
+export const STOP_TIMEOUT_MS = 60_000;
 const POLL_MS = 50;
 /** These are choices of one terminal, so they are not the server's. */
 const TERMINAL_ONLY_ENVIRONMENT = [
@@ -81,16 +85,19 @@ const isRunning = (pid: number): boolean => {
   }
 };
 
-/** Stops the server of this home and waits until its process ended. Resolves to false when none runs. */
-export async function stopServer(home: string): Promise<boolean> {
-  const stopping = serversAreSupported ? await requestServerStop(serverSocketPath(home)) : undefined;
-  if (!stopping) return false;
+/**
+ * Stops the server of this home and waits until its process ended. Resolves to undefined when none runs.
+ * `now` does not let running turns finish their step first.
+ */
+export async function stopServer(home: string, now = false): Promise<ServerStopping | undefined> {
+  const stopping = serversAreSupported ? await requestServerStop(serverSocketPath(home), { now }) : undefined;
+  if (!stopping) return undefined;
   for (const deadline = Date.now() + STOP_TIMEOUT_MS; isRunning(stopping.pid); await delay(POLL_MS))
     if (Date.now() > deadline)
       throw new Error(
         `The Noesis server (process ${String(stopping.pid)}) is still finishing its work. See ${serverLogPath(home)}.`,
       );
-  return true;
+  return stopping;
 }
 
 /**
@@ -188,8 +195,8 @@ export const listenerOptions = ({
 ];
 
 /**
- * Runs the host without a TUI until it is told to stop. A second signal ends the process at once. The
- * configured listeners are used where `options` names no other, and `off` there leaves one out.
+ * Runs the host without a TUI until it is told to stop. It then lets every turn finish its step, and a
+ * second signal ends that wait. One more ends the process at once. The configured listeners are used where `options` names no other, and `off` there leaves one out.
  */
 export async function serve(config: ResolvedNoesisConfig, options: ServerListeners): Promise<void> {
   if (!serversAreSupported) throw new Error("noesis serve needs Unix sockets and can't run on Windows.");
@@ -210,8 +217,22 @@ export async function serve(config: ResolvedNoesisConfig, options: ServerListene
     return;
   }
   const stopped = Promise.withResolvers<string>();
-  process.once("SIGINT", stopped.resolve);
-  process.once("SIGTERM", stopped.resolve);
+  const hurry = new AbortController();
+  /** Once nothing keeps the server any more, how many turns go on at the next start. */
+  const drained = Promise.withResolvers<number>();
+  let phase: "serving" | "waiting" | "stopping" = "serving";
+  const onSignal = (signal: NodeJS.Signals): void => {
+    if (phase === "waiting" && !hurry.signal.aborted) hurry.abort();
+    else if (phase !== "serving") {
+      process.off("SIGINT", onSignal);
+      process.off("SIGTERM", onSignal);
+      process.kill(process.pid, signal);
+    }
+    stopped.resolve(signal);
+  };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+  const ready = Promise.withResolvers<void>();
   const log = await openServerLog(home);
   // The key is read once, here, and held. A server that cannot read it still starts, so that the user
   // can reach it, and every read of a credential says why it fails and asks the provider again. A home
@@ -229,7 +250,7 @@ export async function serve(config: ResolvedNoesisConfig, options: ServerListene
   let current: ServerProcess | undefined;
   try {
     // The host takes ownership of the home first, so from here on no other server can be live.
-    host = await createApplicationHost(config, { server: () => current });
+    host = await createApplicationHost(config, { server: () => current, ready: ready.promise });
   } catch (cause) {
     if (!(cause instanceof Error && "code" in cause && cause.code === "home-in-use")) throw cause;
     process.exitCode = HOME_IN_USE_EXIT_CODE;
@@ -263,11 +284,16 @@ export async function serve(config: ResolvedNoesisConfig, options: ServerListene
     servers.push(
       await listenForClients(host, socketPath, log, {
         status: () => ({ ...status, secrets: protection() }),
-        stop: () => stopped.resolve("request"),
+        stop: async ({ now }) => {
+          if (now) hurry.abort();
+          stopped.resolve("request");
+          return await drained.promise;
+        },
         secrets: async (request) => await answerSecrets(home, request),
       }),
     );
     log("Serving");
+    ready.resolve();
     console.log(
       [
         `Noesis is serving ${home}`,
@@ -281,6 +307,29 @@ export async function serve(config: ResolvedNoesisConfig, options: ServerListene
       ].join("\n"),
     );
     log(`Stopping on ${await stopped.promise}`);
+    phase = "waiting";
+    // Its senders try again later. Clients stay, to see how the turns get on and to stop the wait.
+    webhooks?.stopAccepting();
+    const say = (line: string): void => {
+      log(line);
+      console.log(line);
+    };
+    const continues = await host.drain({
+      timeoutMs: DRAIN_TIMEOUT_MS,
+      signal: hurry.signal,
+      onWaiting: (titles) => {
+        say(
+          `Waiting up to ${String(DRAIN_TIMEOUT_MS / 1000)} seconds until a step ends in: ${titles.join(", ")}`,
+        );
+        console.log("Press Ctrl+C again to stop now.");
+      },
+    });
+    phase = "stopping";
+    if (continues > 0)
+      say(
+        `${continues === 1 ? "1 turn goes" : `${String(continues)} turns go`} on when Noesis starts again.`,
+      );
+    drained.resolve(continues);
     for (const server of servers) server.stopAccepting();
     await host.shutdown();
     await Promise.all(servers.map(async (server) => await server.close()));

@@ -22,6 +22,7 @@ export function tuiActionForAgentEvent(
   at = Date.now(),
 ): NoesisTuiAction | undefined {
   if (event.type === "notice") return { type: "system-message", text: safeTerminalText(event.text) };
+  if (event.type === "resumed") return { type: "system-message", text: "Continued after a restart" };
   if (event.type === "tool-start") {
     const identity = actionIdentityForView(event);
     return {

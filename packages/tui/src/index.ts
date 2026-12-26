@@ -31,7 +31,7 @@ import { createComposer, createComposerSlot } from "./composer.ts";
 import { createAttachmentPreview } from "./attachment-preview.ts";
 import { readAttachmentPath, readClipboardAttachment } from "./attachment-input.ts";
 import { learningDiagnosticNotice, reconcileSettledTurnPresentation } from "./learning-presentation.ts";
-import { boundedInspectorText, TUI_TIMINGS, type ShutdownSettlement } from "./lifecycle-utils.ts";
+import { boundedInspectorText, TUI_TIMINGS } from "./lifecycle-utils.ts";
 import { createTuiInspectorOrchestration } from "./inspector-orchestration.ts";
 import { createContextInspector } from "./context-inspector.ts";
 import { createTuiLearningOrchestration } from "./learning.ts";
@@ -319,18 +319,8 @@ export async function startNoesisTui(
   };
   const shutdown = (): Promise<void> => {
     if (shutdownPromise) return shutdownPromise;
-    const visibleTurnId = view.state.interaction.active?.turnId;
     const trailId = view.state.trailId;
     const exclusiveCommand = exclusiveCommands?.activeWork();
-    const abortAndSettle =
-      !options.attached && trailId && view.state.interaction.phase !== "idle"
-        ? Promise.resolve()
-            .then(async () => await runtime.interact(trailId, stopVisibleInteraction(visibleTurnId)))
-            .then<ShutdownSettlement, ShutdownSettlement>(
-              () => ({ status: "settled" }),
-              (cause: unknown) => ({ status: "rejected", error: cause }),
-            )
-        : undefined;
     shutdownPromise = (async () => {
       phase = "stopped";
       turnGeneration += 1;
@@ -367,19 +357,6 @@ export async function startNoesisTui(
         await attemptCleanup(() => mcp.dispose());
         streamDeltas.clear();
         reasoningDeltas.clear();
-        if (abortAndSettle) {
-          let graceTimer: NodeJS.Timeout | undefined;
-          const settlement = await Promise.race<ShutdownSettlement>([
-            abortAndSettle,
-            new Promise<ShutdownSettlement>((resolve) => {
-              graceTimer = setTimeout(() => resolve({ status: "timed-out" }), TUI_TIMINGS.shutdownGraceMs);
-              graceTimer.unref();
-            }),
-          ]);
-          if (graceTimer) clearTimeout(graceTimer);
-          if (settlement.status === "rejected") shutdownFailures.push(settlement.error);
-          if (settlement.status === "timed-out") void abortAndSettle;
-        }
         // An attached server finishes the command by itself and goes on with the queue after it.
         if (exclusiveCommand && !options.attached) await attemptCleanup(() => exclusiveCommand);
         if (shutdownFailures.length === 0 && trailId) await discardEmptySession(trailId);

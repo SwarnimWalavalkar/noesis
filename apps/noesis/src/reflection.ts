@@ -126,6 +126,10 @@ const DigestTurnSchema = z.strictObject({
     .strictObject({ failedCalls: z.number(), calls: z.number(), messages: z.number() })
     .exactOptional(),
 });
+/** The recorded result of an `execute` call, as its model got it. */
+const ExecuteResultSchema = z.looseObject({
+  content: z.array(z.looseObject({ type: z.literal("text"), text: z.string() })),
+});
 type DigestTurn = z.infer<typeof DigestTurnSchema>;
 
 const DigestSchema = z.strictObject({
@@ -290,6 +294,12 @@ export function createReflection(options: ReflectionOptions) {
     const pass = { given: new Map<string, string>(), shown: new Set<string>(), waiting };
     passes.set(sessionId, pass);
     return pass;
+  };
+
+  const markShown = (sessionId: string, text: string): void => {
+    const pass = passes.get(sessionId);
+    for (const [turnId, json] of pass?.given ?? [])
+      if (text.includes(json) || text.includes(JSON.stringify(json).slice(1, -1))) pass?.shown.add(turnId);
   };
 
   const windowOf = async (trail: ReflectionTrail): Promise<Window> => {
@@ -690,10 +700,24 @@ export function createReflection(options: ReflectionOptions) {
      * The model of a pass got this text in full. The turns in there were shown, as values or as printed
      * JSON. One of which it took only a part was not.
      */
-    shownInFull: (sessionId: string, text: string): void => {
-      const pass = passes.get(sessionId);
-      for (const [turnId, json] of pass?.given ?? [])
-        if (text.includes(json) || text.includes(JSON.stringify(json).slice(1, -1))) pass?.shown.add(turnId);
+    shownInFull: markShown,
+    /** Learns again from the records what the pass was given and shown, when its turn goes on after a restart. */
+    restore: async (sessionId: string, turnId: string): Promise<void> => {
+      const pass = begin(sessionId, 0);
+      const calls = await toolCalls.listForTurn(sessionId, turnId);
+      for (const call of calls) {
+        if (call.toolName !== "reflection.digest" || call.status !== "completed") continue;
+        const { output } = z.looseObject({ output: DigestSchema }).parse(call.response);
+        for (const { sessions: conversations } of output.projects)
+          for (const { before, turns } of conversations)
+            for (const turn of [...(before ? [before] : []), ...turns])
+              pass.given.set(turn.turnId, JSON.stringify(turn));
+      }
+      for (const call of calls) {
+        const shown = ExecuteResultSchema.safeParse(call.response);
+        if (call.toolName !== "execute" || call.status !== "completed" || !shown.success) continue;
+        for (const { text } of shown.data.content) markShown(sessionId, text);
+      }
     },
     /**
      * Ends a pass. Only one that completed moves the cursor, and only to the last turn before the first

@@ -24,11 +24,15 @@ import {
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, realpath, stat } from "node:fs/promises";
 import { resolveAttachmentHistory } from "./attachment-history.ts";
+import { readInterruptedExecution } from "./interrupted-execution.ts";
 import { isAbsolute, join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import type {
   AgentMessage,
   AgentActionEvent,
   AgentAddress,
+  AgentRunJournal,
+  AgentRunResume,
   AgentRuntimeEvent,
   AgentUsage,
   FrozenSubAgentPlan,
@@ -38,6 +42,8 @@ import type {
   WorkflowProgramManifest as WorkflowManifest,
 } from "@noesis/agent-types";
 import {
+  agentRunNotResumable,
+  isAgentRunNotResumable,
   ProgramManifestSchema,
   ProgramPromotionSchema,
   ProgramWorkflowPhaseSchema as WorkflowPhaseSchema,
@@ -183,6 +189,7 @@ import {
   type SessionRecord,
   type SubAgentRecord,
   type SubAgentTaskRecord,
+  type ToolCallRecord,
   turnStartedBy,
   type WorkflowRunRecord,
 } from "@noesis/workspace";
@@ -258,6 +265,9 @@ import type { ApplicationMcpIntegration } from "./mcp-integration.ts";
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf8", { fatal: true });
 const SHUTDOWN_GRACE_MS = 250;
+/** How often one turn may go on after Noesis stopped. A turn that itself ends the process must not do it forever. */
+const MAX_RESUMES = 3;
+const DRAIN_CHECK_MS = 50;
 const LATE_REFLECTION_REFRESH_MS = 5000;
 const BASE_SYSTEM_PROMPT = [
   "You are Noesis, a thinking-and-creation partner.",
@@ -476,6 +486,17 @@ export interface ApplicationRuntime extends NoesisClientPort {
     readonly runTurn: (trailId: string, input: string, options?: RunTurnOptions) => Promise<TurnResult>;
     readonly turnPlans: Pick<ProtectedWorkspaceRuntime["turnPlans"], "get">;
   };
+  /**
+   * Starts nothing new and waits until every turn that runs is over or can stop without losing anything,
+   * at most `timeoutMs` or until `signal` aborts. Call `shutdown` after it. Resolves to how many turns go
+   * on at the next start. `onWaiting` hears what it waits for when that is something.
+   */
+  readonly drain: (options: {
+    readonly timeoutMs: number;
+    readonly signal?: AbortSignal;
+    readonly onWaiting?: (titles: readonly string[]) => void;
+  }) => Promise<number>;
+  /** Stops at once. Turns that still run go on at the next start. */
   readonly shutdown: () => Promise<void>;
 }
 /** What only one project has. Everything else in the runtime is shared by all of them. */
@@ -530,6 +551,8 @@ export interface ApplicationRuntimeCompositionOptions {
   };
   /** What this process is as a server, once it is one. */
   readonly server?: () => ServerProcess | undefined;
+  /** Turns from before a restart go on when this resolves. Without it they do at once. */
+  readonly ready?: Promise<void>;
   /** Closes what the projects share, once every project is closed. */
   readonly closeSharedServices?: () => Promise<void>;
 }
@@ -1296,6 +1319,8 @@ export async function createApplicationRuntimeComposition(
     }
   >();
   const directActionTimelines = new Map<string, number>();
+  /** The turns that go on after a restart, with the calls that the process before recorded for each. */
+  const continuedTurns = new Map<string, ReadonlyMap<string, ToolCallRecord>>();
   const adapterOwnedNestedActionIds = new Set<string>();
   const topLevelAgentActionIds = new Set<string>();
   const recordToolInvocation = async (record: ToolInvocationRecord): Promise<void> => {
@@ -1311,8 +1336,15 @@ export async function createApplicationRuntimeComposition(
       (record.turnId === undefined &&
         directTaskId !== undefined &&
         record.callId.startsWith(`${directTaskId}:direct:`));
-    const directTimelineSequence = directInvocation ? directActionTimelines.get(record.callId) : undefined;
     await binding?.parentReady;
+    // A call that is made again after a restart keeps the row it has.
+    const earlier =
+      record.turnId !== undefined && continuedTurns.has(record.turnId)
+        ? await workspace.operational.toolCalls.get(record.callId)
+        : undefined;
+    const directTimelineSequence = directInvocation
+      ? (earlier?.timelineSequence ?? directActionTimelines.get(record.callId))
+      : undefined;
     // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
     await workspace.operational.toolCalls.put(
       createConditionalObject({
@@ -1352,7 +1384,7 @@ export async function createApplicationRuntimeComposition(
         .add({
           status: record.status,
           sensitivity: "normal",
-          createdAt: record.occurredAt,
+          createdAt: earlier?.createdAt ?? record.occurredAt,
         } as const)
         .addOptional(record.completedAt ? { completedAt: record.completedAt } : undefined)
         .addOptional(
@@ -1404,6 +1436,11 @@ export async function createApplicationRuntimeComposition(
     if (event.recordedByBroker || (event.parentActionId && !adapterOwnedNestedActionIds.has(event.actionId)))
       return;
     const occurredAt = new Date().toISOString();
+    if (continuedTurns.has(turnId)) {
+      const earlier = await workspace.operational.toolCalls.get(event.actionId);
+      if (earlier && (event.type === "tool-start" || !["requested", "running"].includes(earlier.status)))
+        return;
+    }
     if (event.type === "tool-start") {
       const binding = nestedActionBindings.get(event.actionId);
       await binding?.parentReady;
@@ -1617,6 +1654,7 @@ export async function createApplicationRuntimeComposition(
     const isDryRun = originTrail.trigger?.dryRun !== undefined && startedBy !== "user";
     const reflects = isPassTurn || isDryRun;
     const isPass = reflects && !plan.subAgentActor;
+    const callsBefore = plan.subAgentActor ? undefined : continuedTurns.get(plan.turnId);
     /** The turn's frozen catalog, once it is built below. Every action is reviewed after that. */
     let reviewedTools: readonly ReviewedTool[] = [];
     const reviewAction = reviewActions(
@@ -1630,6 +1668,7 @@ export async function createApplicationRuntimeComposition(
               }
             : undefined,
         )
+        .addOptional(callsBefore ? { continued: true } : undefined)
         .finish(),
     );
     const review = isDryRun ? reviewForDryRun(reviewAction) : reviewAction;
@@ -1693,6 +1732,12 @@ export async function createApplicationRuntimeComposition(
       turnPrograms.loadFolder(programs);
       return programs;
     };
+    // What the turn loaded before a restart stays loaded.
+    for (const call of callsBefore?.values() ?? []) {
+      if (call.toolName !== "skills.load" || call.status !== "completed") continue;
+      const loaded = z.object({ input: z.object({ name: z.string() }) }).safeParse(call.request);
+      if (loaded.success) await loadSkillFolder(loaded.data.input.name).catch(() => undefined);
+    }
     /** Finds one exact revision among the Programs this turn can reach, including loaded folders. */
     const visibleRevision = <Program extends StoredScriptProgram | StoredWorkflowProgram>(
       programs: readonly Program[],
@@ -4169,6 +4214,13 @@ export async function createApplicationRuntimeComposition(
         if (!runRecordedCode) throw new Error("Codemode runtime is not initialized");
         // The source is trusted Node.js code, so what it does by itself never reaches the Broker.
         const callId = identity?.logicalExecutionId ?? randomUUID();
+        const finished = callsBefore?.has(callId)
+          ? await readInterruptedExecution(workspace, plan.sessionId, plan.turnId, callId)
+          : undefined;
+        if (finished) {
+          emit({ type: "started", executionId: finished.executionId });
+          return finished;
+        }
         const decision = await review({
           tool: "execute",
           input: { source },
@@ -5667,28 +5719,553 @@ export async function createApplicationRuntimeComposition(
     });
     await running;
   };
-  const executeTurn = async (
-    trailId: string,
-    input: string,
+  /** Whether this process continues turns that were cut off, so that it also keeps what that needs. */
+  const turnsGoOn = options.triggers?.fire !== false;
+  interface TurnInput {
+    readonly trailId: string;
+    readonly turnId: string;
+    readonly input: string;
+    readonly sourceIntentId?: string;
+    readonly attachments: readonly ComposerAttachment[];
+    readonly inputOrigin?: TurnSettlementRequest["inputOrigin"];
+  }
+  interface TurnInteractionControl {
+    readonly onReady: () => void;
+    readonly isInterruptRequested: () => boolean;
+  }
+  /** What a turn needs to go on after a restart. */
+  interface TurnContinuation {
+    readonly startedAt: string;
+    readonly resume: AgentRunResume;
+    /** Set when the process ended while the turn settled. Then nothing runs again. */
+    readonly outcome?: OutcomeRecord;
+    /** Why the turn ends now, when it was cut off too often. */
+    readonly exhausted?: string;
+    /** Shows clients what the turn did before. They follow a running turn from its start. */
+    readonly showEarlier: () => void;
+  }
+  const runJournal = (turnId: string): AgentRunJournal => ({
+    open: async (header, writes) =>
+      await workspace.operational.runJournals.open({
+        runId: turnId,
+        header,
+        writes,
+        writtenAt: new Date().toISOString(),
+      }),
+    append: async (writes) =>
+      await workspace.operational.runJournals.append({
+        runId: turnId,
+        writes,
+        writtenAt: new Date().toISOString(),
+      }),
+    discard: async () => await workspace.operational.runJournals.delete(turnId),
+  });
+  const turnRecords = async (sessionId: string, turnId: string) => {
+    const messages = (await workspace.operational.messages.listForSession(sessionId)).filter(
+      (message) => message.metadata["turnId"] === turnId,
+    );
+    const calls = await workspace.operational.toolCalls.listForTurn(sessionId, turnId);
+    const nextTimelineSequence =
+      Math.max(0, ...[...messages, ...calls].map(({ timelineSequence }) => timelineSequence ?? 0)) + 1;
+    return { messages, calls, nextTimelineSequence };
+  };
+  /** Records a line of Noesis itself in a turn, for the user. The model does not get it. */
+  const noteInTurn = async (
+    sessionId: string,
     turnId: string,
-    runOptions?: RunTurnOptions,
-    sourceIntentId?: string,
-    interactionControl?: {
-      readonly onReady: () => void;
-      readonly isInterruptRequested: () => boolean;
-    },
-    attachments: readonly ComposerAttachment[] = [],
-    inputOrigin?: TurnSettlementRequest["inputOrigin"],
+    text: string,
+    timelineSequence: number,
+    createdAt = new Date().toISOString(),
+  ): Promise<void> => {
+    await workspace.operational.messages.put({
+      messageId: `${turnId}:notice:${String(timelineSequence)}`,
+      sessionId,
+      role: "system",
+      content: text,
+      sensitivity: "normal",
+      createdAt,
+      metadata: Object.freeze({ turnId, presentation: "notice" }),
+      timelineSequence,
+    });
+  };
+  const whileRunning = async (
+    running: TrailState,
+    turnId: string,
+    run: () => Promise<TurnResult>,
   ): Promise<TurnResult> => {
+    const { trailId } = running;
+    try {
+      return await run();
+    } catch (error) {
+      // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
+      await serializedTrailWrite(trailId, () =>
+        Object.freeze({ ...running, ...sessionSettings(trailId), status: "failed" as const }),
+      );
+      throw error;
+    } finally {
+      if (reminderReadyTurns.get(trailId) === turnId) reminderReadyTurns.delete(trailId);
+      await refreshMessageCount(trailId);
+    }
+  };
+  /** Runs a turn whose plan is frozen, or goes on with one, and settles it. */
+  const runPlannedTurn = async (
+    running: TrailState,
+    plan: FrozenTurnPlan,
+    { trailId, turnId, input, sourceIntentId, attachments, inputOrigin }: TurnInput,
+    contextTokenBudget: number,
+    attachmentText: (notice: string) => string,
+    runOptions?: RunTurnOptions,
+    interactionControl?: TurnInteractionControl,
+    continued?: TurnContinuation,
+  ): Promise<TurnResult> => {
+    const project = projectOf(running);
+    const { settlement } = contextOf(project);
+    const { skills } = await openProject(project);
+    // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
+    const contextFragments: ContextFragment[] = [
+      Object.freeze({
+        id: `${turnId}:system`,
+        kind: "system" as const,
+        content: plan.renderedSystemPrompt,
+        provenance: Object.freeze([plan.planId]),
+        priority: 100,
+      }),
+      ...(plan.contextCheckpoint
+        ? [
+            Object.freeze({
+              id: `${turnId}:checkpoint`,
+              kind: "trail" as const,
+              content: plan.contextCheckpoint.summary,
+              provenance: Object.freeze(
+                plan.contextCheckpoint.notes?.map((note) => note.checkpointId) ?? [
+                  plan.contextCheckpoint.checkpointId,
+                ],
+              ),
+              priority: 80,
+            }),
+          ]
+        : []),
+      ...(plan.conversationHistory ?? []).map((message, index) =>
+        Object.freeze({
+          id: `${turnId}:history:${index}`,
+          kind: "trail" as const,
+          content: `${message.role === "user" ? "User" : "Assistant"}: ${message.content}`,
+          provenance: Object.freeze([message.messageId]),
+          priority: 70,
+        }),
+      ),
+      Object.freeze({
+        id: `${turnId}:input`,
+        kind: "user" as const,
+        content: input,
+        provenance: Object.freeze(["foreground"]),
+        priority: 90,
+      }),
+    ];
+    // Each selected Capability is labeled with the position of its frozen revision in the
+    // Capability's immutable lineage, so a later binding change cannot relabel this turn.
+    const usedCapabilities: Readonly<Record<string, number>> = Object.freeze(
+      Object.fromEntries(
+        await Promise.all(
+          plan.selectedCapabilities.map(async (selection) => {
+            const lineage = await workspace.capabilities.listRevisions(selection.capabilityId);
+            const position = lineage.findIndex(
+              (entry) => entry.revision.capabilityRevisionId === selection.revision.capabilityRevisionId,
+            );
+            if (position < 0)
+              throw new Error(
+                `Capability revision ${selection.revision.capabilityRevisionId} is missing from its lineage`,
+              );
+            return [selection.capabilityId, position + 1] as const;
+          }),
+        ),
+      ),
+    );
+    const context = compileContext(contextFragments, usedCapabilities, {
+      maxTokens: contextTokenBudget,
+      maxFragmentTokens: Math.max(1, Math.floor(contextTokenBudget / 2)),
+    });
+    try {
+      // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
+      const settledTurn = await settlement.run(
+        createConditionalObject({
+          sessionId: trailId,
+          turnId,
+          input,
+        } as const)
+          .addOptional(sourceIntentId ? { sourceIntentId } : undefined)
+          .addOptional(inputOrigin ? { inputOrigin } : undefined)
+          .addOptional(attachments.length > 0 ? { attachments } : undefined)
+          .add({
+            occurredAt: continued?.startedAt ?? new Date().toISOString(),
+            plan,
+            continued: continued !== undefined,
+            execute: async () => {
+              if (continued?.outcome) {
+                const { status, summary, metadata } = continued.outcome;
+                if (status === "failed" && metadata["aborted"] !== true) throw new Error(summary);
+                const aborted = metadata["aborted"] === true;
+                return Object.freeze({
+                  outcome: aborted ? ("aborted" as const) : ("completed" as const),
+                  output: aborted ? "" : summary,
+                  context,
+                  usedCapabilities,
+                  frozenTurnPlan: plan,
+                });
+              }
+              if (continued?.exhausted !== undefined) throw new Error(continued.exhausted);
+              if (skills) pinnedLibraries.set(plan.planId, skills);
+              await skills?.pinSnapshot(
+                plan.planId,
+                undefined,
+                async (snapshot): Promise<PiSkillSnapshot> => {
+                  if (continued) return snapshot;
+                  const invocation = resolvePiSkillInvocation(input, snapshot.skills);
+                  if (!invocation) return snapshot;
+                  const invokedSkill = snapshot.skills.find((skill) => skill.name === invocation.name);
+                  if (!invokedSkill)
+                    throw new Error(`Invoked skill ${invocation.name} is missing from its admitted snapshot`);
+                  const invoked = plan.selectedCapabilities.find(
+                    ({ capabilityId, name }) =>
+                      learnedCapabilitySkillName(capabilityId, name) === invokedSkill.name,
+                  );
+                  if (invoked)
+                    await workspace.capabilities.recordLoads({
+                      turnId,
+                      capabilityRevisionIds: [invoked.revision.capabilityRevisionId],
+                      loadedAt: new Date().toISOString(),
+                    });
+                  // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
+                  const revision = await workspace.evidence.appendEvidence({
+                    workingPath: `skill-invocations/${plan.planId}/${invokedSkill.contentDigest}.md`,
+                    bytes: encoder.encode(invokedSkill.content),
+                    evidenceKind: "input",
+                    actor: Object.freeze({ actorId: "runtime-turn-planner", kind: "system" as const }),
+                    reason: `Admit explicit skill ${invokedSkill.name} for frozen turn plan ${plan.planId}`,
+                    sensitivity: "normal",
+                    provenanceRefs: Object.freeze([foregroundEvidence(plan)]),
+                  });
+                  if (revision.contentDigest !== invokedSkill.contentDigest)
+                    throw new Error(`Admitted skill ${invokedSkill.name} changed while being recorded`);
+                  return Object.freeze({
+                    skills: Object.freeze(
+                      snapshot.skills.map((skill) =>
+                        skill.name === invokedSkill.name
+                          ? Object.freeze({ ...skill, admittedRevision: revision })
+                          : skill,
+                      ),
+                    ),
+                    diagnostics: snapshot.diagnostics,
+                  });
+                },
+              );
+              if (interactionControl?.isInterruptRequested())
+                // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
+                return Object.freeze({
+                  outcome: "aborted" as const,
+                  output: "",
+                  context,
+                  usedCapabilities,
+                  frozenTurnPlan: plan,
+                });
+              let actionPersistence = Promise.resolve();
+              let assistantPersistence = Promise.resolve();
+              let interactionReady = false;
+              let actionPersistenceFailure: unknown;
+              const recordActionPersistenceFailure = (cause: unknown): void => {
+                actionPersistenceFailure ??= cause;
+              };
+              const pendingAttachmentNotices: AgentRuntimeEvent[] = [];
+              /** What a turn that goes on said before its clients were told that it runs. */
+              const early: AgentRuntimeEvent[] = [];
+              const show = (event: AgentRuntimeEvent): void => {
+                if (continued && !interactionReady) early.push(event);
+                else runOptions?.onEvent?.(event);
+              };
+              const emit = (event: AgentRuntimeEvent): void => {
+                if (event.type === "notice" && !interactionReady) {
+                  pendingAttachmentNotices.push(event);
+                  return;
+                }
+                if (event.type === "status" && event.status === "started" && !interactionReady) {
+                  interactionReady = true;
+                  if (interactionControl?.isInterruptRequested()) void agent.abort(trailId);
+                  else {
+                    interactionControl?.onReady();
+                    continued?.showEarlier();
+                    for (const waiting of early.splice(0)) show(waiting);
+                    reminderReadyTurns.set(trailId, turnId);
+                    const collaborationPersistence = subAgentSupervisor
+                      ?.deliverPendingForeground(trailId)
+                      .catch(() => undefined);
+                    if (collaborationPersistence)
+                      actionPersistence = Promise.all([actionPersistence, collaborationPersistence]).then(
+                        () => undefined,
+                      );
+                  }
+                }
+                if (
+                  event.type === "tool-start" ||
+                  event.type === "tool-update" ||
+                  event.type === "tool-end"
+                ) {
+                  const claimed = durableActionEvent(turnId, event);
+                  const position = continuedTurns.get(turnId)?.get(claimed.actionId)?.timelineSequence;
+                  const durableEvent =
+                    claimed.type === "tool-start" && position !== undefined
+                      ? Object.freeze({ ...claimed, timelineSequence: position })
+                      : claimed;
+                  if (durableEvent.type === "tool-start" && durableEvent.parentActionId) {
+                    if (durableEvent.timelineSequence === undefined)
+                      throw new Error(`Nested action ${durableEvent.actionId} has no turn timeline position`);
+                    nestedActionBindings.set(
+                      durableEvent.actionId,
+                      Object.freeze({
+                        parentToolCallId: durableEvent.parentActionId,
+                        timelineSequence: durableEvent.timelineSequence,
+                        parentReady: actionPersistence,
+                      }),
+                    );
+                  }
+                  if (durableEvent.type === "tool-start" && durableEvent.recordedByBroker) {
+                    if (durableEvent.timelineSequence === undefined)
+                      throw new Error(`Direct action ${durableEvent.actionId} has no turn timeline position`);
+                    directActionTimelines.set(durableEvent.actionId, durableEvent.timelineSequence);
+                  }
+                  show(durableEvent);
+                  if (durableEvent.type === "tool-start") {
+                    const currentPersistence = persistTopLevelAction(trailId, turnId, durableEvent).catch(
+                      recordActionPersistenceFailure,
+                    );
+                    actionPersistence = Promise.all([actionPersistence, currentPersistence]).then(
+                      () => undefined,
+                    );
+                  } else {
+                    actionPersistence = actionPersistence.then(async () => {
+                      try {
+                        await persistTopLevelAction(trailId, turnId, durableEvent);
+                      } catch (error) {
+                        recordActionPersistenceFailure(error);
+                      }
+                    });
+                  }
+                  if (durableEvent.type === "tool-end" && durableEvent.parentActionId)
+                    nestedActionBindings.delete(durableEvent.actionId);
+                  return;
+                }
+                if (event.type === "assistant-message") {
+                  const boundary = event;
+                  const messageId = `${turnId}:assistant:${String(boundary.timelineSequence)}`;
+                  const currentPersistence = workspace.operational.messages
+                    .put({
+                      messageId,
+                      sessionId: trailId,
+                      role: "assistant",
+                      content: boundary.text,
+                      sensitivity: "normal",
+                      createdAt: boundary.createdAt,
+                      metadata: Object.freeze({
+                        turnId,
+                        frozenTurnPlanId: plan.planId,
+                      }),
+                      timelineSequence: boundary.timelineSequence,
+                    })
+                    .then(async () => {
+                      await refreshMessageCount(trailId);
+                    });
+                  assistantPersistence = Promise.all([assistantPersistence, currentPersistence]).then(
+                    () => undefined,
+                  );
+                  // Clients that joined mid-message missed its deltas and need the finished text.
+                  show(event);
+                  return;
+                }
+                if (event.type === "resumed") {
+                  const { timelineSequence, createdAt } = event;
+                  assistantPersistence = Promise.all([
+                    assistantPersistence,
+                    noteInTurn(trailId, turnId, "Continued after a restart", timelineSequence, createdAt),
+                  ]).then(() => undefined);
+                  show(event);
+                  return;
+                }
+                if (event.type === "reasoning-message") {
+                  const boundary = event;
+                  const messageId = `${turnId}:reasoning:${String(boundary.timelineSequence)}`;
+                  const currentPersistence = workspace.operational.messages.put({
+                    messageId,
+                    sessionId: trailId,
+                    role: "system",
+                    content: boundary.text,
+                    sensitivity: "normal",
+                    createdAt: boundary.createdAt,
+                    metadata: Object.freeze({
+                      turnId,
+                      frozenTurnPlanId: plan.planId,
+                      presentation: "reasoning",
+                    }),
+                    timelineSequence: boundary.timelineSequence,
+                  });
+                  assistantPersistence = Promise.all([assistantPersistence, currentPersistence]).then(
+                    () => undefined,
+                  );
+                  show(event);
+                  return;
+                }
+                show(event);
+                if (interactionReady) for (const notice of pendingAttachmentNotices.splice(0)) show(notice);
+              };
+              let agentOutcome:
+                | {
+                    readonly status: "completed";
+                    readonly result: Awaited<ReturnType<NoesisAgentRuntime["run"]>>;
+                  }
+                | {
+                    readonly status: "failed";
+                    readonly error: unknown;
+                  };
+              try {
+                const validateImages = (images: readonly { mimeType: string; data: string }[]) => {
+                  if (!agent.validateImages) throw new Error("This runtime does not support inline images");
+                  agent.validateImages(plan.provider, plan.model, images);
+                };
+                // A run that goes on has its prompt, its images, and its history in the journal.
+                const projection = continued
+                  ? { images: [], notice: "", userNotice: "" }
+                  : await projectComposerAttachmentImages(workspace, attachments, validateImages);
+                const publishNotice = (text: string) => emit({ type: "notice", text });
+                if (projection.userNotice) publishNotice(projection.userNotice);
+                const history = continued
+                  ? []
+                  : await resolveAttachmentHistory(workspace, plan, validateImages);
+                agentOutcome = {
+                  status: "completed",
+                  result: await agent.run(
+                    createConditionalObject({
+                      trailId,
+                      provider: plan.provider,
+                      model: plan.model,
+                      thinkingLevel: plan.thinkingLevel,
+                      systemPrompt: plan.renderedSystemPrompt,
+                      prompt: input,
+                      images: projection.images,
+                      attachmentText: attachmentText(projection.notice),
+                      history,
+                      activeCapabilities: plan.selectedCapabilities.flatMap((selection) => {
+                        const version = usedCapabilities[selection.capabilityId];
+                        return version === undefined ? [] : [{ name: selection.name, version }];
+                      }),
+                      frozenTurnPlan: plan,
+                    })
+                      .addOptional(
+                        interactionControl && turnsGoOn ? { journal: runJournal(turnId) } : undefined,
+                      )
+                      .addOptional(continued ? { resume: continued.resume } : undefined)
+                      .finish(),
+                    emit,
+                    (usage) => void countSpending(trailId, usage).catch(() => undefined),
+                  ),
+                };
+              } catch (error) {
+                const notices = pendingAttachmentNotices
+                  .splice(0)
+                  .flatMap((event) => (event.type === "notice" ? [event.text] : []));
+                agentOutcome = {
+                  status: "failed",
+                  error: notices.length
+                    ? new Error(
+                        [error instanceof Error ? error.message : String(error), ...notices].join("\n"),
+                        { cause: error },
+                      )
+                    : error,
+                };
+              }
+              const [, assistantPersistenceResult] = await Promise.allSettled([
+                actionPersistence,
+                assistantPersistence,
+              ]);
+              await workspace.operational.toolCalls.interruptRunningForTurn(turnId, new Date().toISOString());
+              if (agentOutcome.status === "failed") throw agentOutcome.error;
+              if (actionPersistenceFailure !== undefined) throw actionPersistenceFailure;
+              if (assistantPersistenceResult.status === "rejected") throw assistantPersistenceResult.reason;
+              const agentResult = agentOutcome.result;
+              if (agentResult.stopReason === "error") throw new Error(agentResult.error);
+              // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
+              return Object.freeze(
+                createConditionalObject({
+                  outcome:
+                    agentResult.stopReason === "aborted" ? ("aborted" as const) : ("completed" as const),
+                  output: agentResult.text,
+                  context,
+                  usedCapabilities,
+                } as const)
+                  .addOptional(
+                    agentResult.contextUsage ? { contextUsage: agentResult.contextUsage } : undefined,
+                  )
+                  .addOptional(
+                    agentResult.assistantMessages
+                      ? {
+                          assistantMessages: agentResult.assistantMessages,
+                        }
+                      : undefined,
+                  )
+                  .add({
+                    frozenTurnPlan: plan,
+                  } as const)
+                  .finish(),
+              );
+            },
+          } as const)
+          .finish(),
+      );
+      const result = settledTurn.result;
+      // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
+      await serializedTrailWrite(trailId, () =>
+        Object.freeze(
+          createConditionalObject({
+            ...running,
+            ...sessionSettings(trailId),
+            status: result.outcome === "aborted" ? ("aborted" as const) : ("idle" as const),
+            capabilityVersions: usedCapabilities,
+          } as const)
+            .addOptional(
+              result.outcome === "completed"
+                ? {
+                    contextSnapshotId: result.context.snapshotId,
+                    context: result.context,
+                  }
+                : undefined,
+            )
+            .add({
+              turns:
+                result.outcome === "completed"
+                  ? Object.freeze([...running.turns, Object.freeze({ input, output: result.output })])
+                  : running.turns,
+            } as const)
+            .finish(),
+        ),
+      );
+      return result;
+    } finally {
+      pinnedLibraries.delete(plan.planId);
+      skills?.discardPinnedSnapshot(plan.planId);
+    }
+  };
+  const executeTurn = async (
+    turn: TurnInput,
+    runOptions?: RunTurnOptions,
+    interactionControl?: TurnInteractionControl,
+  ): Promise<TurnResult> => {
+    const { trailId, turnId, input, attachments, inputOrigin } = turn;
     const trail = await loadTrail(trailId);
     if (trail.status === "running") throw new Error("Trail is already running");
     if (trail.runtime !== agent.name)
       throw new Error(
         `Trail ${trailId} is pinned to runtime ${trail.runtime}; active runtime is ${agent.name}.`,
       );
-    const { project, planner, settlement } = contextOf(projectOf(trail));
+    const { project, planner } = contextOf(projectOf(trail));
     await requireDirectory(project);
-    const { skills } = await openProject(project);
+    await openProject(project);
     const contextTokenBudget = effectiveContextBudget(trail);
     // What a trigger's turn has attached is the delivery of its webhook, which the model sees at once.
     const deliveries =
@@ -5732,7 +6309,7 @@ export async function createApplicationRuntimeComposition(
     )
       nameSession(trailId, input);
     const subAgentDefaults = frozenSubAgentDefaults(running.provider, running.model, thinkingLevel);
-    try {
+    return await whileRunning(running, turnId, async () => {
       const allContextMessages = await contextVisibleHistoryMessages(workspace, trailId);
       const allHistoryMessages = allContextMessages.map(({ message }) => message);
       const activeCheckpoint = await workspace.operational.contextCheckpoints.getActive(trailId);
@@ -5820,419 +6397,163 @@ export async function createApplicationRuntimeComposition(
         );
       if (estimatedCompleteRequestTokens > contextTokenBudget)
         throw new Error("The complete turn request exceeds the selected context token budget.");
-      const occurredAt = new Date().toISOString();
-      // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
-      const contextFragments: ContextFragment[] = [
-        Object.freeze({
-          id: `${turnId}:system`,
-          kind: "system" as const,
-          content: plan.renderedSystemPrompt,
-          provenance: Object.freeze([plan.planId]),
-          priority: 100,
-        }),
-        ...(plan.contextCheckpoint
-          ? [
-              Object.freeze({
-                id: `${turnId}:checkpoint`,
-                kind: "trail" as const,
-                content: plan.contextCheckpoint.summary,
-                provenance: Object.freeze(
-                  plan.contextCheckpoint.notes?.map((note) => note.checkpointId) ?? [
-                    plan.contextCheckpoint.checkpointId,
-                  ],
-                ),
-                priority: 80,
-              }),
-            ]
-          : []),
-        ...historyMessages.map((message, index) =>
-          Object.freeze({
-            id: `${turnId}:history:${index}`,
-            kind: "trail" as const,
-            content: `${message.role === "user" ? "User" : "Assistant"}: ${message.content}`,
-            provenance: Object.freeze([message.messageId]),
-            priority: 70,
-          }),
-        ),
-        Object.freeze({
-          id: `${turnId}:input`,
-          kind: "user" as const,
-          content: input,
-          provenance: Object.freeze(["foreground"]),
-          priority: 90,
-        }),
-      ];
-      // Each selected Capability is labeled with the position of its frozen revision in the
-      // Capability's immutable lineage, so a later binding change cannot relabel this turn.
-      const usedCapabilities: Readonly<Record<string, number>> = Object.freeze(
-        Object.fromEntries(
-          await Promise.all(
-            plan.selectedCapabilities.map(async (selection) => {
-              const lineage = await workspace.capabilities.listRevisions(selection.capabilityId);
-              const position = lineage.findIndex(
-                (entry) => entry.revision.capabilityRevisionId === selection.revision.capabilityRevisionId,
-              );
-              if (position < 0)
-                throw new Error(
-                  `Capability revision ${selection.revision.capabilityRevisionId} is missing from its lineage`,
-                );
-              return [selection.capabilityId, position + 1] as const;
-            }),
-          ),
-        ),
+      return await runPlannedTurn(
+        running,
+        plan,
+        turn,
+        contextTokenBudget,
+        attachmentText,
+        runOptions,
+        interactionControl,
       );
-      const context = compileContext(contextFragments, usedCapabilities, {
-        maxTokens: contextTokenBudget,
-        maxFragmentTokens: Math.max(1, Math.floor(contextTokenBudget / 2)),
-      });
-      try {
-        // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
-        const settledTurn = await settlement.run(
-          createConditionalObject({
-            sessionId: trailId,
-            turnId,
-            input,
-          } as const)
-            .addOptional(sourceIntentId ? { sourceIntentId } : undefined)
-            .addOptional(inputOrigin ? { inputOrigin } : undefined)
-            .addOptional(attachments.length > 0 ? { attachments } : undefined)
-            .add({
-              occurredAt,
-              plan,
-              execute: async () => {
-                if (skills) pinnedLibraries.set(plan.planId, skills);
-                await skills?.pinSnapshot(
-                  plan.planId,
-                  undefined,
-                  async (snapshot): Promise<PiSkillSnapshot> => {
-                    const invocation = resolvePiSkillInvocation(input, snapshot.skills);
-                    if (!invocation) return snapshot;
-                    const invokedSkill = snapshot.skills.find((skill) => skill.name === invocation.name);
-                    if (!invokedSkill)
-                      throw new Error(
-                        `Invoked skill ${invocation.name} is missing from its admitted snapshot`,
-                      );
-                    const invoked = plan.selectedCapabilities.find(
-                      ({ capabilityId, name }) =>
-                        learnedCapabilitySkillName(capabilityId, name) === invokedSkill.name,
-                    );
-                    if (invoked)
-                      await workspace.capabilities.recordLoads({
-                        turnId,
-                        capabilityRevisionIds: [invoked.revision.capabilityRevisionId],
-                        loadedAt: new Date().toISOString(),
-                      });
-                    // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
-                    const revision = await workspace.evidence.appendEvidence({
-                      workingPath: `skill-invocations/${plan.planId}/${invokedSkill.contentDigest}.md`,
-                      bytes: encoder.encode(invokedSkill.content),
-                      evidenceKind: "input",
-                      actor: Object.freeze({ actorId: "runtime-turn-planner", kind: "system" as const }),
-                      reason: `Admit explicit skill ${invokedSkill.name} for frozen turn plan ${plan.planId}`,
-                      sensitivity: "normal",
-                      provenanceRefs: Object.freeze([foregroundEvidence(plan)]),
-                    });
-                    if (revision.contentDigest !== invokedSkill.contentDigest)
-                      throw new Error(`Admitted skill ${invokedSkill.name} changed while being recorded`);
-                    return Object.freeze({
-                      skills: Object.freeze(
-                        snapshot.skills.map((skill) =>
-                          skill.name === invokedSkill.name
-                            ? Object.freeze({ ...skill, admittedRevision: revision })
-                            : skill,
-                        ),
-                      ),
-                      diagnostics: snapshot.diagnostics,
-                    });
-                  },
-                );
-                if (interactionControl?.isInterruptRequested())
-                  // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
-                  return Object.freeze({
-                    outcome: "aborted" as const,
-                    output: "",
-                    context,
-                    usedCapabilities,
-                    frozenTurnPlan: plan,
-                  });
-                let actionPersistence = Promise.resolve();
-                let assistantPersistence = Promise.resolve();
-                let interactionReady = false;
-                let actionPersistenceFailure: unknown;
-                const recordActionPersistenceFailure = (cause: unknown): void => {
-                  actionPersistenceFailure ??= cause;
-                };
-                const pendingAttachmentNotices: AgentRuntimeEvent[] = [];
-                const emit = (event: AgentRuntimeEvent): void => {
-                  if (event.type === "notice" && !interactionReady) {
-                    pendingAttachmentNotices.push(event);
-                    return;
-                  }
-                  if (event.type === "status" && event.status === "started" && !interactionReady) {
-                    interactionReady = true;
-                    if (interactionControl?.isInterruptRequested()) void agent.abort(trailId);
-                    else {
-                      interactionControl?.onReady();
-                      reminderReadyTurns.set(trailId, turnId);
-                      const collaborationPersistence = subAgentSupervisor
-                        ?.deliverPendingForeground(trailId)
-                        .catch(() => undefined);
-                      if (collaborationPersistence)
-                        actionPersistence = Promise.all([actionPersistence, collaborationPersistence]).then(
-                          () => undefined,
-                        );
-                    }
-                  }
-                  if (
-                    event.type === "tool-start" ||
-                    event.type === "tool-update" ||
-                    event.type === "tool-end"
-                  ) {
-                    const durableEvent = durableActionEvent(turnId, event);
-                    if (durableEvent.type === "tool-start" && durableEvent.parentActionId) {
-                      if (durableEvent.timelineSequence === undefined)
-                        throw new Error(
-                          `Nested action ${durableEvent.actionId} has no turn timeline position`,
-                        );
-                      nestedActionBindings.set(
-                        durableEvent.actionId,
-                        Object.freeze({
-                          parentToolCallId: durableEvent.parentActionId,
-                          timelineSequence: durableEvent.timelineSequence,
-                          parentReady: actionPersistence,
-                        }),
-                      );
-                    }
-                    if (durableEvent.type === "tool-start" && durableEvent.recordedByBroker) {
-                      if (durableEvent.timelineSequence === undefined)
-                        throw new Error(
-                          `Direct action ${durableEvent.actionId} has no turn timeline position`,
-                        );
-                      directActionTimelines.set(durableEvent.actionId, durableEvent.timelineSequence);
-                    }
-                    runOptions?.onEvent?.(durableEvent);
-                    if (durableEvent.type === "tool-start") {
-                      const currentPersistence = persistTopLevelAction(trailId, turnId, durableEvent).catch(
-                        recordActionPersistenceFailure,
-                      );
-                      actionPersistence = Promise.all([actionPersistence, currentPersistence]).then(
-                        () => undefined,
-                      );
-                    } else {
-                      actionPersistence = actionPersistence.then(async () => {
-                        try {
-                          await persistTopLevelAction(trailId, turnId, durableEvent);
-                        } catch (error) {
-                          recordActionPersistenceFailure(error);
-                        }
-                      });
-                    }
-                    if (durableEvent.type === "tool-end" && durableEvent.parentActionId)
-                      nestedActionBindings.delete(durableEvent.actionId);
-                    return;
-                  }
-                  if (event.type === "assistant-message") {
-                    const boundary = event;
-                    const messageId = `${turnId}:assistant:${String(boundary.timelineSequence)}`;
-                    const currentPersistence = workspace.operational.messages
-                      .put({
-                        messageId,
-                        sessionId: trailId,
-                        role: "assistant",
-                        content: boundary.text,
-                        sensitivity: "normal",
-                        createdAt: boundary.createdAt,
-                        metadata: Object.freeze({
-                          turnId,
-                          frozenTurnPlanId: plan.planId,
-                        }),
-                        timelineSequence: boundary.timelineSequence,
-                      })
-                      .then(async () => {
-                        await refreshMessageCount(trailId);
-                      });
-                    assistantPersistence = Promise.all([assistantPersistence, currentPersistence]).then(
-                      () => undefined,
-                    );
-                    // Clients that joined mid-message missed its deltas and need the finished text.
-                    runOptions?.onEvent?.(event);
-                    return;
-                  }
-                  if (event.type === "reasoning-message") {
-                    const boundary = event;
-                    const messageId = `${turnId}:reasoning:${String(boundary.timelineSequence)}`;
-                    const currentPersistence = workspace.operational.messages.put({
-                      messageId,
-                      sessionId: trailId,
-                      role: "system",
-                      content: boundary.text,
-                      sensitivity: "normal",
-                      createdAt: boundary.createdAt,
-                      metadata: Object.freeze({
-                        turnId,
-                        frozenTurnPlanId: plan.planId,
-                        presentation: "reasoning",
-                      }),
-                      timelineSequence: boundary.timelineSequence,
-                    });
-                    assistantPersistence = Promise.all([assistantPersistence, currentPersistence]).then(
-                      () => undefined,
-                    );
-                    runOptions?.onEvent?.(event);
-                    return;
-                  }
-                  runOptions?.onEvent?.(event);
-                  if (interactionReady)
-                    for (const notice of pendingAttachmentNotices.splice(0)) runOptions?.onEvent?.(notice);
-                };
-                let agentOutcome:
-                  | {
-                      readonly status: "completed";
-                      readonly result: Awaited<ReturnType<NoesisAgentRuntime["run"]>>;
-                    }
-                  | {
-                      readonly status: "failed";
-                      readonly error: unknown;
-                    };
-                try {
-                  const validateImages = (images: readonly { mimeType: string; data: string }[]) => {
-                    if (!agent.validateImages) throw new Error("This runtime does not support inline images");
-                    agent.validateImages(plan.provider, plan.model, images);
-                  };
-                  const projection = await projectComposerAttachmentImages(
-                    workspace,
-                    attachments,
-                    validateImages,
-                  );
-                  const publishNotice = (text: string) => emit({ type: "notice", text });
-                  if (projection.userNotice) publishNotice(projection.userNotice);
-                  const history = await resolveAttachmentHistory(workspace, plan, validateImages);
-                  agentOutcome = {
-                    status: "completed",
-                    result: await agent.run(
-                      {
-                        trailId,
-                        provider: plan.provider,
-                        model: plan.model,
-                        thinkingLevel: plan.thinkingLevel,
-                        systemPrompt: plan.renderedSystemPrompt,
-                        prompt: input,
-                        images: projection.images,
-                        attachmentText: attachmentText(projection.notice),
-                        history,
-                        activeCapabilities: plan.selectedCapabilities.flatMap((selection) => {
-                          const version = usedCapabilities[selection.capabilityId];
-                          return version === undefined ? [] : [{ name: selection.name, version }];
-                        }),
-                        frozenTurnPlan: plan,
-                      },
-                      emit,
-                      (usage) => void countSpending(trailId, usage).catch(() => undefined),
-                    ),
-                  };
-                } catch (error) {
-                  const notices = pendingAttachmentNotices
-                    .splice(0)
-                    .flatMap((event) => (event.type === "notice" ? [event.text] : []));
-                  agentOutcome = {
-                    status: "failed",
-                    error: notices.length
-                      ? new Error(
-                          [error instanceof Error ? error.message : String(error), ...notices].join("\n"),
-                          { cause: error },
-                        )
-                      : error,
-                  };
-                }
-                const [, assistantPersistenceResult] = await Promise.allSettled([
-                  actionPersistence,
-                  assistantPersistence,
-                ]);
-                await workspace.operational.toolCalls.interruptRunningForTurn(
-                  turnId,
-                  new Date().toISOString(),
-                );
-                if (agentOutcome.status === "failed") throw agentOutcome.error;
-                if (actionPersistenceFailure !== undefined) throw actionPersistenceFailure;
-                if (assistantPersistenceResult.status === "rejected") throw assistantPersistenceResult.reason;
-                const agentResult = agentOutcome.result;
-                if (agentResult.stopReason === "error") throw new Error(agentResult.error);
-                // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
-                return Object.freeze(
-                  createConditionalObject({
-                    outcome:
-                      agentResult.stopReason === "aborted" ? ("aborted" as const) : ("completed" as const),
-                    output: agentResult.text,
-                    context,
-                    usedCapabilities,
-                  } as const)
-                    .addOptional(
-                      agentResult.contextUsage ? { contextUsage: agentResult.contextUsage } : undefined,
-                    )
-                    .addOptional(
-                      agentResult.assistantMessages
-                        ? {
-                            assistantMessages: agentResult.assistantMessages,
-                          }
-                        : undefined,
-                    )
-                    .add({
-                      frozenTurnPlan: plan,
-                    } as const)
-                    .finish(),
-                );
-              },
-            } as const)
-            .finish(),
-        );
-        const result = settledTurn.result;
-        // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
-        await serializedTrailWrite(trailId, () =>
-          Object.freeze(
-            createConditionalObject({
-              ...running,
-              ...sessionSettings(trailId),
-              status: result.outcome === "aborted" ? ("aborted" as const) : ("idle" as const),
-              capabilityVersions: usedCapabilities,
-            } as const)
-              .addOptional(
-                result.outcome === "completed"
-                  ? {
-                      contextSnapshotId: result.context.snapshotId,
-                      context: result.context,
-                    }
-                  : undefined,
-              )
-              .add({
-                turns:
-                  result.outcome === "completed"
-                    ? Object.freeze([...running.turns, Object.freeze({ input, output: result.output })])
-                    : running.turns,
-              } as const)
-              .finish(),
-          ),
-        );
-        return result;
-      } finally {
-        pinnedLibraries.delete(plan.planId);
-        skills?.discardPinnedSnapshot(plan.planId);
-      }
-    } catch (error) {
-      // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
-      await serializedTrailWrite(trailId, () =>
-        Object.freeze({ ...running, ...sessionSettings(trailId), status: "failed" as const }),
-      );
-      throw error;
-    } finally {
-      if (reminderReadyTurns.get(trailId) === turnId) reminderReadyTurns.delete(trailId);
-      await refreshMessageCount(trailId);
-    }
+    });
   };
   const debugRunTurn = async (
     trailId: string,
     input: string,
     runOptions?: RunTurnOptions,
-  ): Promise<TurnResult> => await executeTurn(trailId, input, createId("turn"), runOptions);
+  ): Promise<TurnResult> =>
+    await executeTurn({ trailId, turnId: createId("turn"), input, attachments: [] }, runOptions);
+  /** Shows a turn's earlier part to clients as if it happened now. */
+  const showEarlierEvents = (
+    sessionId: string,
+    turnId: string,
+    entries: readonly RuntimeTranscriptEntry[],
+  ): void => {
+    const agentEvent = (event: AgentRuntimeEvent): void =>
+      publishInteraction({ type: "agent", sessionId, turnId, event });
+    for (const [timelineSequence, entry] of entries.entries()) {
+      if (entry.kind === "action") {
+        const { actionId, name, parentActionId, input = null, output = null, status } = entry;
+        const action = createConditionalObject({ actionId, name })
+          .addOptional(parentActionId === undefined ? undefined : { parentActionId })
+          .finish();
+        agentEvent({ type: "tool-start", ...action, input });
+        if (status !== "running")
+          agentEvent({ type: "tool-end", ...action, result: output, isError: status !== "completed" });
+        continue;
+      }
+      const { text, createdAt } = entry;
+      if (entry.kind === "reasoning")
+        agentEvent({ type: "reasoning-message", text, timelineSequence, createdAt });
+      else if (entry.role === "assistant")
+        agentEvent({ type: "assistant-message", text, timelineSequence, createdAt });
+      else if (entry.role === "system") agentEvent({ type: "notice", text });
+      else if (entry.origin) publishInteraction({ type: "reminder-delivered", sessionId, turnId, text });
+      else if (entry.messageId !== `${turnId}:user`)
+        publishInteraction(
+          createConditionalObject({
+            type: "steer-delivered" as const,
+            sessionId,
+            intentId: entry.messageId,
+            turnId,
+            text,
+            deliveredAt: createdAt,
+          })
+            .addOptional(entry.attachments?.length ? { attachments: entry.attachments } : undefined)
+            .finish(),
+        );
+    }
+  };
+  /**
+   * Goes on with a turn that was cut off, from its journal and with the plan it was frozen with. Throws
+   * an error of `agentRunNotResumable` when that is not possible exactly.
+   */
+  const continueTurn = async (
+    turn: TurnInput,
+    startedAt: string,
+    runOptions: RunTurnOptions,
+    interactionControl: TurnInteractionControl,
+  ): Promise<TurnResult> => {
+    const { trailId, turnId, inputOrigin } = turn;
+    const trail = await loadTrail(trailId);
+    if (trail.runtime !== agent.name)
+      throw agentRunNotResumable(`it ran on ${trail.runtime} and Noesis now uses ${agent.name}`);
+    const project = projectOf(trail);
+    if (!(await isDirectory(project.root))) throw agentRunNotResumable(`${project.root} is no longer there`);
+    const [plan, journal] = await Promise.all([
+      protectedRuntime.turnPlans.get(trailId, turnId),
+      workspace.operational.runJournals.read(turnId),
+    ]);
+    if (!plan || !journal) throw agentRunNotResumable("its records are incomplete");
+    const resumes = await workspace.operational.runJournals.countResume(turnId);
+    const { messages, calls, nextTimelineSequence } = await turnRecords(trailId, turnId);
+    const outcome = (await workspace.operational.outcomes.listForSession(trailId)).find(
+      (candidate) => candidate.turnId === turnId,
+    );
+    const exhausted =
+      outcome === undefined && resumes > MAX_RESUMES
+        ? `Noesis stopped during this turn ${String(resumes)} times, so it does not go on with it again.`
+        : undefined;
+    if (exhausted !== undefined) await noteInTurn(trailId, turnId, exhausted, nextTimelineSequence);
+    const earlier = (await loadRuntimeTranscript(workspace, trailId)).filter(
+      (entry) => entry.turnId === turnId,
+    );
+    continuedTurns.set(turnId, new Map(calls.map((call) => [call.toolCallId, call])));
+    if (inputOrigin?.kind === "trigger" && isReflection(trail)) await reflection.restore(trailId, turnId);
+    const running = await serializedTrailWrite(trailId, () =>
+      Object.freeze({ ...getTrail(trailId), status: "running" as const }),
+    );
+    try {
+      return await whileRunning(
+        running,
+        turnId,
+        async () =>
+          await runPlannedTurn(
+            running,
+            plan,
+            turn,
+            plan.requestTokenBudget ?? effectiveContextBudget(running),
+            () => "",
+            runOptions,
+            interactionControl,
+            createConditionalObject({
+              startedAt,
+              resume: {
+                ...journal,
+                delivered: {
+                  assistantMessages: messages.flatMap(({ role, content, createdAt, timelineSequence }) =>
+                    role === "assistant" && timelineSequence !== undefined
+                      ? [{ text: content, createdAt, timelineSequence }]
+                      : [],
+                  ),
+                  reasoningMessages: messages.filter(
+                    ({ metadata }) => metadata["presentation"] === "reasoning",
+                  ).length,
+                  steers: messages.flatMap(({ messageId, role, content }) =>
+                    role === "user" && messageId !== `${turnId}:user` ? [content] : [],
+                  ),
+                },
+                nextTimelineSequence,
+              },
+              showEarlier: () => showEarlierEvents(trailId, turnId, earlier),
+            })
+              .addOptional(outcome ? { outcome } : undefined)
+              .addOptional(exhausted === undefined ? undefined : { exhausted })
+              .finish(),
+          ),
+      );
+    } finally {
+      continuedTurns.delete(turnId);
+    }
+  };
+  /** Ends a turn that a restart cut off and that cannot go on. The session says why. */
+  const endCutOffTurn = async (sessionId: string, turnId: string, reason: string): Promise<string> => {
+    const message = `This turn was cut off when Noesis stopped, and it could not go on: ${reason}.`;
+    const { nextTimelineSequence } = await turnRecords(sessionId, turnId);
+    await noteInTurn(sessionId, turnId, message, nextTimelineSequence);
+    await workspace.operational.foregroundTurns.interrupt({
+      turnId,
+      sessionId,
+      interruptedAt: new Date().toISOString(),
+    });
+    await loadTrail(sessionId);
+    await serializedTrailWrite(sessionId, () =>
+      Object.freeze({ ...getTrail(sessionId), status: "aborted" as const }),
+    );
+    await refreshMessageCount(sessionId);
+    return message;
+  };
   const signIns = createSignIns({
     ask: requests.ask.signInPrompt,
     claimRequest: requests.claimSignIn,
@@ -6247,6 +6568,8 @@ export async function createApplicationRuntimeComposition(
         throw new Error(`Authentication completed without configuring ${target.providerId}.`);
     },
   });
+  /** The turns from before a restart that have not gone on yet, by session. */
+  const continuesLater = new Map<string, string>();
   let finishPass: (sessionId: string, turnId: string, completed: boolean) => Promise<void>;
   const publishInteraction = (event: TurnInteractionEvent): void => {
     sessionEvents.publish(event);
@@ -6278,10 +6601,11 @@ export async function createApplicationRuntimeComposition(
       isInterruptRequested,
       attachments,
       origin,
+      continued,
     }) => {
-      if ((await unattended?.admitTurn(sessionId, intentId, origin)) === false)
-        return Object.freeze({ outcome: "aborted" as const });
-      if (!origin) await unattended?.markRead(sessionId);
+      const admitted = await unattended?.admitTurn(sessionId, intentId, origin, continued !== undefined);
+      if (admitted === false && !continued) return Object.freeze({ outcome: "aborted" as const });
+      if (!origin && !continued) await unattended?.markRead(sessionId);
       const report = async (outcome: "completed" | "failed", reply: string): Promise<void> => {
         // What a dry run shows is read where it was started.
         if (getTrail(sessionId).trigger?.dryRun && outcome === "completed") return;
@@ -6291,23 +6615,30 @@ export async function createApplicationRuntimeComposition(
           .catch(() => undefined);
       };
       let completed = false;
+      continuesLater.delete(sessionId);
       try {
-        // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
-        const result = await executeTurn(
-          sessionId,
-          text,
+        if (continued && isInterruptRequested()) throw agentRunNotResumable("you stopped it");
+        if (admitted === false) throw agentRunNotResumable("work that no person started is paused");
+        const turn = createConditionalObject({
+          trailId: sessionId,
           turnId,
-          createConditionalObject({
-            onEvent,
-          } as const)
-            .addOptional(thinkingLevel ? { thinkingLevel } : undefined)
-            .finish(),
+          input: text,
+          attachments: attachments ?? [],
+        })
           // Only a turn that messages woke has no inbox item.
-          origin?.kind === "collaboration" ? undefined : intentId,
-          { onReady, isInterruptRequested },
-          attachments,
-          origin,
-        );
+          .addOptional(origin?.kind === "collaboration" ? undefined : { sourceIntentId: intentId })
+          .addOptional(origin ? { inputOrigin: origin } : undefined)
+          .finish();
+        // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
+        const runOptions = createConditionalObject({
+          onEvent,
+        } as const)
+          .addOptional(thinkingLevel ? { thinkingLevel } : undefined)
+          .finish();
+        const control = { onReady, isInterruptRequested };
+        const result = continued
+          ? await continueTurn(turn, continued.startedAt, runOptions, control)
+          : await executeTurn(turn, runOptions, control);
         completed = result.outcome === "completed";
         if (completed) await report("completed", result.assistantMessages?.at(-1)?.text ?? result.output);
         return Object.freeze({ outcome: result.outcome });
@@ -6315,6 +6646,10 @@ export async function createApplicationRuntimeComposition(
         if (isInterruptRequested() && isContextCompactionInterrupted(error))
           // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
           return Object.freeze({ outcome: "aborted" as const });
+        if (isAgentRunNotResumable(error)) {
+          await report("failed", await endCutOffTurn(sessionId, turnId, error.message));
+          return Object.freeze({ outcome: "aborted" as const });
+        }
         await report("failed", error instanceof Error ? error.message : String(error));
         throw error;
       } finally {
@@ -6362,6 +6697,8 @@ export async function createApplicationRuntimeComposition(
     },
     interrupt: async (sessionId) => {
       activeCompactions.get(sessionId)?.abort(contextCompactionInterrupted("Context compaction interrupted"));
+      const waiting = continuesLater.get(sessionId);
+      if (waiting !== undefined) await workspace.operational.runJournals.delete(waiting);
       await agent.abort(sessionId);
     },
     collaboration: {
@@ -7445,8 +7782,50 @@ export async function createApplicationRuntimeComposition(
     // oxlint-disable-next-line unicorn/no-useless-spread
     await Promise.all([...compactionTails.values()]);
   };
+  /** The titles of the sessions whose turn would lose something if the process ended now. */
+  const unsafeTurns = async (): Promise<readonly string[]> => {
+    // What a person has to decide can take any time, and it is asked again at the next start.
+    const asking = new Set(
+      (await requests.listRequests()).flatMap((request) => {
+        const own =
+          (request.kind === "action" && request.action.subAgentId === undefined) ||
+          (request.kind === "form" && request.form.source === "noesis");
+        return own && request.sessionId !== undefined ? [request.sessionId] : [];
+      }),
+    );
+    const running = await Promise.all(
+      Array.from(trailStates.values(), async ({ trailId, title }) => {
+        if (continuesLater.has(trailId) || asking.has(trailId) || agent.isAtSafePoint?.(trailId)) return [];
+        return (await interactions.inspect(trailId)).phase === "idle" ? [] : [title];
+      }),
+    );
+    return running.flat();
+  };
+  const drain: ApplicationRuntime["drain"] = async ({ timeoutMs, signal, onWaiting }) => {
+    interactions.rest();
+    unattendedWork.rest();
+    if (turnsGoOn) {
+      agent.holdAtSafePoints?.();
+      let waiting = await unsafeTurns();
+      if (waiting.length > 0) onWaiting?.(waiting);
+      for (
+        const deadline = Date.now() + timeoutMs;
+        waiting.length > 0 && !signal?.aborted && Date.now() < deadline;
+        waiting = await unsafeTurns()
+      )
+        await delay(DRAIN_CHECK_MS);
+    }
+    return (await workspace.operational.runJournals.listTurns()).length;
+  };
   const shutdown = (): Promise<void> => {
     shutdownPromise ??= (async () => {
+      // A turn with a journal goes on at the next start. From here on nothing that stops may change what
+      // is stored, so it looks the same as after a crash, and clients are not told that the turn failed.
+      const goOnLater = turnsGoOn && (await workspace.operational.runJournals.listTurns()).length > 0;
+      if (goOnLater) {
+        workspace.freeze();
+        sessionEvents.close();
+      }
       titlingController.abort();
       // A turn can be waiting on a person; release it before waiting for turns to stop.
       requests.shutdown();
@@ -7454,7 +7833,7 @@ export async function createApplicationRuntimeComposition(
       clearInterval(unloadTimer);
       const stop = Promise.all([
         // First, because it reports the runs that the next ones end.
-        unattendedWork.stop(),
+        unattendedWork.stop({ turnsGoOn: goOnLater }),
         unloading,
         stopCompactions(),
         // oxlint-disable-next-line unicorn/no-useless-spread
@@ -7502,7 +7881,8 @@ export async function createApplicationRuntimeComposition(
         return;
       }
       workspace.close();
-      if (settlement.status === "rejected") throw settlement.error;
+      // What could not be stored is what the next start goes on with.
+      if (settlement.status === "rejected" && !goOnLater) throw settlement.error;
     })();
     return shutdownPromise;
   };
@@ -7518,7 +7898,77 @@ export async function createApplicationRuntimeComposition(
   };
   const sessionProjectId = async (sessionId: string): Promise<string> =>
     projectOf(await loadTrail(sessionId)).projectId;
-  if (options.triggers?.fire !== false) await unattendedWork.start();
+  if (turnsGoOn) {
+    const cutOff = await Promise.all(
+      (await workspace.operational.runJournals.listTurns()).map(async ({ turnId, sessionId }) => ({
+        turnId,
+        sessionId,
+        turn: await workspace.operational.foregroundTurns.get(turnId),
+        prompt: await workspace.operational.messages.get(`${turnId}:user`),
+      })),
+    );
+    const isUsers = ({ prompt }: (typeof cutOff)[number]): boolean =>
+      prompt !== undefined && turnStartedBy(prompt) === "user";
+    // Those the user waits for go on first.
+    for (const { turnId, sessionId, turn, prompt } of cutOff.toSorted(
+      (left, right) => Number(isUsers(right)) - Number(isUsers(left)),
+    )) {
+      try {
+        if (!turn || !prompt) throw new Error("its message is missing");
+        await loadTrail(sessionId);
+        const startedBy = turnStartedBy(prompt);
+        const intentId = metadataString(prompt, "sourceIntentId");
+        if (startedBy !== "user") {
+          const asked = (await workspace.operational.messages.listForSession(sessionId)).findLast(
+            (message) => message.role === "user" && turnStartedBy(message) !== "agent",
+          );
+          unattendedWork.continueTurn(
+            sessionId,
+            asked && turnStartedBy(asked) === "trigger" ? metadataString(asked, "sourceIntentId") : undefined,
+          );
+        }
+        continuesLater.set(sessionId, turnId);
+        await interactions.continueTurn(
+          createConditionalObject({
+            ready: options.ready ?? Promise.resolve(),
+            sessionId,
+            turnId,
+            text: prompt.content,
+            attachments: composerAttachmentsFromMetadata(prompt.metadata),
+            startedAt: turn.admittedAt,
+          })
+            .addOptional(intentId === undefined ? undefined : { intentId })
+            .addOptional(
+              startedBy === "trigger"
+                ? { origin: { kind: "trigger" as const } }
+                : startedBy === "agent"
+                  ? {
+                      origin: {
+                        kind: "collaboration" as const,
+                        mailboxMessageIds: z
+                          .array(z.string())
+                          .catch([])
+                          .parse(prompt.metadata["mailboxMessageIds"]),
+                      },
+                    }
+                  : undefined,
+            )
+            .finish(),
+        );
+      } catch (cause) {
+        // One session that cannot be read must not keep Noesis from starting.
+        await endCutOffTurn(sessionId, turnId, cause instanceof Error ? cause.message : String(cause)).catch(
+          async () =>
+            await workspace.operational.foregroundTurns.interrupt({
+              turnId,
+              sessionId,
+              interruptedAt: new Date().toISOString(),
+            }),
+        );
+      }
+    }
+    await unattendedWork.start();
+  }
   return Object.freeze({
     ...unattendedWork.port,
     runTrigger,
@@ -7592,6 +8042,7 @@ export async function createApplicationRuntimeComposition(
     compareReflection,
     manageCapability,
     waitForLearningActivity,
+    drain,
     shutdown,
   });
 }

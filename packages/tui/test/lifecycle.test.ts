@@ -2263,7 +2263,6 @@ describe("Noesis TUI lifecycle", () => {
 
     terminal.send("\u0003");
     await running;
-    expect(abort).toHaveBeenCalledOnce();
     expect(terminal.stops).toBe(1);
   });
 
@@ -2714,64 +2713,17 @@ describe("Noesis TUI lifecycle", () => {
     },
   );
 
-  test("Ctrl+C aborts an active turn before startNoesisTui returns", async () => {
-    let finishTurn: (() => void) | undefined;
-    let markStarted: (() => void) | undefined;
-    const started = new Promise<void>((resolve) => {
-      markStarted = resolve;
-    });
-    const abort = vi.fn(async () => {
-      finishTurn?.();
-    });
-    let emitLate: (() => void) | undefined;
-    const runtime = await createRuntime({
-      name: "blocking-scripted",
-      async run(request, emit) {
-        emitLate = () => emit({ type: "delta", text: "SHUTDOWN-LATE-DELTA" });
-        markStarted?.();
-        await new Promise<void>((resolve) => {
-          finishTurn = resolve;
-        });
-        return {
-          text: "",
-          provider: request.provider,
-          model: request.model,
-          outcome: "aborted",
-          stopReason: "aborted",
-        };
-      },
-      steer: consumeSteer,
-      abort,
-    });
-    const terminal = createTestTerminal();
-    const running = startTui(runtime, {}, terminal);
-    await vi.waitFor(() => expect(terminal.starts).toBe(1));
-    terminal.type("hello\r");
-    await started;
-
-    terminal.type("\u0003");
-
-    await vi.waitFor(() => expect(abort).toHaveBeenCalledOnce());
-    // Cancellation begins with shutdown; the closing animation must not give the active turn an
-    // extra execution window before its abort is requested.
-    expect(terminal.stops).toBe(0);
-
-    await expect(running).resolves.toBeUndefined();
-    expect(terminal.stops).toBe(1);
-    emitLate?.();
-    await new Promise<void>((resolve) => setTimeout(resolve, 20));
-    expect(terminal.output).not.toContain("SHUTDOWN-LATE-DELTA");
-  });
-
-  test("detaches after the shutdown grace period when an aborted turn never settles", async () => {
+  test("quitting leaves a running turn to the runtime, which can go on with it later", async () => {
     let markStarted: (() => void) | undefined;
     const started = new Promise<void>((resolve) => {
       markStarted = resolve;
     });
     const abort = vi.fn(async () => undefined);
+    let emitLate: (() => void) | undefined;
     const runtime = await createRuntime({
       name: "stuck-scripted",
-      async run() {
+      async run(_request, emit) {
+        emitLate = () => emit({ type: "delta", text: "SHUTDOWN-LATE-DELTA" });
         markStarted?.();
         return await new Promise<never>(() => undefined);
       },
@@ -2801,7 +2753,10 @@ describe("Noesis TUI lifecycle", () => {
         );
       }),
     ).resolves.toBeUndefined();
-    expect(abort).toHaveBeenCalledOnce();
+    expect(abort).not.toHaveBeenCalled();
     expect(terminal.stops).toBe(1);
+    emitLate?.();
+    await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    expect(terminal.output).not.toContain("SHUTDOWN-LATE-DELTA");
   });
 });

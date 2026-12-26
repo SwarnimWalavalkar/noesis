@@ -437,7 +437,12 @@ function decisionFailure(
     }
   >,
 ): ToolInvocationFailure {
-  return failure(decision.code, decision.reason);
+  return failure(
+    decision.code,
+    decision.code === "ambiguous"
+      ? "This call was interrupted after it had started, and nobody recorded how it ended. It was not run again. A command it started may still be running. Check that and what it changed before you repeat it."
+      : decision.reason,
+  );
 }
 /** One valid call that is about to run, with the effect its tool declares. */
 export interface ToolAction {
@@ -579,6 +584,8 @@ export function createToolBroker(options: CreateToolBrokerOptions): ToolBroker {
       // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
       await options.recorder?.record(Object.freeze({ ...baseRecord, status: "running" as const }));
     }
+    // The process that ran this call ended before the call did.
+    const interrupted = recordedStatus === "requested" || recordedStatus === "running";
     const needsReview = options.review !== undefined && recordedStatus !== "completed";
     let effect: ToolEffect;
     let program: ToolProgram | undefined;
@@ -645,12 +652,15 @@ export function createToolBroker(options: CreateToolBrokerOptions): ToolBroker {
         effect,
       }),
     );
+    // Reading again is harmless, so it gets an operation of its own. Any other effect keeps the identity
+    // of its first attempt: the authority runs it only if that attempt never reached the effect.
+    const attemptId = interrupted && effect.effect === "read" ? createId(callId) : callId;
     const request: Omit<EffectRequest<JsonValue>, "principal"> = Object.freeze({
-      operationId: `operation_${sha256(`${callId}:${requestDigest}`)}`,
+      operationId: `operation_${sha256(`${attemptId}:${requestDigest}`)}`,
       effect: effect.effect,
       resource: effect.resource,
       estimatedCost: effect.estimatedCost,
-      idempotencyKey: `tool:${callId}:${entry.descriptor.revisionId}`,
+      idempotencyKey: `tool:${attemptId}:${entry.descriptor.revisionId}`,
       requestDigest,
       execute: async () => {
         if (context.signal.aborted)

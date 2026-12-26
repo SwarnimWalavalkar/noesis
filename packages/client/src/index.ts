@@ -21,6 +21,7 @@ import {
   type ServerSecretsReply,
   type ServerSecretsRequest,
   type ServerStatus,
+  type ServerStopping,
   type SessionFrame,
   type SubAgentFrame,
   type UnattendedState,
@@ -116,15 +117,17 @@ const listens = (socketPath: string): boolean =>
   // Asked first because Node throws, outside any promise, for a path too long to be a socket.
   statSync(socketPath, { throwIfNoEntry: false })?.isSocket() ?? false;
 
-const askServer = async (
+const askServer = async <Reply extends ServerStatus>(
   socketPath: string,
   method: string,
   path: string,
-): Promise<ServerStatus | undefined> => {
+  timeoutMs = HANDSHAKE_TIMEOUT_MS,
+  body?: string,
+): Promise<Reply | undefined> => {
   if (!listens(socketPath)) return undefined;
   try {
-    const response = await createSend(socketPath)(method, path, AbortSignal.timeout(HANDSHAKE_TIMEOUT_MS));
-    return await readReply<ServerStatus>(response);
+    const response = await createSend(socketPath)(method, path, AbortSignal.timeout(timeoutMs), body);
+    return await readReply<Reply>(response);
   } catch (cause) {
     if (nobodyListens(cause)) return undefined;
     throw cause;
@@ -133,7 +136,7 @@ const askServer = async (
 
 /** What runs on this socket, whatever protocol version it speaks. Undefined when nothing does. */
 export const readServerStatus = async (socketPath: string): Promise<ServerStatus | undefined> =>
-  await askServer(socketPath, "GET", "server");
+  await askServer<ServerStatus>(socketPath, "GET", "server");
 
 /** A keychain that asks for its password may take the server this long to answer. */
 const SECRETS_TIMEOUT_MS = 30_000;
@@ -162,9 +165,24 @@ export async function requestServerSecrets(
   }
 }
 
-/** Asks the server on this socket to stop. It is gone once the returned process has ended. */
-export const requestServerStop = async (socketPath: string): Promise<ServerStatus | undefined> =>
-  await askServer(socketPath, "POST", "server/stop");
+/** Longer than a server waits for its turns before it stops. */
+const STOP_REPLY_TIMEOUT_MS = 60_000;
+
+/**
+ * Asks the server on this socket to stop, and with `now` not to wait until its turns can stop without
+ * losing anything. It is gone once the returned process has ended.
+ */
+export const requestServerStop = async (
+  socketPath: string,
+  options: { readonly now: boolean },
+): Promise<ServerStopping | undefined> =>
+  await askServer<ServerStopping>(
+    socketPath,
+    "POST",
+    "server/stop",
+    STOP_REPLY_TIMEOUT_MS,
+    JSON.stringify(options),
+  );
 
 type SubmittedCommand = Parameters<NoesisClientPort["interact"]>[1];
 

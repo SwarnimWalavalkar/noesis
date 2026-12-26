@@ -44,6 +44,7 @@ import {
 } from "@noesis/domain";
 import { z } from "zod";
 import { createWorkspaceAuthorityBoundary } from "./authority-state.ts";
+import { closeRun, createRunJournalStore } from "./run-journals.ts";
 import { createReflectionStateStore } from "./reflection-state.ts";
 import { createTriggerStateStore } from "./trigger-state.ts";
 import { createBackup, inspectWorkspaceIntegrity } from "./backup.ts";
@@ -358,49 +359,58 @@ export async function createWorkspaceStore(
     return databaseRef("activity_log", activityId);
   };
   const systemActor: ActorRef = { actorId: "workspace-store", kind: "system" };
+  /** Ends one running turn whose process is gone. The caller holds the transaction. */
+  const interruptTurn = (turnId: string, sessionId: string, interruptedAt: string): void => {
+    const runningCalls = db
+      .prepare(`SELECT tool_call_id
+         FROM tool_calls
+         WHERE turn_id = ? AND status IN ('requested', 'running')
+         ORDER BY action_sequence, tool_call_id`)
+      .all(turnId);
+    for (const call of runningCalls) {
+      const toolCallId = requiredString(call, "tool_call_id");
+      db.prepare(`UPDATE tool_calls
+         SET status = 'failed',
+             response_json = '{"error":"Runtime exited before turn settled","reason":"interrupted"}',
+             completed_at = ?
+         WHERE tool_call_id = ? AND status IN ('requested', 'running')`).run(interruptedAt, toolCallId);
+      recordActivity(systemActor, "tool_call.interrupted", "tool_call", toolCallId, [
+        { sessionId, turnId, reason: "interrupted" },
+      ]);
+    }
+    db.prepare(`UPDATE foreground_turns
+       SET status = 'aborted', settled_at = ?
+       WHERE turn_id = ? AND status = 'running'`).run(interruptedAt, turnId);
+    closeRun(db, turnId, interruptedAt);
+    recordActivity(systemActor, "foreground_turn.interrupted", "foreground_turn", turnId, [
+      {
+        sessionId,
+        reason: "interrupted",
+        toolCallIds: runningCalls.map((call) => requiredString(call, "tool_call_id")),
+      },
+    ]);
+  };
+  /**
+   * Ends what the process that died left running. A turn with a journal stays as it is, because the
+   * runtime continues it or ends it with a reason.
+   */
   const recoverInterruptedRuntimeSessions = (interruptedAt: string): number =>
     database.transaction(() => {
+      db.exec(`DELETE FROM run_journals
+         WHERE run_id NOT IN (SELECT turn_id FROM foreground_turns WHERE status = 'running')`);
       const runningTurns = db
         .prepare(`SELECT turn_id, session_id
            FROM foreground_turns
-           WHERE status = 'running'
+           WHERE status = 'running' AND turn_id NOT IN (SELECT run_id FROM run_journals)
            ORDER BY admitted_at, turn_id`)
         .all();
-      for (const row of runningTurns) {
-        const turnId = requiredString(row, "turn_id");
-        const sessionId = requiredString(row, "session_id");
-        const runningCalls = db
-          .prepare(`SELECT tool_call_id
-             FROM tool_calls
-             WHERE turn_id = ? AND status IN ('requested', 'running')
-             ORDER BY action_sequence, tool_call_id`)
-          .all(turnId);
-        for (const call of runningCalls) {
-          const toolCallId = requiredString(call, "tool_call_id");
-          db.prepare(`UPDATE tool_calls
-             SET status = 'failed',
-                 response_json = '{"error":"Runtime exited before turn settled","reason":"interrupted"}',
-                 completed_at = ?
-             WHERE tool_call_id = ? AND status IN ('requested', 'running')`).run(interruptedAt, toolCallId);
-          recordActivity(systemActor, "tool_call.interrupted", "tool_call", toolCallId, [
-            { sessionId, turnId, reason: "interrupted" },
-          ]);
-        }
-        db.prepare(`UPDATE foreground_turns
-           SET status = 'aborted', settled_at = ?
-           WHERE turn_id = ? AND status = 'running'`).run(interruptedAt, turnId);
-        recordActivity(systemActor, "foreground_turn.interrupted", "foreground_turn", turnId, [
-          {
-            sessionId,
-            reason: "interrupted",
-            toolCallIds: runningCalls.map((call) => requiredString(call, "tool_call_id")),
-          },
-        ]);
-      }
+      for (const row of runningTurns)
+        interruptTurn(requiredString(row, "turn_id"), requiredString(row, "session_id"), interruptedAt);
       const runningSessions = db
         .prepare(`SELECT session_id
            FROM sessions
            WHERE status = 'running'
+             AND session_id NOT IN (SELECT session_id FROM foreground_turns WHERE status = 'running')
            ORDER BY created_at, session_id`)
         .all();
       for (const row of runningSessions) {
@@ -867,7 +877,12 @@ export async function createWorkspaceStore(
     }
     return removed;
   };
-  const operational = createOperationalRepositories(database, recordActivity, readVerifiedFile);
+  const operational = createOperationalRepositories(
+    database,
+    recordActivity,
+    readVerifiedFile,
+    interruptTurn,
+  );
   const jobs = createDurableJobStore(database, recordActivity, (reference) =>
     assertStoredReference(db, reference),
   );
@@ -1284,7 +1299,9 @@ export async function createWorkspaceStore(
     recordDirectEdit,
     inspectIntegrity: async () => await inspectWorkspaceIntegrity(paths, db),
     backup: async (backupRoot: string) => await createBackup(paths, db, backupRoot, now()),
+    freeze: () => db.exec("PRAGMA query_only = ON"),
     close: () => {
+      db.exec("PRAGMA query_only = OFF");
       releaseRuntimeOwner();
       database.close();
     },
@@ -1555,6 +1572,7 @@ function createOperationalRepositories(
     references?: unknown,
   ) => void,
   readRevisionBytes: (storedPath: string, expectedDigest?: string) => Promise<Uint8Array>,
+  interruptTurn: (turnId: string, sessionId: string, interruptedAt: string) => void,
 ): NoesisWorkspaceStore["operational"] {
   const db = database.connection;
   const systemActor: ActorRef = { actorId: "workspace-store", kind: "system" };
@@ -2899,12 +2917,15 @@ function createOperationalRepositories(
       let released = 0;
       let delivered = 0;
       let unresolved = 0;
+      const continues = ({ targetTurnId }: UserIntentRecord): boolean =>
+        request.continuedTurnId !== undefined && targetTurnId === request.continuedTurnId;
       const heldRows = db
         .prepare(`SELECT * FROM user_intents
            WHERE session_id = ? AND status = 'held'
            ORDER BY queue_sequence`)
         .all(request.sessionId)
-        .map(decodeUserIntent);
+        .map(decodeUserIntent)
+        .filter((intent) => !continues(intent));
       for (const intent of heldRows) {
         if (intent.steerOrigin === "queued") {
           db.prepare(`UPDATE user_intents
@@ -2936,7 +2957,8 @@ function createOperationalRepositories(
            WHERE session_id = ? AND status = 'dispatching'
            ORDER BY queue_sequence`)
         .all(request.sessionId)
-        .map(decodeUserIntent);
+        .map(decodeUserIntent)
+        .filter((intent) => !continues(intent));
       for (const intent of rows) {
         const turnStatus = targetTurnStatus(intent.targetTurnId, request.sessionId);
         const messageState = userIntentMessageState(intent);
@@ -3971,6 +3993,16 @@ function createOperationalRepositories(
             .finish(),
         );
       },
+      interrupt: async ({
+        turnId,
+        sessionId,
+        interruptedAt,
+      }: Parameters<OperationalRepositories["foregroundTurns"]["interrupt"]>[0]) =>
+        database.transaction(() => {
+          interruptTurn(turnId, sessionId, interruptedAt);
+          db.prepare(`UPDATE sessions SET status = 'aborted', updated_at = ?
+             WHERE session_id = ? AND status = 'running'`).run(interruptedAt, sessionId);
+        }),
       settle: async (
         request: Parameters<NoesisWorkspaceStore["operational"]["foregroundTurns"]["settle"]>[0],
       ) => {
@@ -4004,6 +4036,7 @@ function createOperationalRepositories(
             request.settledAt,
             requiredString(turn, "session_id"),
           );
+          closeRun(db, request.turnId, request.settledAt);
           recordActivity(
             systemActor,
             `foreground_turn.${request.status}`,
@@ -4014,6 +4047,7 @@ function createOperationalRepositories(
         });
       },
     }),
+    runJournals: createRunJournalStore(database),
     sessions: Object.freeze({
       get: async (sessionId: string) =>
         decodeOptional(
@@ -4246,6 +4280,13 @@ function createOperationalRepositories(
           .prepare("SELECT * FROM action_reviews WHERE session_id = ? ORDER BY reviewed_at, rowid")
           .all(sessionId)
           .map(decodeActionReview),
+      findForCall: async (callId: string) =>
+        decodeOptional(
+          db
+            .prepare("SELECT * FROM action_reviews WHERE call_id = ? ORDER BY reviewed_at DESC, rowid DESC")
+            .get(callId),
+          decodeActionReview,
+        ),
       listDenied: async (sessionId: string, limit: number) =>
         db
           .prepare(`SELECT * FROM action_reviews WHERE session_id = ? AND user_decision = 'denied'
@@ -4259,7 +4300,10 @@ function createOperationalRepositories(
       },
       cancelWaiting: async (cancelledAt: string) => {
         db.prepare(`UPDATE action_reviews SET user_decision = 'cancelled', user_decided_at = ?
-           WHERE verdict = 'flag' AND user_decision IS NULL`).run(cancelledAt);
+           WHERE verdict = 'flag' AND user_decision IS NULL
+             AND (subagent_id IS NOT NULL OR turn_id NOT IN (SELECT run_id FROM run_journals))`).run(
+          cancelledAt,
+        );
       },
     }),
     triggers: createTriggerStateStore(database),
@@ -4618,6 +4662,12 @@ function createOperationalRepositories(
           .map(decodeSubAgentModelCall),
       recoverInterrupted: async (interruptedAt: string) =>
         database.transaction(() => {
+          // A turn that goes on already has the messages that started it.
+          db.prepare(`UPDATE agent_messages SET status = 'delivered', delivered_at = ?
+            WHERE status = 'claimed' AND message_id IN (
+              SELECT mailbox.value FROM run_journals AS journals
+              JOIN messages AS prompt ON prompt.message_id = journals.run_id || ':user'
+              JOIN json_each(prompt.metadata_json, '$.mailboxMessageIds') AS mailbox)`).run(interruptedAt);
           const activeTasks = db
             .prepare("SELECT task_id FROM sub_agent_tasks WHERE status IN ('pending', 'running')")
             .all();

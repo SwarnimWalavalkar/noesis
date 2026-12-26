@@ -1091,6 +1091,10 @@ describe("Noesis TUI reducer", () => {
     expect(
       texts(withLocalNotes([prompt, steer, reply], [prompt, steer, note("after steer"), reply])),
     ).toEqual(["first", "steer", "after steer", "done"]);
+    // One that Noesis recorded comes with the reload, and is shown once.
+    expect(
+      texts(withLocalNotes([prompt, { ...note("kept"), messageId: "m-5" }, reply], [prompt, note("kept")])),
+    ).toEqual(["first", "kept", "done"]);
     // Between two turns, and after the nearest surviving entry when its own predecessor is gone.
     expect(texts(withLocalNotes([prompt, reply, next], [prompt, reply, note("between"), next]))).toEqual([
       "first",

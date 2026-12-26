@@ -84,6 +84,8 @@ export interface ReviewedAgent {
   readonly refuseFlagged?: string;
   /** Set when the built-in trigger started this work as a reflection pass, as its inbox item says. */
   readonly reflectionPass?: boolean;
+  /** Set when the turn goes on after a restart. A call it makes again is not judged a second time. */
+  readonly continued?: boolean;
   /** The tools of the turn's frozen catalog, so the reviewer learns what a named one does. */
   readonly tools?: () => readonly ReviewedTool[];
 }
@@ -430,6 +432,10 @@ export function createActionReviews(options: ActionReviewOptions) {
     }
   };
 
+  const denied = (reason: string | undefined) => ({
+    allowed: false as const,
+    message: `The user denied this action. ${reason === undefined ? "They gave no reason." : `Their reason: ${reason}`}`,
+  });
   const askUser = async (
     agent: ReviewedAgent,
     action: ToolAction,
@@ -475,8 +481,29 @@ export function createActionReviews(options: ActionReviewOptions) {
           ? "This action was cancelled before the user decided about it."
           : answer.action === "unavailable"
             ? `This action needs the user's approval and did not run. ${answer.message}`
-            : `The user denied this action. ${reason === undefined ? "They gave no reason." : `Their reason: ${reason}`}`,
+            : denied(reason).message,
     };
+  };
+
+  /** What was already decided about a call that a turn makes again after a restart. */
+  const decidedBefore = async (
+    agent: ReviewedAgent,
+    action: ToolAction,
+    record: ActionReviewRecord,
+  ): Promise<ToolActionDecision> => {
+    const { userDecision, tool, reason } = record;
+    if (record.verdict === "allow" || userDecision?.decision === "approved") return { allowed: true };
+    if (userDecision?.decision === "denied") return denied(userDecision.reason);
+    const refused = userDecision ? userDecision.reason : agent.refuseFlagged;
+    if (userDecision || refused !== undefined)
+      return {
+        allowed: false,
+        message: refused ?? "This action was cancelled before the user decided about it.",
+      };
+    await options.onFlagged(agent, { tool, reason, state: "waiting" });
+    return await askUser(agent, action, record).finally(
+      async () => await options.onFlagged(agent, { tool, reason, state: "over" }),
+    );
   };
 
   /** Reviews the actions of one agent's turn. */
@@ -495,6 +522,13 @@ export function createActionReviews(options: ActionReviewOptions) {
       if (action.effect === "read") return { allowed: true };
       const resume = await options.pauseTimeLimits(action.executionId);
       try {
+        const earlier = agent.continued ? await options.records.findForCall(action.callId) : undefined;
+        if (earlier) {
+          const decision = await decidedBefore(agent, action, earlier);
+          entry.decision =
+            earlier.verdict === "allow" ? undefined : decision.allowed ? "approved" : "did not run";
+          return decision;
+        }
         const startedAt = performance.now();
         const judgement = await judge(agent, action, recent);
         const record = createConditionalObject({

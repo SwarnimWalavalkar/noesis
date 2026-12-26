@@ -1067,7 +1067,36 @@ export interface AgentRuntimeRequest {
   }[];
   /** Present on the product application path; legacy package tests may omit it until HL-11. */
   readonly frozenTurnPlan?: FrozenTurnPlan;
+  /** Where the run keeps what it needs to go on in another process. Without it a crash ends the run. */
+  readonly journal?: AgentRunJournal;
+  /** Go on with a run that another process started, instead of starting one with `prompt`. */
+  readonly resume?: AgentRunResume;
 }
+/** Durable place for one run's recovery state. Header and writes belong to the runtime that wrote them. */
+export interface AgentRunJournal {
+  readonly open: (header: JsonValue, writes: JsonValue) => Promise<void>;
+  readonly append: (writes: JsonValue) => Promise<void>;
+  /** The run was interrupted on purpose and must never go on. */
+  readonly discard: () => Promise<void>;
+}
+export interface AgentRunResume {
+  readonly header: JsonValue;
+  readonly entries: readonly JsonValue[];
+  /** When the run last wrote its journal. */
+  readonly writtenAt: string;
+  /** What the first process already delivered, so that nothing is delivered twice. */
+  readonly delivered: {
+    readonly assistantMessages: readonly AgentAssistantMessageBoundary[];
+    readonly reasoningMessages: number;
+    readonly steers: readonly string[];
+  };
+  readonly nextTimelineSequence: number;
+}
+/** The run cannot be rebuilt exactly as it was, so it must end where it stopped. */
+export const agentRunNotResumable = (reason: string): Error =>
+  Object.assign(new Error(reason), { code: "run-not-resumable" });
+export const isAgentRunNotResumable = (cause: unknown): cause is Error =>
+  cause instanceof Error && "code" in cause && cause.code === "run-not-resumable";
 export interface AgentActionStartEvent {
   readonly type: "tool-start";
   /** Adapter-neutral stable identity for the lifetime of this action. */
@@ -1113,6 +1142,8 @@ export interface AgentReasoningBoundary {
 }
 export type AgentRuntimeEvent =
   | { readonly type: "notice"; readonly text: string }
+  /** A run that another process started goes on from here. */
+  | { readonly type: "resumed"; readonly timelineSequence: number; readonly createdAt: string }
   | {
       readonly type: "delta";
       readonly text: string;
@@ -1202,6 +1233,10 @@ export interface NoesisAgentRuntime {
    */
   readonly remind?: (trailId: string, text: string) => Promise<AgentSteerResult>;
   readonly abort: (trailId: string) => Promise<void>;
+  /** From now on every run waits before its next model request or tool call, and starts neither. */
+  readonly holdAtSafePoints?: () => void;
+  /** Whether the run waits like that. Ending the process then loses nothing. */
+  readonly isAtSafePoint?: (trailId: string) => boolean;
 }
 export interface StructuredInferencePort {
   readonly run: <T>(
