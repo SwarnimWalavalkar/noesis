@@ -1234,6 +1234,12 @@ export interface CapabilityLifecycleStore {
   readonly listTurnLoads: (
     turnId: string,
   ) => Promise<readonly { readonly capabilityId: string; readonly capabilityRevisionId: string }[]>;
+  /** The Capabilities with a revision whose evidence cites this turn. */
+  readonly listLearnedFromTurn: (turnId: string) => Promise<readonly string[]>;
+  /** The current revisions that were published since then, oldest first. */
+  readonly listPublishedSince: (
+    since: string,
+  ) => Promise<readonly import("@noesis/domain").CapabilityBinding[]>;
   /** The outcomes that were judged for one turn. */
   readonly listTurnOutcomes: (
     turnId: string,

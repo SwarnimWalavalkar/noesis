@@ -2072,15 +2072,17 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
         { turnId: ${JSON.stringify(judged)}, capabilityId: "none", result: "hurt", reason: "It was wrong." }] }));
       return tried;`;
     const results: string[] = [];
-    let steps: readonly (() => string)[] = [];
+    let steps: readonly (() => string | Promise<string>)[] = [];
     const { root, home, host } = await startServer(
       async ({ lastUserText, context }) => {
+        if (lastUserText === "Learn this." && context.messages.at(-1)?.role !== "toolResult")
+          return execute(attempts({ meanwhile: undefined }, "none"));
         if (lastUserText !== "Write the journal." && lastUserText !== "Look back yourself.") return "Done.";
         const start = context.messages.findLastIndex(({ role }) => role === "user");
         const done = context.messages.slice(start).filter(({ role }) => role === "toolResult");
         if (done.length > 0) results.push(JSON.stringify(done.at(-1)).replaceAll("\\", ""));
         const next = steps[done.length];
-        return next ? execute(next()) : "I looked back.";
+        return next ? execute(await next()) : "I looked back.";
       },
       {
         triggers: { checkMs: 5, now: () => now },
@@ -2212,21 +2214,28 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
     const mine = await say(root, "Hello.");
     const followed = follow(host, mine, (await host.readSession(mine)).sequence);
     const running: { turnId?: string } = {};
+    const tryAll = () =>
+      attempts(
+        {
+          third: undefined,
+          fourth: undefined,
+          fifth: [inBeta],
+          sixth: [inAlpha],
+          seventh: [running.turnId ?? ""],
+        },
+        inBeta,
+      );
+    const since = (project: string) =>
+      `return await tools.history.digest({ since: "2026-01-01T00:00:00Z", project: ${JSON.stringify(project)} });`;
     steps = [
       () => "return await tools.history.digest({}).catch(({ message }) => message);",
-      () =>
-        `return await tools.history.digest({ since: "2026-01-01T00:00:00Z", project: ${JSON.stringify(beta)} });`,
-      () =>
-        attempts(
-          {
-            third: undefined,
-            fourth: undefined,
-            fifth: [inBeta],
-            sixth: [inAlpha],
-            seventh: [running.turnId ?? ""],
-          },
-          inBeta,
-        ),
+      () => since(beta),
+      // Another session publishes while this turn works. It gets to see that before it creates its own.
+      async () => {
+        await say(root, "Learn this.");
+        return tryAll();
+      },
+      tryAll,
     ];
     await host.interact(mine, { type: "submit", text: "Look back yourself." });
     await vi.waitFor(async () => {
@@ -2236,15 +2245,30 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
     await followed.settled();
     expect(results[0]).toContain("Give `since`");
     expect(await read(mine)).toEqual(["Beta one.", "Beta two."]);
-    expect(results[2]).toContain(
+    expect(results[2]).toMatch(
+      /"third":"library_changed","fourth":"library_changed","fifth":"library_changed"/u,
+    );
+    expect(
+      (await workspace.operational.toolCalls.listForSession(mine)).find(
+        ({ toolName }) => toolName === "capabilities.refine",
+      )?.response,
+    ).toMatchObject({ output: { changed: [{ name: "meanwhile", guidance: "meanwhile" }] } });
+    expect(results[3]).toContain(
       '"third":"activated","fourth":"failed: Only one Capability decision of a turn',
     );
-    expect(results[2]).toContain('"fifth":"activated"');
-    expect(results[2]).toContain(
+    expect(results[3]).toContain('"fifth":"activated"');
+    expect(results[3]).toContain(
       `"sixth":"failed: Turn ${inAlpha} has not ended, or this turn has not read it`,
     );
-    expect(results[2]).toContain('"seventh":"failed: evidenceTurns is for earlier turns.');
-    expect(results[2]).toContain('"judged":"not_loaded"');
+    expect(results[3]).toContain('"seventh":"failed: evidenceTurns is for earlier turns.');
+    expect(results[3]).toContain('"judged":"not_loaded"');
+
+    // Whoever reads a turn later sees what was already learned from it.
+    results.length = 0;
+    steps = [() => since(alpha)];
+    await say(root, "Look back yourself.");
+    expect(results[0]).toMatch(/"ledTo":\[[^\]]*"name":"first"/u);
+    expect(results[0]).toMatch(/"ledTo":\[[^\]]*"name":"second"/u);
   }, 30_000);
 
   test("what agents tell each other is unattended work, and a trigger's report is seen at once", async () => {

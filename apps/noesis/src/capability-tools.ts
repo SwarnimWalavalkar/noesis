@@ -9,6 +9,7 @@ import {
   type CapabilityLifecycleRevision,
   CapabilityScopeSchema,
   capabilityDocumentInFolderFormat,
+  capabilityGuidance,
   EvidenceRefSchema,
   FileRevisionRefSchema,
   ProjectRefSchema,
@@ -23,12 +24,14 @@ import {
   capabilityWorkingDocumentPath,
   capabilityWorkingFolderPath,
   CapabilityDecisionSchema,
-  CapabilityPublicationResultSchema,
+  CapabilityRefinementResultSchema,
   type CapabilityProgramLibrary,
   type CapabilityPublisher,
+  type UnseenCapability,
 } from "@noesis/learning";
 import { defineTool, type ToolDefinition } from "@noesis/tools";
 import { folderProgramFilesForExport } from "./program-library.ts";
+import { cut } from "./turn-digest.ts";
 import type { CapabilityLifecyclePageCursor, NoesisWorkspaceStore } from "@noesis/workspace";
 import { z } from "zod";
 
@@ -37,6 +40,9 @@ const DEFAULT_INSPECTION_PAGE_SIZE = 10;
 const MAX_INSPECTION_PAGE_SIZE = 25;
 const DEFAULT_MATERIAL_CHARACTERS = 8_000;
 const MAX_MATERIAL_CHARACTERS = 16_000;
+/** What was published meanwhile fits into what one result shows. The next attempt gives the rest. */
+const UNSEEN_CAPABILITIES = 5;
+const UNSEEN_GUIDANCE_CHARACTERS = 4_000;
 const PaginationInputFields = {
   cursor: z.number().int().nonnegative().optional(),
   limit: z.number().int().min(1).max(MAX_INSPECTION_PAGE_SIZE).optional(),
@@ -351,6 +357,10 @@ const citesTurns = (request: unknown): boolean =>
       ]),
     })
     .safeParse(request).success;
+
+/** What a recorded decision came to. */
+const publishedAs = (response: unknown) =>
+  z.object({ output: CapabilityRefinementResultSchema }).safeParse(response).data?.output;
 
 function definitionInspection(definition: CapabilityDefinition) {
   return Object.freeze({
@@ -712,9 +722,9 @@ export function createCapabilityTools(options: CreateCapabilityToolsOptions): re
     name: "capabilities.refine",
     label: "Refine Capability",
     description:
-      "Publish one complete foreground Capability decision exactly as authored. The host supplies authoritative turn evidence and performs immutable recording, stale-write checks, gating, and binding updates without another model call. evidenceTurns cites earlier turns the decision rests on. Each must have ended, and an earlier execute call of this turn must have returned it from history.digest, or it is in this session. A turn may publish one decision that rests on itself, and any number that cite earlier turns. A turn that a trigger started and that read on from its last run with history.digest must cite turns from there for each decision.",
+      "Publish one complete foreground Capability decision exactly as authored. The host supplies authoritative turn evidence and performs immutable recording, stale-write checks, gating, and binding updates without another model call. evidenceTurns cites earlier turns the decision rests on. Each must have ended, and an earlier execute call of this turn must have returned it from history.digest, or it is in this session. A turn may publish one decision that rests on itself, and any number that cite earlier turns. A turn that a trigger started and that read on from its last run with history.digest must cite turns from there for each decision. `library_changed` means that nothing was created, because somebody else published the Capabilities in `changed` while this turn worked. Return them, and decide again in a later execute call.",
     inputSchema: CapabilityRefineInputSchema,
-    outputSchema: CapabilityPublicationResultSchema,
+    outputSchema: CapabilityRefinementResultSchema,
     effect: (decision) => ({
       effect: decision.decision === "no_change" ? "read" : "write",
       resource:
@@ -767,7 +777,11 @@ export function createCapabilityTools(options: CreateCapabilityToolsOptions): re
           throw new Error(
             "This turn looks back at earlier ones, so it must cite those its decision rests on in evidenceTurns",
           );
-        if (refinementCalls.find((call) => !citesTurns(call.request))?.toolCallId !== context.callId)
+        const own = refinementCalls.find(({ request, response }) => {
+          const status = publishedAs(response)?.status;
+          return !citesTurns(request) && status !== "stale" && status !== "library_changed";
+        });
+        if (own?.toolCallId !== context.callId)
           throw new Error(
             "Only one Capability decision of a turn may rest on that turn. Cite earlier turns that you read in evidenceTurns for any other",
           );
@@ -835,11 +849,54 @@ export function createCapabilityTools(options: CreateCapabilityToolsOptions): re
         throw new Error(
           "Cite turns of one project only to publish for that project, and never for one session",
         );
+      /** Only what an earlier execute call returned can have been seen, and that is read from its record. */
+      const unseen = async (): Promise<readonly UnseenCapability[]> => {
+        const seen = new Set<string>();
+        const own = new Set<string>();
+        for (const { executionId, response } of refinementCalls) {
+          const output = publishedAs(response);
+          if (output?.status === "library_changed") {
+            if (executionId !== context.executionId)
+              for (const { capabilityRevisionId } of output.changed) seen.add(capabilityRevisionId);
+          } else if (output && "capabilityId" in output && output.status !== "stale")
+            own.add(output.capabilityId);
+        }
+        const bindings = (
+          await options.workspace.capabilities.listPublishedSince(userMessage.createdAt)
+        ).filter(
+          ({ capabilityId, revision }) => !own.has(capabilityId) && !seen.has(revision.capabilityRevisionId),
+        );
+        const described = await Promise.all(
+          bindings.slice(0, UNSEEN_CAPABILITIES).map(async (binding) => {
+            const [definition, lifecycle] = await Promise.all([
+              options.workspace.capabilities.getDefinition(binding.capabilityId),
+              options.workspace.capabilities.getRevision(binding.revision),
+            ]);
+            if (!definition || !lifecycle) return [];
+            const document = await options.workspace.reads.readRevision(
+              capabilityDocumentRevision(lifecycle),
+            );
+            return [
+              {
+                capabilityId: binding.capabilityId,
+                capabilityRevisionId: binding.revision.capabilityRevisionId,
+                bindingRevision: binding.revisionNumber,
+                name: definition.name,
+                applicability: definition.applicability,
+                guidance: cut(capabilityGuidance(decoder.decode(document)), UNSEEN_GUIDANCE_CHARACTERS),
+                state: binding.state,
+                scope: binding.scope,
+              },
+            ];
+          }),
+        );
+        return described.flat();
+      };
       const interpretation =
         decision.decision === "create" || decision.decision === "revise"
           ? decision.proposal.rationale
           : decision.reason;
-      return await options.publisher.publish(
+      return await options.publisher.publishWhenSeen(
         decision,
         {
           project: reflected ?? options.project,
@@ -853,6 +910,7 @@ export function createCapabilityTools(options: CreateCapabilityToolsOptions): re
           programResolver: options.programResolver,
           ...(options.dryRun && { checkOnly: true }),
         },
+        options.dryRun ? async () => [] : unseen,
         context.signal,
       );
     },

@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import {
   CapabilityDecisionSchema,
   CapabilityPublicationResultSchema,
+  CapabilityRefinementResultSchema,
   ProgramPromotionResultSchema,
 } from "@noesis/learning";
 import { CAPABILITY_REFLECTION_JOB_KIND, SESSION_REVIEW_JOB_KIND } from "@noesis/runtime";
@@ -118,12 +119,12 @@ export async function compareDryRun(
   for (const call of callsOf("capabilities.refine", "completed", "failed")) {
     const described = describeDecision(inputOf(call));
     if (described === undefined) continue;
-    const result = z.object({ output: CapabilityPublicationResultSchema }).safeParse(call.response)
+    const result = z.object({ output: CapabilityRefinementResultSchema }).safeParse(call.response)
       .data?.output;
     const problem =
       call.status === "failed"
         ? ErrorSchema.parse(call.response)
-        : result?.status === "stale"
+        : result?.status === "stale" || result?.status === "library_changed"
           ? result.message
           : undefined;
     if (problem === undefined) decisions.push(described);
@@ -168,10 +169,10 @@ export async function compareDryRun(
   const published = (source: string, found: readonly DurableJobRecord[]): readonly string[] =>
     found.flatMap((job) =>
       (JobResultSchema.safeParse(job.result).data ?? []).flatMap((result) =>
-        result.status === "no_change" || result.status === "stale"
+        !("capabilityId" in result) || result.status === "stale"
           ? []
           : [
-              `${result.status}${"capabilityId" in result ? ` “${nameOf(result.capabilityId)}”` : ""}: ${oneLine(result.message)} (${source}, ${job.completedAt?.slice(0, 16) ?? ""})`,
+              `${result.status} “${nameOf(result.capabilityId)}”: ${oneLine(result.message)} (${source}, ${job.completedAt?.slice(0, 16) ?? ""})`,
             ],
       ),
     );

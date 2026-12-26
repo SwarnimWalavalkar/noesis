@@ -1,4 +1,4 @@
-import { CapabilityPublicationResultSchema } from "@noesis/learning";
+import { CapabilityRefinementResultSchema } from "@noesis/learning";
 import { createConditionalObject, JsonValueSchema, toJsonValue } from "@noesis/domain";
 import type { TriggerSummary, UnreadResult } from "@noesis/protocol";
 import { MODEL_OUTPUT_BYTES } from "@noesis/runtime-pi";
@@ -80,6 +80,8 @@ const DigestTurnSchema = z.strictObject({
       judged: z.enum(["helped", "hurt", "unclear"]).exactOptional(),
     }),
   ),
+  /** The Capabilities that already rest on this turn, whoever published them. */
+  ledTo: z.array(z.strictObject({ capabilityId: z.string(), name: z.string() })).exactOptional(),
   failedCalls: z.array(
     z.strictObject({
       tool: z.string(),
@@ -204,7 +206,7 @@ export const ErrorSchema = z
 
 const RefineCallSchema = z.object({
   request: z.object({ input: z.object({ evidenceTurns: z.array(z.string()) }) }),
-  response: z.object({ output: CapabilityPublicationResultSchema }),
+  response: z.object({ output: CapabilityRefinementResultSchema }),
 });
 
 /** The turn that reads, or the one that an agent reads for. */
@@ -307,7 +309,8 @@ export function createTurnDigest(options: TurnDigestOptions) {
     turn: SettledTurnRecord,
     sessionMessages: readonly MessageRecord[],
     visible: (capabilityId: string) => Promise<string | undefined>,
-    showJudgments: boolean,
+    /** What was judged and learned since. A dry run works without it. */
+    showHindsight: boolean,
     /** How much of its usual length the description may have. */
     share: number,
   ): Promise<DigestTurn> => {
@@ -321,7 +324,7 @@ export function createTurnDigest(options: TurnDigestOptions) {
     );
     const failed = calls.filter(({ status }) => ["failed", "denied", "ambiguous"].includes(status));
     const others = calls.filter((call) => !failed.includes(call) && call.toolName !== WRAPPER_TOOL);
-    const outcomes = showJudgments ? await capabilities.listTurnOutcomes(turn.turnId) : [];
+    const outcomes = showHindsight ? await capabilities.listTurnOutcomes(turn.turnId) : [];
     const loads = (
       await Promise.all(
         (await capabilities.listTurnLoads(turn.turnId)).map(async ({ capabilityId }) => {
@@ -329,6 +332,16 @@ export function createTurnDigest(options: TurnDigestOptions) {
           const judged = outcomes.find((outcome) => outcome.capabilityId === capabilityId)?.result;
           return name === undefined ? [] : [{ capabilityId, name, ...(judged && { judged }) }];
         }),
+      )
+    ).flat();
+    const ledTo = (
+      await Promise.all(
+        (showHindsight ? await capabilities.listLearnedFromTurn(turn.turnId) : []).map(
+          async (capabilityId) => {
+            const name = await visible(capabilityId);
+            return name === undefined ? [] : [{ capabilityId, name }];
+          },
+        ),
       )
     ).flat();
     const omitted = {
@@ -359,6 +372,7 @@ export function createTurnDigest(options: TurnDigestOptions) {
         .slice(0, part(CALLS))
         .map((call) => cut(`${call.toolName} ${RequestSchema.parse(call.request)}`, part(CALL_CHARACTERS))),
     })
+      .addOptional(ledTo.length > 0 ? { ledTo: ledTo.slice(0, part(LOADED_CAPABILITIES)) } : undefined)
       .addOptional(Object.values(omitted).some((count) => count > 0) ? { omitted } : undefined)
       .finish();
   };
@@ -439,7 +453,7 @@ export function createTurnDigest(options: TurnDigestOptions) {
         const parsed = RefineCallSchema.safeParse(call);
         if (!parsed.success || call.turnId === turnId) return [];
         const { output } = parsed.data.response;
-        if (output.status === "no_change" || output.status === "stale") return [];
+        if (!("capabilityId" in output) || output.status === "stale") return [];
         const cited = await Promise.all(parsed.data.request.input.evidenceTurns.map(records.sequenceOf));
         // The last completed run settled after the turns it covered too, and none of those are read again.
         if (!cited.some((sequence) => sequence !== undefined && sequence > after)) return [];
@@ -597,7 +611,7 @@ export function createTurnDigest(options: TurnDigestOptions) {
         name: "history.digest",
         label: "Read past turns",
         description:
-          "Read what happened in Noesis, in bounded pages: the turns that settled, in the order they settled, grouped by project and session, with who said what, the reply, the calls, and what failed. In a turn that a trigger started, without `since`, it goes on after the turns that the last completed run of that trigger read (the first run: the last 7 days), and leaves out the turns that this trigger started. Every other turn gives `since`, a time with its offset such as 2027-03-31T09:00:00+02:00. `project` is the absolute directory of one project, with a place of its own. `sessionId` reads one session from its start and moves no place. `library: true` puts the Capability library with track records and load counts, and the triggers, before the turns. `said` names who spoke: only `user` is the user. Return each page whole from its own execute call, which is as much as one result shows, and call it again with `next` as `after`, and the same other arguments, until `next` is null. Only turns that came back to you unchanged count as read. It is a map: open any session in full with history.open_session.",
+          "Read what happened in Noesis, in bounded pages: the turns that settled, in the order they settled, grouped by project and session, with who said what, the reply, the calls, what failed, and in `ledTo` the Capabilities that already rest on a turn. In a turn that a trigger started, without `since`, it goes on after the turns that the last completed run of that trigger read (the first run: the last 7 days), and leaves out the turns that this trigger started. Every other turn gives `since`, a time with its offset such as 2027-03-31T09:00:00+02:00. `project` is the absolute directory of one project, with a place of its own. `sessionId` reads one session from its start and moves no place. `library: true` puts the Capability library with track records and load counts, and the triggers, before the turns. `said` names who spoke: only `user` is the user. Return each page whole from its own execute call, which is as much as one result shows, and call it again with `next` as `after`, and the same other arguments, until `next` is null. Only turns that came back to you unchanged count as read. It is a map: open any session in full with history.open_session.",
         inputSchema: DigestInputSchema,
         outputSchema: DigestSchema.transform(toJsonValue),
         effect: () => ({ effect: "read", resource: "noesis-history:digest", estimatedCost: 0 }),

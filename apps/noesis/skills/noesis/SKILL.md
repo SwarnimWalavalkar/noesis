@@ -261,7 +261,7 @@ Write the weekly review of this project. Read `return await tools.history.digest
 - The file tools write only in the `project` of the run and in the home. Set `project` to where the result goes, also when the run reads all projects.
 - It is a map and cuts long texts. Open a turn with `history.open_session` before you decide something from it.
 
-A loop may also learn. When it read on from its last run, it can publish several decisions with `capabilities.refine`, and each must cite turns from there in `evidenceTurns`. It can judge with `capabilities.record_outcomes` how Capabilities served those turns. Follow [Reflection](#reflection) for how to judge and what to change. Say in the prompt what to look for, and keep loops few: two that learn from the same turns make the same Capability twice.
+A loop may also learn. When it read on from its last run, it can publish several decisions with `capabilities.refine`, and each must cite turns from there in `evidenceTurns`. It can judge with `capabilities.record_outcomes` how Capabilities served those turns. Follow [Reflection](#reflection) for how to judge and what to change. Say in the prompt what to look for. Several loops may read the same turns, so look at what is already learned before you create something. A turn's `ledTo` names the Capabilities that already rest on it. Revise one of those when it covers the same thing, and leave it alone when it already says enough.
 
 ## Choose the smallest lasting form
 
@@ -296,6 +296,7 @@ Use `noesis.search("capability inspect refine")` to rediscover the relevant tool
 - New portable Capabilities normally remain globally eligible and semantically `relevant`. Narrow to the current project or session only when the behavior truly belongs there. A project Program effect requires current-project scope; promote the Program to attach it to a global Capability. A Program effect resolves the project Program first, so after promotion set the effect's `scope: "global"` to attach the global copy. A global Program effect works under any scope.
 - Use `always` only when the behavior should apply to every eligible turn.
 - Inspect the binding revision immediately before revising, pausing, restoring, or retargeting. Treat a stale result as a request to re-inspect, not permission to overwrite newer state.
+- A `create` that returns `library_changed` created nothing. `changed` has the Capabilities that somebody else published while this turn worked, with their guidance. Return them from `execute` and read them. Then, in a later `execute` call, revise the one that covers the same thing with its `bindingRevision`, drop yours, or send the same `create` again when it is really something else.
 - Describe consequences truthfully. Credential export, recovery or audit control, and irreversible external action without foreground user intent remain protected.
 - A published revision affects formally frozen behavior from a later turn; it does not mutate the current turn plan. You may still use a Program saved during the current turn through its ordinary runner.
 - Reflection reads this turn later too. What you publish now spares it the work.
