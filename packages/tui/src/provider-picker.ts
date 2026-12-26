@@ -163,18 +163,13 @@ export function createTuiProviderPickerOrchestration(options: {
           options.tui.requestRender();
           return;
         }
-        if (!options.runtime.disconnectProvider) {
-          notice = "Disconnecting providers isn't available here.";
-          options.tui.requestRender();
-          return;
-        }
         notice = undefined;
         confirmationProvider = selected.value;
         options.tui.requestRender();
       };
       const confirmDisconnect = (): void => {
         const providerId = confirmationProvider;
-        if (!providerId || disconnecting || !options.runtime.disconnectProvider) return;
+        if (!providerId || disconnecting) return;
         disconnecting = true;
         options.tui.requestRender();
         void options.runtime.disconnectProvider(providerId).then(
@@ -247,27 +242,21 @@ export function createTuiProviderPickerOrchestration(options: {
         margin: 1,
       });
       handle.focus();
-      const status = options.runtime.providerAuthStatus;
       const selection = active;
-      if (status) {
-        void Promise.all(
-          items.map(async (item) => {
-            try {
-              statuses.set(item.value, await status(item.value));
-              statusFailures.delete(item.value);
-            } catch {
-              statusFailures.add(item.value);
-            }
-          }),
-        ).then(() => {
-          if (!handle || active !== selection) return;
-          rebuild();
-          options.tui.requestRender();
-        });
-      } else {
-        for (const item of items) statusFailures.add(item.value);
+      void Promise.all(
+        items.map(async (item) => {
+          try {
+            statuses.set(item.value, await options.runtime.providerAuthStatus(item.value));
+            statusFailures.delete(item.value);
+          } catch {
+            statusFailures.add(item.value);
+          }
+        }),
+      ).then(() => {
+        if (!handle || active !== selection) return;
         rebuild();
-      }
+        options.tui.requestRender();
+      });
       return active;
     },
     ownsKeyboardFocus: () => Boolean(handle?.isFocused()),

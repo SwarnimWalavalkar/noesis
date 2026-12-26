@@ -1,4 +1,5 @@
 export * from "./events.ts";
+export * from "./form-validation.ts";
 export * from "./handshake.ts";
 export * from "./interaction.ts";
 export * from "./learning.ts";
@@ -9,3 +10,5 @@ export * from "./port.ts";
 export * from "./reminders.ts";
 export * from "./requests.ts";
 export * from "./sessions.ts";
+export * from "./sign-in.ts";
+export * from "./wire.ts";

@@ -81,8 +81,7 @@ export interface LearningAuditOverlay extends Component {
 }
 
 export interface CreateLearningAuditOverlayOptions {
-  readonly runtime: Pick<NoesisClientPort, "inspectLearningAudit" | "manageCapability"> &
-    Required<Pick<NoesisClientPort, "inspectLearningAudit">>;
+  readonly runtime: Pick<NoesisClientPort, "inspectLearningAudit" | "manageCapability">;
   readonly sessionId: string;
   readonly colorEnabled: boolean;
   readonly height: () => number;
@@ -210,13 +209,8 @@ export function createLearningAuditOverlay(options: CreateLearningAuditOverlayOp
   };
 
   const mutateCapability = async (
-    intent: Parameters<NonNullable<NoesisClientPort["manageCapability"]>>[0],
+    intent: Parameters<NoesisClientPort["manageCapability"]>[0],
   ): Promise<void> => {
-    if (!options.runtime.manageCapability) {
-      notice = "Capability management isn't available here.";
-      render();
-      return;
-    }
     busy = "Updating capability…";
     render();
     try {

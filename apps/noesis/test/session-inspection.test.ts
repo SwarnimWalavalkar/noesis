@@ -183,7 +183,10 @@ test("Pi codemode changes the session's reasoning level and title, effective fro
       },
     });
     // Settlement keeps the changes made during the turn.
-    expect(runtime.getTrail(trail.trailId)).toMatchObject({ title: "Session control", thinkingLevel: "off" });
+    expect(await runtime.getTrail(trail.trailId)).toMatchObject({
+      title: "Session control",
+      thinkingLevel: "off",
+    });
     expect((await runtime.debug.workspace.operational.sessions.get(trail.trailId))?.title).toBe(
       "Session control",
     );

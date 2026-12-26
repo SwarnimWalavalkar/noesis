@@ -28,8 +28,6 @@ export interface ApplicationHostOptions {
   readonly recoverInterruptedOperations: boolean;
   readonly workspaceTrusted: boolean;
   readonly enableMcp: boolean;
-  /** Opens an MCP sign-in page on the machine the host runs on. */
-  readonly openUrl: (url: string) => Promise<void>;
   /** Defaults to the models and credentials under the configured home. */
   readonly services?: PiModelServices;
 }
@@ -65,7 +63,6 @@ export async function createApplicationHost(
         }),
         requests,
         workspaceTrusted: options.workspaceTrusted,
-        openUrl: options.openUrl,
       })
     : undefined;
   try {

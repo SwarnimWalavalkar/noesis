@@ -32,6 +32,8 @@ export interface TuiTranscriptSlice {
 export type TimelineEvent =
   | { readonly type: "stream-delta"; readonly text: string }
   | { readonly type: "stream-reconciled"; readonly text: string }
+  /** The whole text of a message whose streamed pieces, `streamed` in all, do not add up to it. */
+  | { readonly type: "stream-completed"; readonly text: string; readonly streamed: string }
   | { readonly type: "reasoning-delta"; readonly text: string }
   | { readonly type: "reasoning-reconciled"; readonly text: string }
   | {
@@ -70,6 +72,37 @@ function appendAssistantText(
   return next;
 }
 
+/**
+ * Puts a message's whole text where the first of its streamed pieces is, in place of all of them.
+ * The pieces are the newest assistant text, but thinking can sit between them, and the first one can
+ * follow an earlier message in the same entry.
+ */
+function completeAssistantText(
+  timeline: readonly TuiTimelineEntry[],
+  text: string,
+  streamed: string,
+): readonly TuiTimelineEntry[] {
+  let remaining = streamed;
+  for (let index = timeline.length - 1; index >= 0; index -= 1) {
+    const entry = timeline[index];
+    if (entry?.kind !== "message" || entry.role !== "assistant") continue;
+    if (entry.text.endsWith(remaining)) {
+      const earlier = entry.text.slice(0, entry.text.length - remaining.length);
+      const later = timeline
+        .slice(index + 1)
+        .filter((candidate) => candidate.kind !== "message" || candidate.role !== "assistant");
+      return [
+        ...timeline.slice(0, index),
+        { ...entry, text: earlier ? `${earlier}\n\n${text}` : text },
+        ...later,
+      ];
+    }
+    if (!remaining.endsWith(entry.text)) break;
+    remaining = remaining.slice(0, remaining.length - entry.text.length);
+  }
+  return timeline;
+}
+
 /** The newest still-running action, which names the tool the agent is waiting on. */
 export function runningToolName(timeline: readonly TuiTimelineEntry[]): string | undefined {
   return [...timeline]
@@ -85,6 +118,11 @@ export function reduceTimeline(state: TimelineState, event: TimelineEvent): Time
       return { execution: "streaming", timeline: appendAssistantText(state.timeline, event.text, false) };
     case "stream-reconciled":
       return { execution: state.execution, timeline: appendAssistantText(state.timeline, event.text, true) };
+    case "stream-completed":
+      return {
+        execution: state.execution,
+        timeline: completeAssistantText(state.timeline, event.text, event.streamed),
+      };
     case "reasoning-delta":
       return { execution: "thinking", timeline: appendReasoningDelta(state.timeline, event.text) };
     case "reasoning-reconciled":

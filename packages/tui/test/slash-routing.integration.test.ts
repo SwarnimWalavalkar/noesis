@@ -86,9 +86,9 @@ const localCommands = [
   { input: "/program invalid example", feedback: "Usage: /program <script|workflow> <name>" },
   { input: "/run", feedback: "Usage: /run <id>" },
   { input: "/queue invalid", feedback: "Use /queue resume." },
-  { input: "/skills", feedback: "Skill inspection isn't available" },
-  { input: "/programs", feedback: "Program inspection isn't available" },
-  { input: "/runs", feedback: "Run inspection isn't available" },
+  { input: "/skills", feedback: "No skills installed." },
+  { input: "/programs", feedback: "No saved Programs yet." },
+  { input: "/runs", feedback: "No runs in this session yet." },
 ];
 
 describe("TUI slash routing through a credential-free Pi provider", () => {
@@ -258,7 +258,7 @@ describe("TUI slash routing through a credential-free Pi provider", () => {
           "begin active work",
           "change direction with /run mentioned literally",
         ]);
-        expect(app.base.getTrail(app.sessionId()).turns).toHaveLength(1);
+        expect((await app.base.getTrail(app.sessionId())).turns).toHaveLength(1);
         expect(app.base.failedTurnCount).toBe(0);
       } finally {
         release.resolve();
@@ -309,11 +309,13 @@ describe("TUI slash routing through a credential-free Pi provider", () => {
         const destination =
           exclusive === "/fork"
             ? app.base.listTrails().find((trail) => trail.parentTrailId === sourceId)
-            : app.base.getTrail(sourceId);
+            : await app.base.getTrail(sourceId);
         if (!destination) throw new Error("Expected the command's destination session");
         await app.idle(destination.trailId);
         expect(app.requests.map((messages) => messages.at(-1))).toEqual(inputs);
-        expect(app.base.getTrail(destination.trailId).turns.map((turn) => turn.input)).toEqual(inputs);
+        expect((await app.base.getTrail(destination.trailId)).turns.map((turn) => turn.input)).toEqual(
+          inputs,
+        );
         for (const messages of app.requests) {
           for (const message of messages) expect(inputs).toContain(message);
         }

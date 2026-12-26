@@ -92,6 +92,13 @@ export type TurnInteractionEvent =
       readonly attachments?: readonly ComposerAttachment[];
       readonly deliveredAt: string;
     }
+  /** Updates from other agents reached the running turn and are recorded in its conversation. */
+  | {
+      readonly type: "reminder-delivered";
+      readonly sessionId: string;
+      readonly turnId: string;
+      readonly text: string;
+    }
   | {
       readonly type: "turn-settled";
       readonly sessionId: string;

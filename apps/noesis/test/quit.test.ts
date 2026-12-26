@@ -448,7 +448,7 @@ describe.skipIf(process.platform === "win32")("Noesis TUI process lifecycle", { 
       const reopened = await createTestRuntime(home);
       const trail = reopened.listTrails()[0];
       if (!trail) throw new Error("Expected the edited prompt to create one trail");
-      const submitted = reopened.getTrail(trail.trailId).turns[0]?.input ?? "";
+      const submitted = (await reopened.getTrail(trail.trailId)).turns[0]?.input ?? "";
       await reopened.shutdown();
 
       expect(submitted).toBe(expected);
@@ -468,7 +468,7 @@ describe.skipIf(process.platform === "win32")("Noesis TUI process lifecycle", { 
       const reopened = await createTestRuntime(home);
       const trail = reopened.listTrails()[0];
       if (!trail) throw new Error("Expected the pasted prompt to create one trail");
-      const submitted = reopened.getTrail(trail.trailId).turns[0]?.input ?? "";
+      const submitted = (await reopened.getTrail(trail.trailId)).turns[0]?.input ?? "";
       await reopened.shutdown();
 
       expect(submitted).toContain("Unicode 界面");
@@ -487,7 +487,7 @@ describe.skipIf(process.platform === "win32")("Noesis TUI process lifecycle", { 
       const reopened = await createTestRuntime(home);
       const trail = reopened.listTrails()[0];
       if (!trail) throw new Error("Expected the sanitized prompt to create one trail");
-      const turns = reopened.getTrail(trail.trailId).turns;
+      const turns = (await reopened.getTrail(trail.trailId)).turns;
       await reopened.shutdown();
 
       expect(output).not.toContain("__NOESIS_PREMATURE_SUBMIT__");

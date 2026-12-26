@@ -1,8 +1,9 @@
 import type {
+  ClientRequest,
   NoesisClientPort,
-  ProviderAuthCallbacks,
-  ProviderAuthEvent,
-  ProviderAuthPrompt,
+  SignInNotice,
+  SignInPrompt,
+  SignInResult,
 } from "@noesis/protocol";
 import {
   Input,
@@ -17,6 +18,7 @@ import {
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import { createConditionalObject } from "@noesis/domain";
+import { retryWhile } from "./retry.ts";
 import { ANSI, elideText, safeTerminalText, styled } from "./theme.ts";
 
 interface AuthPromptBody extends Component {
@@ -25,23 +27,27 @@ interface AuthPromptBody extends Component {
 }
 
 interface AuthOverlay extends Component, Focusable {
-  readonly prompt: (prompt: ProviderAuthPrompt) => Promise<string>;
-  readonly notify: (event: ProviderAuthEvent) => void;
-  readonly cancel: () => void;
-  readonly secrets: ReadonlySet<string>;
-  readonly clearSecrets: () => void;
+  /** Rejects when the person cancels, or when the signal says the question no longer matters. */
+  readonly prompt: (prompt: SignInPrompt, signal: AbortSignal) => Promise<string>;
+  readonly notify: (event: SignInNotice) => void;
 }
 
 export interface TuiProviderAuthOrchestration {
   /** Signs in only when the provider has no usable credentials. */
   readonly ensure: (providerId: string, providerName: string) => Promise<boolean>;
-  /** Always runs the provider sign-in flow, replacing any stored credentials on success. */
-  readonly authenticate: (
-    providerId: string,
-    providerName: string,
-    reason?: string,
-    signal?: AbortSignal,
-  ) => Promise<boolean>;
+  /**
+   * Always runs the provider sign-in flow, replacing any stored credentials on success. Aborting the
+   * signal leaves the sign-in, so a request it was for goes back to the other clients. Only the
+   * person's own cancellation ends the request too.
+   */
+  readonly authenticate: (signIn: {
+    readonly providerId: string;
+    readonly providerName: string;
+    readonly reason: string;
+    /** The waiting request this sign-in is for. */
+    readonly requestId?: string;
+    readonly signal?: AbortSignal;
+  }) => Promise<SignInResult>;
   readonly ownsKeyboardFocus: () => boolean;
   readonly dispose: () => void;
 }
@@ -80,12 +86,6 @@ function createMaskedInput(input: Input, colorEnabled: boolean): Component {
   };
 }
 
-function redactSecrets(value: string, secrets: ReadonlySet<string>): string {
-  let redacted = value;
-  for (const secret of secrets) if (secret.length > 0) redacted = redacted.replaceAll(secret, "[redacted]");
-  return redacted;
-}
-
 function createAuthOverlay(options: {
   readonly providerName: string;
   readonly reason: string;
@@ -96,7 +96,6 @@ function createAuthOverlay(options: {
   readonly abort: () => void;
 }): AuthOverlay {
   const notes: string[] = [options.reason];
-  const secrets = new Set<string>();
   let focused = false;
   let question: string | undefined;
   let hint = "Preparing authentication · esc cancel";
@@ -119,18 +118,17 @@ function createAuthOverlay(options: {
     options.abort();
   };
 
-  const prompt = (next: ProviderAuthPrompt): Promise<string> =>
+  const prompt = (next: SignInPrompt, signal: AbortSignal): Promise<string> =>
     new Promise<string>((resolve, reject) => {
       clearBody();
       const placeholder = "placeholder" in next ? next.placeholder : undefined;
-      question = `${redactSecrets(next.message, secrets)}${placeholder ? ` (${redactSecrets(placeholder, secrets)})` : ""}`;
+      question = `${next.message}${placeholder ? ` (${placeholder})` : ""}`;
       rejectPrompt = reject;
       let settled = false;
       const settle = (value: string): void => {
         if (settled) return;
         settled = true;
-        next.signal?.removeEventListener("abort", abort);
-        if (next.type === "secret" && value.length > 0) secrets.add(value);
+        signal.removeEventListener("abort", abort);
         clearBody();
         resolve(value);
       };
@@ -140,21 +138,19 @@ function createAuthOverlay(options: {
         clearBody();
         reject(new Error("Provider authentication was cancelled."));
       };
-      if (next.signal?.aborted) {
+      if (signal.aborted) {
         abort();
         return;
       }
-      next.signal?.addEventListener("abort", abort, { once: true });
+      signal.addEventListener("abort", abort, { once: true });
       if (next.type === "select") {
         const list = new SelectList(
           next.options.map((option) =>
             createConditionalObject({
               value: option.id,
-              label: redactSecrets(option.label, secrets),
+              label: option.label,
             } as const)
-              .addOptional(
-                option.description ? { description: redactSecrets(option.description, secrets) } : undefined,
-              )
+              .addOptional(option.description ? { description: option.description } : undefined)
               .finish(),
           ),
           Math.max(1, Math.min(8, next.options.length)),
@@ -190,24 +186,21 @@ function createAuthOverlay(options: {
       options.requestRender();
     });
 
-  const notify = (event: ProviderAuthEvent): void => {
+  const notify = (event: SignInNotice): void => {
     if (event.type === "auth_url") {
       notes.push(
         options.openUrl ? "Opening your browser to finish sign-in." : "Finish sign-in in your browser.",
       );
-      notes.push(`Sign-in URL: ${redactSecrets(event.url, secrets)}`);
-      if (event.instructions) notes.push(redactSecrets(event.instructions, secrets));
+      notes.push(`Sign-in URL: ${event.url}`);
+      if (event.instructions) notes.push(event.instructions);
       if (options.openUrl) void options.openUrl(event.url).catch(() => undefined);
     } else if (event.type === "device_code") {
-      notes.push(`Verification URL: ${redactSecrets(event.verificationUri, secrets)}`);
-      notes.push(`Device code: ${redactSecrets(event.userCode, secrets)}`);
+      notes.push(`Verification URL: ${event.verificationUri}`);
+      notes.push(`Device code: ${event.userCode}`);
     } else {
-      notes.push(redactSecrets(event.message, secrets));
+      notes.push(event.message);
       if (event.type === "info")
-        for (const link of event.links ?? [])
-          notes.push(
-            `${redactSecrets(link.label ?? "More information", secrets)}: ${redactSecrets(link.url, secrets)}`,
-          );
+        for (const link of event.links ?? []) notes.push(`${link.label ?? "More information"}: ${link.url}`);
     }
     options.requestRender();
   };
@@ -219,13 +212,8 @@ function createAuthOverlay(options: {
     set focused(value: boolean) {
       focused = value;
     },
-    get secrets() {
-      return secrets;
-    },
     prompt,
     notify,
-    cancel,
-    clearSecrets: () => secrets.clear(),
     handleInput(data) {
       if (matchesKey(data, "escape")) {
         cancel();
@@ -274,15 +262,6 @@ function createAuthOverlay(options: {
   };
 }
 
-function redactedAuthenticationError(
-  cause: unknown,
-  providerName: string,
-  secrets: ReadonlySet<string>,
-): Error {
-  const message = redactSecrets(cause instanceof Error ? cause.message : String(cause), secrets);
-  return new Error(`${providerName} authentication failed: ${safeTerminalText(message)}`);
-}
-
 export function createTuiProviderAuthOrchestration(options: {
   readonly runtime: NoesisClientPort;
   readonly tui: TUI;
@@ -291,51 +270,102 @@ export function createTuiProviderAuthOrchestration(options: {
   readonly openUrl?: ((url: string) => Promise<void>) | undefined;
 }): TuiProviderAuthOrchestration {
   let handle: OverlayHandle | undefined;
-  let overlay: AuthOverlay | undefined;
   let active:
     | {
         readonly providerId: string;
-        readonly promise: Promise<boolean>;
-        readonly settle: (result: boolean, error?: Error) => void;
+        readonly promise: Promise<SignInResult>;
+        readonly leave: () => void;
       }
     | undefined;
 
-  const authenticate = async (
-    providerId: string,
-    providerName: string,
-    reason = `${providerName} needs authentication before the new session starts.`,
-    signal?: AbortSignal,
-  ): Promise<boolean> => {
-    const authenticateProvider = options.runtime.authenticateProvider;
-    if (!authenticateProvider) throw new Error("Provider sign-in isn't available here.");
-    while (active && !signal?.aborted) await active.promise.catch(() => undefined);
-    if (signal?.aborted) return false;
-    const controller = new AbortController();
-    let resolve: ((value: boolean) => void) | undefined;
-    let reject: ((cause: Error) => void) | undefined;
-    const promise = new Promise<boolean>((resolvePromise, rejectPromise) => {
-      resolve = resolvePromise;
-      reject = rejectPromise;
-    });
+  const authenticate: TuiProviderAuthOrchestration["authenticate"] = async ({
+    providerId,
+    providerName,
+    reason,
+    requestId,
+    signal,
+  }) => {
+    while (active && !signal?.aborted) await active.promise;
+    if (signal?.aborted) return { status: "cancelled" };
+    const { runtime } = options;
+    const outcome = Promise.withResolvers<SignInResult>();
+    let signInId: string | undefined;
+    let stopFollowing = (): void => undefined;
     let settled = false;
-    // The listener is removed on settle, so `overlay` is still this request's overlay when it fires.
-    const abort = (): void => overlay?.cancel();
-    const settle = (result: boolean, error?: Error): void => {
+    const settle = (result: SignInResult): void => {
       if (settled) return;
       settled = true;
-      signal?.removeEventListener("abort", abort);
-      const secrets = overlay?.secrets ?? new Set<string>();
-      const safeError = error ? redactedAuthenticationError(error, providerName, secrets) : undefined;
-      overlay?.clearSecrets();
-      overlay = undefined;
+      stopFollowing();
+      signal?.removeEventListener("abort", leave);
       handle?.hide();
       handle = undefined;
       active = undefined;
       options.tui.requestRender();
-      if (safeError) reject?.(safeError);
-      else resolve?.(result);
+      outcome.resolve(result);
     };
-    overlay = createAuthOverlay(
+    const leave = (): void => settle({ status: "cancelled" });
+    const followSignIn = (shownOverlay: AuthOverlay): (() => void) => {
+      const answered = new Set<string>();
+      let waiting: readonly Extract<ClientRequest, { readonly kind: "sign-in-prompt" }>[] = [];
+      let asking: { readonly requestId: string; readonly controller: AbortController } | undefined;
+      const askNext = (): void => {
+        const mine = waiting.filter((request) => request.signInPrompt.signInId === signInId);
+        if (asking && !mine.some(({ requestId: id }) => id === asking?.requestId)) {
+          const { controller } = asking;
+          asking = undefined;
+          controller.abort();
+        }
+        const next = mine.find(({ requestId: id }) => !answered.has(id));
+        if (settled || asking || !next) return;
+        const promptId = next.requestId;
+        const current = { requestId: promptId, controller: new AbortController() };
+        asking = current;
+        void shownOverlay.prompt(next.signInPrompt.prompt, current.controller.signal).then(
+          async (value) => {
+            if (asking === current) asking = undefined;
+            answered.add(promptId);
+            askNext();
+            const heard = await retryWhile(
+              () => !settled && waiting.some((request) => request.requestId === promptId),
+              async () =>
+                await runtime.answerRequest(promptId, {
+                  kind: "sign-in-prompt",
+                  result: { action: "accept", value },
+                }),
+            );
+            if (heard?.status === "invalid") {
+              shownOverlay.notify({ type: "info", message: heard.message });
+              answered.delete(promptId);
+            }
+            askNext();
+          },
+          // Cancelled by the person, which ends the sign-in, or settled by the runtime.
+          () => undefined,
+        );
+      };
+      const stopSignIn = runtime.signIn(
+        createConditionalObject({ kind: "provider", providerId } as const)
+          .addOptional(requestId === undefined ? undefined : { requestId })
+          .finish(),
+        (frame) => {
+          if (frame.type === "started") {
+            signInId = frame.signInId;
+            askNext();
+          } else if (frame.type === "notice") shownOverlay.notify(frame.notice);
+          else settle(frame.result);
+        },
+      );
+      const stopRequests = runtime.followRequests((pending) => {
+        waiting = pending.filter((request) => request.kind === "sign-in-prompt");
+        askNext();
+      });
+      return () => {
+        stopRequests();
+        asking?.controller.abort();
+        stopSignIn();
+      };
+    };
+    const overlay = createAuthOverlay(
       createConditionalObject({
         providerName,
         reason,
@@ -343,8 +373,15 @@ export function createTuiProviderAuthOrchestration(options: {
         colorEnabled: options.colorEnabled,
         requestRender: () => options.tui.requestRender(),
         abort: () => {
-          controller.abort();
-          settle(false);
+          if (signInId === undefined) return leave();
+          // Closing the stream first would look like this client left, not like the person cancelled.
+          const stop = stopFollowing;
+          stopFollowing = () => undefined;
+          void runtime
+            .cancelSignIn(signInId)
+            .catch(() => undefined)
+            .finally(stop);
+          leave();
         },
       } as const)
         .addOptional(options.openUrl ? { openUrl: options.openUrl } : undefined)
@@ -357,47 +394,37 @@ export function createTuiProviderAuthOrchestration(options: {
       margin: 1,
     });
     handle.focus();
-    active = { providerId, promise, settle };
-    signal?.addEventListener("abort", abort, { once: true });
-    const callbacks: ProviderAuthCallbacks = {
-      signal: controller.signal,
-      prompt: overlay.prompt,
-      notify: overlay.notify,
-    };
-    void authenticateProvider(providerId, callbacks).then(
-      (authenticated) => {
-        if (!authenticated.configured)
-          settle(false, new Error(`Authentication completed without configuring ${providerId}.`));
-        else settle(true);
-      },
-      (cause: unknown) => {
-        if (controller.signal.aborted) settle(false);
-        else settle(false, cause instanceof Error ? cause : new Error(String(cause)));
-      },
-    );
-    return await promise;
+    active = { providerId, promise: outcome.promise, leave };
+    signal?.addEventListener("abort", leave, { once: true });
+    stopFollowing = followSignIn(overlay);
+    if (settled) stopFollowing();
+    return await outcome.promise;
   };
 
   async function ensure(providerId: string, providerName: string): Promise<boolean> {
-    if (!options.runtime.providerAuthStatus || !options.runtime.authenticateProvider) return true;
     const status = await options.runtime.providerAuthStatus(providerId);
     if (status.configured) return true;
-    if (active?.providerId === providerId) {
-      handle?.focus();
-      return await active.promise;
-    }
-    if (active) {
+    if (active && active.providerId !== providerId) {
       // Another provider is signing in; wait for it, then recheck this one before prompting.
-      await active.promise.catch(() => undefined);
+      await active.promise;
       return await ensure(providerId, providerName);
     }
-    return await authenticate(providerId, providerName);
+    if (active) handle?.focus();
+    const result = await (active?.promise ??
+      authenticate({
+        providerId,
+        providerName,
+        reason: `${providerName} needs authentication before the new session starts.`,
+      }));
+    if (result.status === "failed")
+      throw new Error(`${providerName} authentication failed: ${safeTerminalText(result.error)}`);
+    return result.status === "completed";
   }
 
   return Object.freeze({
     ensure,
     authenticate,
     ownsKeyboardFocus: () => Boolean(handle?.isFocused()),
-    dispose: () => overlay?.cancel(),
+    dispose: () => active?.leave(),
   });
 }

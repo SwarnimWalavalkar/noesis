@@ -62,14 +62,18 @@ test("names a new session from its first message with the configured title model
   try {
     const trail = await runtime.startTrail({ title: "Noesis session" });
     await runtime.debug.runTurn(trail.trailId, "Help me plan raised garden beds for tomatoes.");
-    await vi.waitFor(() => expect(runtime.getTrail(trail.trailId).title).toBe("Plan the garden beds"));
+    await vi.waitFor(async () =>
+      expect((await runtime.getTrail(trail.trailId)).title).toBe("Plan the garden beds"),
+    );
     expect(titlerRoutes.at(-1)).toEqual({
       provider: CONTROLLED_PI_PROVIDER,
       model: CONTROLLED_PI_MODEL,
       reasoning: "low",
     });
     expect(titled.some((text) => text.includes("Help me plan raised garden beds for tomatoes."))).toBe(true);
-    expect(runtime.listTrailSummaries().find((summary) => summary.trailId === trail.trailId)).toMatchObject({
+    expect(
+      (await runtime.listTrailSummaries()).find((summary) => summary.trailId === trail.trailId),
+    ).toMatchObject({
       title: "Plan the garden beds",
       titled: true,
     });
@@ -118,11 +122,11 @@ test("keeps a title set during the first turn instead of the generated one", asy
   try {
     const trail = await runtime.startTrail({ title: "Noesis session" });
     await runtime.debug.runTurn(trail.trailId, "Call this session Chosen title.");
-    expect(runtime.getTrail(trail.trailId).title).toBe("Chosen title");
+    expect((await runtime.getTrail(trail.trailId)).title).toBe("Chosen title");
     releaseTitler();
     await vi.waitFor(() => expect(titlerAnswered).toBe(true));
     await new Promise((resolve) => setTimeout(resolve, 100));
-    expect(runtime.getTrail(trail.trailId)).toMatchObject({ title: "Chosen title", titled: true });
+    expect(await runtime.getTrail(trail.trailId)).toMatchObject({ title: "Chosen title", titled: true });
   } finally {
     await runtime.shutdown();
   }
@@ -148,8 +152,8 @@ test("does not call a title model when titles are disabled", async () => {
     await runtime.debug.runTurn(trail.trailId, "Hello.");
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(titlerCalls).toBe(0);
-    expect(runtime.getTrail(trail.trailId)).toMatchObject({ title: "Noesis session" });
-    expect(runtime.getTrail(trail.trailId).titled).toBeUndefined();
+    expect(await runtime.getTrail(trail.trailId)).toMatchObject({ title: "Noesis session" });
+    expect((await runtime.getTrail(trail.trailId)).titled).toBeUndefined();
   } finally {
     await runtime.shutdown();
   }

@@ -44,9 +44,7 @@ export function createTuiInspectorOrchestration(options: {
       (candidate) => candidate.actionId === actionId,
     );
     const executionId = action ? executionIdOf(action) : undefined;
-    const settle = (
-      detail?: Awaited<ReturnType<NonNullable<typeof options.runtime.inspectExecution>>>,
-    ): void => {
+    const settle = (detail?: Awaited<ReturnType<NoesisClientPort["inspectExecution"]>>): void => {
       maxScroll = 0;
       options.view.dispatch(
         createConditionalObject({ type: "inspector-loaded", actionId } as const)
@@ -55,7 +53,7 @@ export function createTuiInspectorOrchestration(options: {
       );
       options.tui.requestRender();
     };
-    if (!trailId || !executionId || !options.runtime.inspectExecution) {
+    if (!trailId || !executionId) {
       settle();
       return;
     }

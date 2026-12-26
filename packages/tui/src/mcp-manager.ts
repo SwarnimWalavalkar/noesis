@@ -1,6 +1,5 @@
 import type {
   McpMutationIntent,
-  McpMutationResult,
   McpScope,
   McpServerDetail,
   McpServerSummary,
@@ -43,7 +42,12 @@ export interface McpManagerOverlay extends Component {
   readonly refresh: () => Promise<void>;
 }
 export interface CreateMcpManagerOverlayOptions {
-  readonly runtime: Required<Pick<NoesisClientPort, "listMcpServers" | "inspectMcpServer" | "mutateMcp">>;
+  readonly runtime: Pick<
+    NoesisClientPort,
+    "listMcpServers" | "inspectMcpServer" | "mutateMcp" | "signIn" | "cancelSignIn"
+  >;
+  /** Opens the sign-in page. Without it, or when it fails, the overlay shows the address instead. */
+  readonly openUrl?: (url: string) => Promise<void>;
   readonly colorEnabled: boolean;
   readonly height: () => number;
   readonly mutationsEnabled: () => boolean;
@@ -63,7 +67,8 @@ export function createMcpManagerOverlay(options: CreateMcpManagerOverlayOptions)
   let notice: string | undefined;
   let activeMutation:
     | {
-        readonly controller?: AbortController;
+        /** Present only for work that can still be cancelled. */
+        readonly cancel?: () => void;
         readonly promise: Promise<void>;
       }
     | undefined;
@@ -116,9 +121,11 @@ export function createMcpManagerOverlay(options: CreateMcpManagerOverlayOptions)
       if (!disposed && generation === request) reportError(error);
     }
   };
-  const mutate = async (
-    intent: McpMutationIntent,
+  const perform = async (
+    label: string,
+    operation: () => Promise<string>,
     target?: Pick<McpServerSummary, "scope" | "name">,
+    cancel?: () => void,
   ): Promise<void> => {
     if (!options.mutationsEnabled()) {
       notice = "Try that again when the turn finishes.";
@@ -126,15 +133,14 @@ export function createMcpManagerOverlay(options: CreateMcpManagerOverlayOptions)
       return;
     }
     const request = ++generation;
-    const controller = intent.type === "authenticate" ? new AbortController() : undefined;
-    busy = `${intent.type.replaceAll("-", " ")}…`;
+    busy = `${label}…`;
     notice = undefined;
     render();
     const promise = (async (): Promise<void> => {
       try {
-        const result: McpMutationResult = await runtime.mutateMcp(intent, controller?.signal);
+        const message = await operation();
         if (disposed || generation !== request) return;
-        notice = result.browserUrl ? `${result.message}\n${result.browserUrl}` : result.message;
+        notice = message;
         const nextServers = await runtime.listMcpServers();
         if (disposed || generation !== request) return;
         servers = Object.freeze([...nextServers]);
@@ -149,18 +155,57 @@ export function createMcpManagerOverlay(options: CreateMcpManagerOverlayOptions)
         }
       } catch (error) {
         if (!disposed && generation === request) reportError(error);
-      } finally {
-        if (activeMutation?.controller === controller) activeMutation = undefined;
       }
     })();
-    // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
-    activeMutation = createConditionalObject({} as const)
-      .addOptional(controller ? { controller } : undefined)
-      .add({
-        promise,
-      } as const)
-      .finish();
+    const mutation = cancel ? { promise, cancel } : { promise };
+    activeMutation = mutation;
     await promise;
+    if (activeMutation === mutation) activeMutation = undefined;
+  };
+  const mutate = async (
+    intent: McpMutationIntent,
+    target?: Pick<McpServerSummary, "scope" | "name">,
+  ): Promise<void> =>
+    await perform(
+      intent.type.replaceAll("-", " "),
+      async () => (await runtime.mutateMcp(intent)).message,
+      target,
+    );
+  const authenticate = async (target: Pick<McpServerSummary, "scope" | "name">): Promise<void> => {
+    const { scope, name } = target;
+    const outcome = Promise.withResolvers<string>();
+    let signInId: string | undefined;
+    let stop = (): void => undefined;
+    await perform(
+      "authenticate",
+      async () => {
+        let page = "";
+        stop = runtime.signIn({ kind: "mcp", scope, name }, (frame) => {
+          if (frame.type === "started") signInId = frame.signInId;
+          else if (frame.type === "notice") {
+            if (frame.notice.type !== "auth_url") return;
+            const { url } = frame.notice;
+            const showPage = (): void => {
+              page = `\n${url}`;
+              notice = `Open this page to finish signing in.${page}`;
+              render();
+            };
+            if (options.openUrl) void options.openUrl(url).catch(showPage);
+            else showPage();
+          } else if (frame.result.status === "completed") outcome.resolve(`Authenticated ${name}.${page}`);
+          else
+            outcome.reject(
+              new Error(frame.result.status === "failed" ? frame.result.error : "MCP operation cancelled"),
+            );
+        });
+        return await outcome.promise.finally(stop);
+      },
+      target,
+      () => {
+        if (signInId) void runtime.cancelSignIn(signInId).catch(() => undefined);
+        outcome.reject(new Error("MCP operation cancelled"));
+      },
+    );
   };
   const input = (
     title: string,
@@ -406,7 +451,7 @@ export function createMcpManagerOverlay(options: CreateMcpManagerOverlayOptions)
       return;
     }
     if (id === "authenticate") {
-      void mutate({ type: "authenticate", scope: detail.scope, name: detail.name }, detail);
+      void authenticate(detail);
       return;
     }
     if (id === "logout") {
@@ -715,7 +760,7 @@ export function createMcpManagerOverlay(options: CreateMcpManagerOverlayOptions)
         .add({
           mutationsEnabled: options.mutationsEnabled(),
           busy: Boolean(busy),
-          cancellable: Boolean(activeMutation?.controller),
+          cancellable: Boolean(activeMutation?.cancel),
         } as const)
         .finish(),
     );
@@ -726,7 +771,7 @@ export function createMcpManagerOverlay(options: CreateMcpManagerOverlayOptions)
         disposed = true;
         generation += 1;
         const mutation = activeMutation;
-        mutation?.controller?.abort(new Error("MCP management closed"));
+        mutation?.cancel?.();
         const settlement = mutation?.promise.catch(() => undefined);
         if (settlement) await waitForMcpMutationSettlement(settlement, options.mutationDisposeGraceMs ?? 250);
         if (activeMutation === mutation) activeMutation = undefined;
@@ -738,10 +783,10 @@ export function createMcpManagerOverlay(options: CreateMcpManagerOverlayOptions)
     handleInput(data) {
       if (busy) {
         if (matchesKey(data, "escape")) {
-          const controller = activeMutation?.controller;
-          if (controller) {
+          const cancel = activeMutation?.cancel;
+          if (cancel) {
             busy = "Cancelling MCP operation…";
-            controller.abort(new Error("MCP operation cancelled"));
+            cancel();
             render();
           } else {
             options.close();

@@ -1,5 +1,5 @@
 import {
-  PROTOCOL_HANDSHAKE,
+  PROTOCOL_VERSION,
   SESSION_PICKER_LIMIT,
   compareTrailRecency,
   type InteractionCommand,
@@ -18,6 +18,7 @@ import {
   type ClientRequestPort,
   createClientRequestStore,
   createSessionEventLog,
+  createSignIns,
   type NoesisRuntime,
   type RunTurnOptions,
   type TurnResult,
@@ -119,7 +120,7 @@ export function createInMemoryTestRuntime(
     );
   };
   // SAFETY: This test fixture intentionally supplies a controlled representation at this boundary.
-  const listTrailSummaries = (): readonly TrailSummary[] =>
+  const listTrailSummaries = async (): Promise<readonly TrailSummary[]> =>
     Object.freeze(
       [...trails.values()]
         .filter(({ state }) => {
@@ -156,10 +157,11 @@ export function createInMemoryTestRuntime(
     );
   const resumeTrail: NoesisRuntime["resumeTrail"] = async (trailId) => {
     const stored = getStored(trailId);
-    if (stored.state.status === "running")
-      throw new Error(`Session ${trailId} is already running and cannot be resumed`);
     resumedTrailIds.push(trailId);
     const interaction = interactions.get(trailId);
+    if (interaction && interaction.phase !== "idle") return stored.state;
+    if (stored.state.status === "running")
+      throw new Error(`Session ${trailId} is already running and cannot be resumed`);
     if (interaction?.pending.length) interaction.queuePaused = true;
     stored.updatedAt = timestamp();
     return stored.state;
@@ -174,6 +176,7 @@ export function createInMemoryTestRuntime(
     interactions.delete(trailId);
     turnIdsByTrail.delete(trailId);
     actionsByTrail.delete(trailId);
+    events.forget(trailId);
   };
   const discardTrailIfEmpty: NoesisRuntime["discardTrailIfEmpty"] = async (trailId) => {
     const stored = trails.get(trailId);
@@ -181,6 +184,7 @@ export function createInMemoryTestRuntime(
     if (
       !stored ||
       stored.state.turns.length > 0 ||
+      events.followed(trailId) ||
       stored.state.status === "running" ||
       interaction?.phase === "running" ||
       Boolean(interaction?.active) ||
@@ -559,9 +563,9 @@ export function createInMemoryTestRuntime(
         effect = "restored";
         restoredText = restored.text;
         intentId = restored.intentId;
-        emitInteractionState(trailId, state);
       }
-    } else if (command.type === "resume-queue" && state.pending.length > 0) {
+      emitInteractionState(trailId, state);
+    } else if (command.type === "resume-queue") {
       state.queuePaused = false;
       effect = "resumed";
       emitInteractionState(trailId, state);
@@ -570,12 +574,15 @@ export function createInMemoryTestRuntime(
       queueWasHeld = state.queuePaused && state.pending.length > 0;
       state.queuePaused = true;
       emitInteractionState(trailId, state);
-    } else if (command.type === "interrupt" && state.active && command.turnId === state.active.turnId) {
-      state.phase = "interrupting";
+    } else if (command.type === "interrupt") {
       state.queuePaused = true;
-      effect = "interrupted";
+      const interrupts = state.active !== undefined && command.turnId === state.active.turnId;
+      if (interrupts) {
+        state.phase = "interrupting";
+        effect = "interrupted";
+      }
       emitInteractionState(trailId, state);
-      await agent.abort(trailId);
+      if (interrupts) await agent.abort(trailId);
     }
     // SAFETY: This test fixture intentionally supplies a controlled representation at this boundary.
     return Object.freeze(
@@ -589,17 +596,28 @@ export function createInMemoryTestRuntime(
         .finish(),
     );
   };
-  return Object.freeze({
-    handshake: PROTOCOL_HANDSHAKE,
-    agentDefaults: Object.freeze({
-      provider: "test-provider",
-      model: "test-model",
-      thinkingLevel: "off",
+  const signIns = createSignIns({
+    ask: async () => ({ action: "cancel" }),
+    signIn: async () => {
+      throw new Error("Nothing to sign in to.");
+    },
+  });
+  return Object.freeze<TestNoesisRuntime>({
+    handshake: Object.freeze({
+      protocolVersion: PROTOCOL_VERSION,
+      home: "/test/noesis-home",
+      projectRoot: "/test/project",
+      agentName: agent.name,
+      agentDefaults: Object.freeze({
+        provider: "test-provider",
+        model: "test-model",
+        thinkingLevel: "off",
+      }),
     }),
     startTrail,
     listTrails,
     listTrailSummaries,
-    getTrail,
+    getTrail: async (trailId: string) => getTrail(trailId),
     getTranscript,
     interact,
     inspectInteraction,
@@ -619,12 +637,47 @@ export function createInMemoryTestRuntime(
     forkTrail,
     runTurn,
     compact: async () => undefined,
-    listSubAgents: async () => Object.freeze([]),
+    setTrailThinkingLevel: async (trailId, thinkingLevel) => {
+      const stored = getStored(trailId);
+      return replaceState(stored, Object.freeze({ ...stored.state, thinkingLevel }));
+    },
+    inspectContext: async () => {
+      throw new Error("No context has been prepared for this session.");
+    },
+    readSubAgents: async () => Object.freeze({ sequence: 0, agents: Object.freeze([]) }),
     inspectSubAgent: async (agentId: string) => {
       throw new Error(`Subagent not found: ${agentId}`);
     },
     getSubAgentTranscript: async () => Object.freeze([]),
-    subscribeSubAgents: () => () => undefined,
+    followSubAgents: () => () => undefined,
+    listSkills: async () => Object.freeze([]),
+    inspectSkill: async () => undefined,
+    listPrograms: async () => Object.freeze([]),
+    inspectProgram: async () => undefined,
+    listExecutions: async () => Object.freeze([]),
+    inspectExecution: async () => undefined,
+    listModelRoutes: async () => Object.freeze([]),
+    refreshModelRoutes: async () => Object.freeze([]),
+    providerAuthStatus: async (provider: string) =>
+      Object.freeze({ provider, configured: true, source: "environment" }),
+    disconnectProvider: async (provider: string) =>
+      Object.freeze({ provider, configured: false, source: "none" }),
+    signIn: signIns.signIn,
+    cancelSignIn: signIns.cancelSignIn,
+    listLearningActivity: async () => Object.freeze([]),
+    inspectLearning: async () => Object.freeze({ activity: Object.freeze([]) }),
+    inspectLearningAudit: async () => {
+      throw new Error("The learning ledger is empty.");
+    },
+    manageCapability: async () => {
+      throw new Error("There is no Capability to manage.");
+    },
+    waitForLearningActivity: async () => undefined,
+    listMcpServers: async () => Object.freeze([]),
+    inspectMcpServer: async () => undefined,
+    mutateMcp: async () => {
+      throw new Error("There is no MCP server to change.");
+    },
     get resumedTrailIds() {
       return Object.freeze([...resumedTrailIds]);
     },

@@ -227,7 +227,6 @@ export function createContextInspector(options: {
       const refresh = async (): Promise<void> => {
         const sequence = ++refreshSequence;
         try {
-          if (!options.runtime.inspectContext) throw new Error("Context inspection isn't available here.");
           const loaded = await options.runtime.inspectContext(sessionId);
           if (token !== generation || sequence !== refreshSequence) return;
           snapshot = loaded;

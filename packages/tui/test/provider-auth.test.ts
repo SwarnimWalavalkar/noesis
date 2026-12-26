@@ -1,9 +1,9 @@
-import type { NoesisClientPort } from "@noesis/protocol";
 import type { NoesisAgentRuntime } from "@noesis/agent-types";
 import { Container, TuiMainScreen } from "@earendil-works/pi-tui";
 import { describe, expect, test, vi } from "vitest";
 import { createSelectTheme, createTuiProviderAuthOrchestration } from "../src/index.ts";
 import { createInMemoryTestRuntime } from "./support/in-memory-runtime.ts";
+import { withProviderSignIn } from "./support/provider-sign-in.ts";
 import { createTestTerminal } from "./support/test-terminal.ts";
 
 const agent: NoesisAgentRuntime = {
@@ -42,22 +42,18 @@ describe("provider authentication overlay", () => {
     const secret = "sk-noesis-never-render-this-value";
     let received: string | undefined;
     const runtime = Object.freeze({
-      ...base,
-      providerAuthStatus: async (provider: string) => ({
-        provider,
-        configured: false,
-        source: "none" as const,
-      }),
-      authenticateProvider: async (
-        provider: string,
-        callbacks: Parameters<NonNullable<NoesisClientPort["authenticateProvider"]>>[1],
-      ) => {
+      ...withProviderSignIn(base, async (provider, callbacks) => {
         received = await callbacks.prompt({
           type: "secret",
           message: "Paste your OpenRouter API key",
         });
         return { provider, configured: true, source: "stored-api-key" as const };
-      },
+      }),
+      providerAuthStatus: async (provider: string) => ({
+        provider,
+        configured: false,
+        source: "none" as const,
+      }),
     });
     const { terminal, tui } = createHarness();
     const auth = createTuiProviderAuthOrchestration({
@@ -85,13 +81,12 @@ describe("provider authentication overlay", () => {
     const base = createInMemoryTestRuntime(agent);
     const authenticateProvider = vi.fn();
     const runtime = Object.freeze({
-      ...base,
+      ...withProviderSignIn(base, authenticateProvider),
       providerAuthStatus: async (provider: string) => ({
         provider,
         configured: true,
         source: "environment" as const,
       }),
-      authenticateProvider,
     });
     const { terminal, tui } = createHarness();
     const auth = createTuiProviderAuthOrchestration({
@@ -112,16 +107,7 @@ describe("provider authentication overlay", () => {
     const base = createInMemoryTestRuntime(agent);
     let loginSignal: AbortSignal | undefined;
     const runtime = Object.freeze({
-      ...base,
-      providerAuthStatus: async (provider: string) => ({
-        provider,
-        configured: false,
-        source: "none" as const,
-      }),
-      authenticateProvider: async (
-        provider: string,
-        callbacks: Parameters<NonNullable<NoesisClientPort["authenticateProvider"]>>[1],
-      ) => {
+      ...withProviderSignIn(base, async (provider, callbacks) => {
         loginSignal = callbacks.signal;
         if (!callbacks.signal) throw new Error("Expected the authentication signal");
         await callbacks.prompt({
@@ -130,7 +116,12 @@ describe("provider authentication overlay", () => {
           signal: callbacks.signal,
         });
         return { provider, configured: true, source: "stored-api-key" as const };
-      },
+      }),
+      providerAuthStatus: async (provider: string) => ({
+        provider,
+        configured: false,
+        source: "none" as const,
+      }),
     });
     const { terminal, tui } = createHarness();
     const auth = createTuiProviderAuthOrchestration({
@@ -155,16 +146,7 @@ describe("provider authentication overlay", () => {
     const release = Promise.withResolvers<void>();
     const opened: string[] = [];
     const runtime = Object.freeze({
-      ...base,
-      providerAuthStatus: async (provider: string) => ({
-        provider,
-        configured: false,
-        source: "none" as const,
-      }),
-      authenticateProvider: async (
-        provider: string,
-        callbacks: Parameters<NonNullable<NoesisClientPort["authenticateProvider"]>>[1],
-      ) => {
+      ...withProviderSignIn(base, async (provider, callbacks) => {
         callbacks.notify({
           type: "auth_url",
           url: "https://auth.example/authorize",
@@ -172,7 +154,12 @@ describe("provider authentication overlay", () => {
         });
         await release.promise;
         return { provider, configured: true, source: "oauth" as const };
-      },
+      }),
+      providerAuthStatus: async (provider: string) => ({
+        provider,
+        configured: false,
+        source: "none" as const,
+      }),
     });
     const { terminal, tui } = createHarness();
     const auth = createTuiProviderAuthOrchestration({
@@ -198,19 +185,15 @@ describe("provider authentication overlay", () => {
     const base = createInMemoryTestRuntime(agent);
     const secret = "secret-that-provider-echoed";
     const runtime = Object.freeze({
-      ...base,
+      ...withProviderSignIn(base, async (_provider, callbacks) => {
+        const submitted = await callbacks.prompt({ type: "secret", message: "Paste API key" });
+        throw new Error(`Provider rejected ${submitted}`);
+      }),
       providerAuthStatus: async (provider: string) => ({
         provider,
         configured: false,
         source: "none" as const,
       }),
-      authenticateProvider: async (
-        _provider: string,
-        callbacks: Parameters<NonNullable<NoesisClientPort["authenticateProvider"]>>[1],
-      ) => {
-        const submitted = await callbacks.prompt({ type: "secret", message: "Paste API key" });
-        throw new Error(`Provider rejected ${submitted}`);
-      },
     });
     const { terminal, tui } = createHarness();
     const auth = createTuiProviderAuthOrchestration({
@@ -235,21 +218,17 @@ describe("provider authentication overlay", () => {
     const secret = "secret-that-provider-reported";
     const release = Promise.withResolvers<void>();
     const runtime = Object.freeze({
-      ...base,
+      ...withProviderSignIn(base, async (provider, callbacks) => {
+        const submitted = await callbacks.prompt({ type: "secret", message: "Paste API key" });
+        callbacks.notify({ type: "progress", message: `Validating ${submitted}` });
+        await release.promise;
+        return { provider, configured: true, source: "stored-api-key" as const };
+      }),
       providerAuthStatus: async (provider: string) => ({
         provider,
         configured: false,
         source: "none" as const,
       }),
-      authenticateProvider: async (
-        provider: string,
-        callbacks: Parameters<NonNullable<NoesisClientPort["authenticateProvider"]>>[1],
-      ) => {
-        const submitted = await callbacks.prompt({ type: "secret", message: "Paste API key" });
-        callbacks.notify({ type: "progress", message: `Validating ${submitted}` });
-        await release.promise;
-        return { provider, configured: true, source: "stored-api-key" as const };
-      },
     });
     const { terminal, tui } = createHarness();
     const auth = createTuiProviderAuthOrchestration({

@@ -452,6 +452,7 @@ describe("apps/noesis production control-plane composition", () => {
       readMcpConfiguration: async () => undefined,
       configureMcp: async () => undefined,
       authenticateMcp: async () => undefined,
+      signInMcp: async () => undefined,
       setSamplingAuthorizer: () => undefined,
       setLifecycleAuthorizer: () => undefined,
     });
@@ -505,7 +506,6 @@ describe("apps/noesis production control-plane composition", () => {
           },
         }),
         requests: createClientRequestStore(),
-        openUrl: async () => undefined,
         workspaceTrusted: true,
       });
       // SAFETY: This test fixture intentionally supplies a controlled representation at this boundary.
@@ -683,7 +683,7 @@ describe("apps/noesis production control-plane composition", () => {
 
     const reopened = await create();
     expect(reopened.listTrails()).toEqual([]);
-    expect(reopened.listTrailSummaries()).toEqual([]);
+    expect(await reopened.listTrailSummaries()).toEqual([]);
     expect(await reopened.debug.workspace.operational.sessions.get(empty.trailId)).toBeUndefined();
     expect(await reopened.debug.workspace.operational.sessions.get(retained.trailId)).toMatchObject({
       metadata: { deletedAt: expect.any(String) },
@@ -768,7 +768,7 @@ describe("apps/noesis production control-plane composition", () => {
     database.close();
 
     const reopened = await create();
-    expect(reopened.getTrail(trail.trailId).turns).toEqual([
+    expect((await reopened.getTrail(trail.trailId)).turns).toEqual([
       { input: "imported question", output: "imported answer" },
     ]);
     await reopened.resumeTrail(trail.trailId);
@@ -863,7 +863,7 @@ describe("apps/noesis production control-plane composition", () => {
       createRoleRunner: (configurations) =>
         createPiAgentRoleRunner(process.cwd(), controlled.models, configurations),
     });
-    expect(reopened.getTrail(trail.trailId).turns).toEqual([]);
+    expect((await reopened.getTrail(trail.trailId)).turns).toEqual([]);
     await reopened.resumeTrail(trail.trailId);
     await reopened.debug.runTurn(trail.trailId, "continue with clean context");
     expect(requests[0]?.systemPrompt).not.toContain("partial answer that must not resume");
@@ -937,7 +937,7 @@ describe("apps/noesis production control-plane composition", () => {
       createRoleRunner: (configurations) =>
         createPiAgentRoleRunner(process.cwd(), controlled.models, configurations),
     });
-    expect(runtime.getTrail("session-process-killed")).toMatchObject({ status: "aborted", turns: [] });
+    expect(await runtime.getTrail("session-process-killed")).toMatchObject({ status: "aborted", turns: [] });
     expect(await runtime.getTranscript("session-process-killed")).toMatchObject([
       { kind: "message", role: "user", text: "Inspect this interrupted work" },
       {
@@ -1035,10 +1035,10 @@ describe("apps/noesis production control-plane composition", () => {
       createRoleRunner: (configurations) =>
         createPiAgentRoleRunner(process.cwd(), controlled.models, configurations),
     });
-    expect(() => runtime.getTrail("session-before-admission")).toThrow(
+    await expect(runtime.getTrail("session-before-admission")).rejects.toThrow(
       "Trail not found: session-before-admission",
     );
-    expect(runtime.getTrail("session-after-settlement")).toMatchObject({
+    expect(await runtime.getTrail("session-after-settlement")).toMatchObject({
       status: "aborted",
       turns: [{ input: "A completed request", output: "A completed response" }],
     });
@@ -1134,13 +1134,15 @@ describe("apps/noesis production control-plane composition", () => {
     });
     const trail = await first.startTrail({ title: "Durable actions" });
     await first.debug.runTurn(trail.trailId, "Use the direct tool surface");
-    expect(first.getTrail(trail.trailId).turns).toEqual([
+    expect((await first.getTrail(trail.trailId)).turns).toEqual([
       {
         input: "Use the direct tool surface",
         output: "Starting.\n\nAll actions completed.",
       },
     ]);
-    expect(first.listTrailSummaries().find((summary) => summary.trailId === trail.trailId)).toMatchObject({
+    expect(
+      (await first.listTrailSummaries()).find((summary) => summary.trailId === trail.trailId),
+    ).toMatchObject({
       turnCount: 1,
       messageCount: 3,
     });
@@ -1180,13 +1182,15 @@ describe("apps/noesis production control-plane composition", () => {
       createRoleRunner: (configurations) =>
         createPiAgentRoleRunner(process.cwd(), controlled.models, configurations),
     });
-    expect(reopened.getTrail(trail.trailId).turns).toEqual([
+    expect((await reopened.getTrail(trail.trailId)).turns).toEqual([
       {
         input: "Use the direct tool surface",
         output: "Starting.\n\nAll actions completed.",
       },
     ]);
-    expect(reopened.listTrailSummaries().find((summary) => summary.trailId === trail.trailId)).toMatchObject({
+    expect(
+      (await reopened.listTrailSummaries()).find((summary) => summary.trailId === trail.trailId),
+    ).toMatchObject({
       turnCount: 1,
       messageCount: 3,
     });
@@ -1338,8 +1342,8 @@ describe("apps/noesis production control-plane composition", () => {
       type: "submit",
       text: "Complete through the interaction controller",
     });
-    await waitUntil(() => runtime.getTrail(trail.trailId).turns.length === 1);
-    expect(runtime.getTrail(trail.trailId)).toMatchObject({
+    await waitUntil(async () => (await runtime.getTrail(trail.trailId)).turns.length === 1);
+    expect(await runtime.getTrail(trail.trailId)).toMatchObject({
       status: "idle",
       contextSnapshotId: expect.any(String),
       context: {
@@ -1426,7 +1430,7 @@ describe("apps/noesis production control-plane composition", () => {
     await activeStarted;
     await runtime.interact(trail.trailId, { type: "steer", text: "delivered steering" });
     releaseActive?.();
-    await waitUntil(() => runtime.getTrail(trail.trailId).turns.length === 2);
+    await waitUntil(async () => (await runtime.getTrail(trail.trailId)).turns.length === 2);
     await runtime.debug.runTurn(trail.trailId, "inspect history");
     const inspectionRequest = requests.at(-1);
     const history = inspectionRequest ? frozenHistoryForRequest(inspectionRequest) : [];
@@ -1580,7 +1584,7 @@ describe("apps/noesis production control-plane composition", () => {
     await activeStarted;
     await first.interact(source.trailId, { type: "steer", text: "delivered source steer" });
     releaseActive?.();
-    await waitUntil(() => first.getTrail(source.trailId).turns.length === 2);
+    await waitUntil(async () => (await first.getTrail(source.trailId)).turns.length === 2);
     const fork = await first.forkTrail(source.trailId, "Authoritative fork");
     const expectedInheritedText = [
       "accepted source input",
@@ -1624,11 +1628,13 @@ describe("apps/noesis production control-plane composition", () => {
         entry.kind === "message" ? [entry.text] : [],
       ),
     ).toEqual(expectedInheritedText);
-    expect(first.getTrail(fork.trailId).turns).toEqual([
+    expect((await first.getTrail(fork.trailId)).turns).toEqual([
       { input: "accepted source input", output: "A\n\nB" },
       { input: "active source input", output: "reply:active source input" },
     ]);
-    expect(first.listTrailSummaries().find((summary) => summary.trailId === fork.trailId)).toMatchObject({
+    expect(
+      (await first.listTrailSummaries()).find((summary) => summary.trailId === fork.trailId),
+    ).toMatchObject({
       turnCount: 2,
       messageCount: 6,
     });
@@ -1671,12 +1677,14 @@ describe("apps/noesis production control-plane composition", () => {
       createRoleRunner: (configurations) =>
         createPiAgentRoleRunner(process.cwd(), controlled.models, configurations),
     });
-    expect(reopened.getTrail(fork.trailId).turns).toEqual([
+    expect((await reopened.getTrail(fork.trailId)).turns).toEqual([
       { input: "accepted source input", output: "A\n\nB" },
       { input: "active source input", output: "reply:active source input" },
       { input: "immediate fork input", output: "reply:immediate fork input" },
     ]);
-    expect(reopened.listTrailSummaries().find((summary) => summary.trailId === fork.trailId)).toMatchObject({
+    expect(
+      (await reopened.listTrailSummaries()).find((summary) => summary.trailId === fork.trailId),
+    ).toMatchObject({
       turnCount: 3,
       messageCount: 8,
     });

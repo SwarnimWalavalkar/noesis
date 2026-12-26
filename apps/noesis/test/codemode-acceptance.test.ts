@@ -178,7 +178,7 @@ describe("production codemode journey", () => {
       throw new Error(
         JSON.stringify(
           await Promise.all(
-            (await runtime.listSubAgents()).map(
+            (await runtime.readSubAgents()).agents.map(
               async (agent) => await runtime.inspectSubAgent(agent.agentId),
             ),
           ),
@@ -197,7 +197,7 @@ describe("production codemode journey", () => {
       model: CONTROLLED_PI_MODEL,
       thinkingLevel: "xhigh",
     });
-    const [summary] = await runtime.listSubAgents();
+    const [summary] = (await runtime.readSubAgents()).agents;
     if (!summary?.latestTaskId) throw new Error("Expected the retained subagent task");
     const modelCalls = await runtime.debug.workspace.operational.subAgents.listModelCalls(
       summary.latestTaskId,
@@ -699,9 +699,9 @@ describe("production codemode journey", () => {
     });
     const trail = await runtime.startTrail({ title: "Tool-using subagent acceptance" });
     const liveActionIds: string[] = [];
-    const stopLive = runtime.subscribeSubAgents((event) => {
-      if (event.type === "live" && event.event.type === "tool-start")
-        liveActionIds.push(event.event.actionId);
+    const stopLive = runtime.followSubAgents((frame) => {
+      if (frame.type !== "event" || frame.event.type !== "live") return;
+      if (frame.event.event.type === "tool-start") liveActionIds.push(frame.event.event.actionId);
     });
 
     const result = await runtime.debug.runTurn(trail.trailId, "Delegate one bounded file read.");
@@ -715,7 +715,7 @@ describe("production codemode journey", () => {
       "agents.spawn",
       "agents.wait",
     ]);
-    const [summary] = await runtime.listSubAgents();
+    const [summary] = (await runtime.readSubAgents()).agents;
     if (!summary?.latestTaskId) throw new Error("Expected a retained subagent task");
     const childTranscript = await runtime.getSubAgentTranscript(summary.agentId);
     expect(childTranscript).toContainEqual(
@@ -761,7 +761,7 @@ describe("production codemode journey", () => {
     await expect(
       runtime.debug.runTurn(trail.trailId, "Delegate one malformed file read."),
     ).resolves.toMatchObject({ output: "The foreground received the rejected subagent result." });
-    const agentsAfterMalformed = await runtime.listSubAgents();
+    const agentsAfterMalformed = (await runtime.readSubAgents()).agents;
     const malformedAgent = agentsAfterMalformed.at(-1);
     if (!malformedAgent) throw new Error("Expected the malformed-read subagent");
     expect(await runtime.getSubAgentTranscript(malformedAgent.agentId)).toContainEqual(
@@ -867,7 +867,7 @@ describe("production codemode journey", () => {
       output: "Foreground operation accepted.",
     });
     await childStarted.promise;
-    const [running] = await runtime.listSubAgents();
+    const [running] = (await runtime.readSubAgents()).agents;
     if (!running?.activeTaskId) throw new Error("Expected one running retained subagent");
     retainedAgentId = running.agentId;
     retainedTaskId = running.activeTaskId;
@@ -990,26 +990,26 @@ describe("production codemode journey", () => {
     await runtime.debug.runTurn(trail.trailId, "Create receiver.");
     await vi.waitFor(
       async () => {
-        expect((await runtime.listSubAgents()).find((agent) => agent.name === "receiver")?.status).toBe(
-          "idle",
-        );
+        expect(
+          (await runtime.readSubAgents()).agents.find((agent) => agent.name === "receiver")?.status,
+        ).toBe("idle");
       },
       { timeout: 20_000 },
     );
-    receiverId = (await runtime.listSubAgents()).find((agent) => agent.name === "receiver")?.agentId;
+    receiverId = (await runtime.readSubAgents()).agents.find((agent) => agent.name === "receiver")?.agentId;
     if (!receiverId) throw new Error("Expected the retained receiver");
 
     const unrelatedTrail = await runtime.startTrail({ title: "Unrelated subagent acceptance" });
     await runtime.debug.runTurn(unrelatedTrail.trailId, "Create outsider.");
     await vi.waitFor(
       async () => {
-        expect((await runtime.listSubAgents()).find((agent) => agent.name === "outsider")?.status).toBe(
-          "idle",
-        );
+        expect(
+          (await runtime.readSubAgents()).agents.find((agent) => agent.name === "outsider")?.status,
+        ).toBe("idle");
       },
       { timeout: 20_000 },
     );
-    outsiderId = (await runtime.listSubAgents()).find((agent) => agent.name === "outsider")?.agentId;
+    outsiderId = (await runtime.readSubAgents()).agents.find((agent) => agent.name === "outsider")?.agentId;
     if (!outsiderId) throw new Error("Expected the unrelated retained outsider");
 
     await runtime.debug.runTurn(trail.trailId, "Create sender.");
@@ -1021,7 +1021,7 @@ describe("production codemode journey", () => {
       },
       { timeout: 20_000 },
     );
-    const agents = await runtime.listSubAgents();
+    const agents = (await runtime.readSubAgents()).agents;
     const sender = agents.find((agent) => agent.name === "sender");
     if (!sender) throw new Error("Expected the retained sender");
     // Read the delivered message once it is recorded, not at a single instant.
@@ -1150,7 +1150,7 @@ describe("production codemode journey", () => {
       id: trail.trailId,
     });
     expect(message).toBeUndefined();
-    const [messenger] = await runtime.listSubAgents();
+    const [messenger] = (await runtime.readSubAgents()).agents;
     if (!messenger) throw new Error("Expected the retained messenger");
     const delivered = (await runtime.inspectSubAgent(messenger.agentId)).recentMessages.filter(
       (message) => message.recipient.kind === "foreground",
@@ -1243,7 +1243,7 @@ describe("production codemode journey", () => {
     expect(wakeInput).toMatchObject({ role: "user", messageId: expect.stringMatching(/:user$/u) });
     expect(wakeInput?.content).toContain('Task update from subagent "worker"');
     expect(messages.map((message) => message.content)).toContain("Foreground synthesized teal.");
-    const [worker] = await runtime.listSubAgents();
+    const [worker] = (await runtime.readSubAgents()).agents;
     expect((await runtime.inspectSubAgent(worker?.agentId ?? "missing")).recentMessages.at(-1)).toMatchObject(
       {
         kind: "completion",
@@ -1293,7 +1293,7 @@ describe("production codemode journey", () => {
           await vi.waitFor(
             async () => {
               const pending = await runtimeForPolling?.debug.workspace.operational.subAgents.listMessages(
-                (await runtimeForPolling?.listSubAgents())?.[0]?.agentId ?? "missing",
+                (await runtimeForPolling?.readSubAgents())?.agents[0]?.agentId ?? "missing",
               );
               expect(
                 pending?.some((message) => message.kind === "completion" && message.status !== "accepted"),
@@ -1515,7 +1515,7 @@ describe("production codemode journey", () => {
       status: "claimed",
       claimedAt: "2026-08-31T00:00:00.000Z",
     });
-    const [messenger] = await first.listSubAgents();
+    const [messenger] = (await first.readSubAgents()).agents;
     if (!messenger) throw new Error("Expected the recovery messenger");
     await first.shutdown();
 
@@ -1632,7 +1632,7 @@ describe("production codemode journey", () => {
         "programs.describe",
         "programs.run",
       ]);
-    const agents = await runtime.listSubAgents();
+    const agents = (await runtime.readSubAgents()).agents;
     expect(agents).toHaveLength(2);
     expect(await runtime.getSubAgentTranscript(agents[0]?.agentId ?? "missing")).toContainEqual(
       expect.objectContaining({ kind: "action", name: "programs.run", status: "completed" }),
@@ -1700,7 +1700,7 @@ describe("production codemode journey", () => {
       output: "Foreground delegation settled.",
     });
 
-    const agents = await runtime.listSubAgents();
+    const agents = (await runtime.readSubAgents()).agents;
     const parent = agents.find((agent) => agent.name === "parent");
     const grandchild = agents.find((agent) => agent.name === "grandchild");
     if (!parent || !grandchild) throw new Error("Expected a parent and a grandchild agent");
@@ -2829,7 +2829,7 @@ describe("production codemode journey", () => {
       "Delegate an advisory refinement attempt to a subagent.",
     );
     expect(advisory.output).toBe("The subagent could inspect but could not publish.");
-    const latestAgent = (await runtime.listSubAgents()).at(-1);
+    const latestAgent = (await runtime.readSubAgents()).agents.at(-1);
     if (!latestAgent) throw new Error("Expected the advisory retained subagent");
     const advisoryActions = (await runtime.getSubAgentTranscript(latestAgent.agentId)).filter(
       (entry) => entry.kind === "action",

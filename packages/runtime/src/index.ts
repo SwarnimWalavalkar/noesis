@@ -15,6 +15,7 @@ export * from "./transcript.ts";
 export * from "./turn-interaction.ts";
 export * from "./session-events.ts";
 export * from "./client-requests.ts";
+export * from "./sign-ins.ts";
 export * from "./scheduled-execution.ts";
 export * from "./session-compaction.ts";
 export * from "./subagent-supervisor.ts";

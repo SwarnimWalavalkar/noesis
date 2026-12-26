@@ -1,4 +1,5 @@
-import type { McpMutationIntent, McpServerDetail, McpServerSummary } from "@noesis/protocol";
+import type { McpMutationIntent, McpServerDetail, McpServerSummary, SignInTarget } from "@noesis/protocol";
+import { createSignIns, type SignInCallbacks } from "@noesis/runtime";
 import { createConditionalObject } from "@noesis/domain";
 import type { NoesisAgentRuntime } from "@noesis/agent-types";
 import { describe, expect, test, vi } from "vitest";
@@ -63,27 +64,34 @@ function createHarness(
     readonly mutationsEnabled?: () => boolean;
     readonly list?: () => Promise<readonly McpServerSummary[]>;
     readonly mutationDisposeGraceMs?: number;
-    readonly mutate?: (
-      intent: McpMutationIntent,
-      signal?: AbortSignal,
-    ) => Promise<{
-      readonly message: string;
-      readonly browserUrl?: string;
-    }>;
+    readonly mutate?: (intent: McpMutationIntent) => Promise<{ readonly message: string }>;
+    readonly signIn?: (target: SignInTarget, callbacks: SignInCallbacks) => Promise<void>;
   } = {},
 ) {
   let closes = 0;
   let renders = 0;
   const mutations: McpMutationIntent[] = [];
+  const signInTargets: SignInTarget[] = [];
+  const signIns = createSignIns({
+    ask: async () => {
+      throw new Error("Unexpected sign-in prompt");
+    },
+    signIn: async (target, callbacks) => {
+      signInTargets.push(target);
+      await options.signIn?.(target, callbacks);
+    },
+  });
   const component = createMcpManagerOverlay(
     createConditionalObject({
       runtime: {
         listMcpServers: options.list ?? (async () => options.servers ?? Object.freeze([summary])),
         inspectMcpServer: async () => options.detail ?? detail,
-        mutateMcp: async (intent: McpMutationIntent, signal?: AbortSignal) => {
+        mutateMcp: async (intent: McpMutationIntent) => {
           mutations.push(intent);
-          return options.mutate?.(intent, signal) ?? { message: `${intent.type} complete` };
+          return options.mutate?.(intent) ?? { message: `${intent.type} complete` };
         },
+        signIn: signIns.signIn,
+        cancelSignIn: signIns.cancelSignIn,
       },
       colorEnabled: false,
       height: () => 32,
@@ -107,6 +115,7 @@ function createHarness(
   return {
     component,
     mutations,
+    signInTargets,
     get closes() {
       return closes;
     },
@@ -182,17 +191,17 @@ describe("MCP manager overlay", () => {
   });
   test("invokes authentication and keeps the browser URL inspectable", async () => {
     const harness = createHarness({
-      mutate: async () => ({
-        message: "Continue authentication in your browser.",
-        browserUrl: "https://auth.example.test/authorize",
-      }),
+      signIn: async (_target, { notify }) =>
+        notify({ type: "auth_url", url: "https://auth.example.test/authorize" }),
     });
     await vi.waitFor(() => expect(harness.output()).toContain("github  global"));
     harness.component.handleInput?.(ENTER);
     await vi.waitFor(() => expect(harness.output()).toContain("MCP · github"));
     harness.component.handleInput?.("a");
     await vi.waitFor(() => expect(harness.output()).toContain("https://auth.example.test/authorize"));
-    expect(harness.mutations).toContainEqual({ type: "authenticate", scope: "global", name: "github" });
+    expect(harness.signInTargets).toEqual([{ kind: "mcp", scope: "global", name: "github" }]);
+    await vi.waitFor(() => expect(harness.output()).toContain("Authenticated github."));
+    expect(harness.output()).toContain("https://auth.example.test/authorize");
   });
   test("does not offer remote authentication actions for a local server", async () => {
     const localSummary: McpServerSummary = Object.freeze({
@@ -264,16 +273,9 @@ describe("MCP manager overlay", () => {
   test("lets Escape cancel an in-flight authentication", async () => {
     let authenticationSignal: AbortSignal | undefined;
     const harness = createHarness({
-      mutate: async (intent, signal) => {
-        if (intent.type !== "authenticate") return { message: `${intent.type} complete` };
+      signIn: async (_target, { signal }) => {
         authenticationSignal = signal;
-        return await new Promise<never>((_resolve, reject) => {
-          signal?.addEventListener(
-            "abort",
-            () => reject(signal.reason instanceof Error ? signal.reason : new Error("cancelled")),
-            { once: true },
-          );
-        });
+        await new Promise<never>(() => undefined);
       },
     });
     await vi.waitFor(() => expect(harness.output()).toContain("github  global"));
@@ -339,11 +341,9 @@ describe("MCP manager overlay", () => {
     expect(harness.mutations).toEqual([]);
   });
   test("Escape never reports a committed non-auth mutation as cancelled and disposal awaits it", async () => {
-    let mutationSignal: AbortSignal | undefined;
     let settleMutation: (() => void) | undefined;
     const harness = createHarness({
-      mutate: async (_intent, signal) => {
-        mutationSignal = signal;
+      mutate: async () => {
         await new Promise<void>((resolve) => {
           settleMutation = resolve;
         });
@@ -357,7 +357,6 @@ describe("MCP manager overlay", () => {
     await vi.waitFor(() =>
       expect(harness.mutations.some((intent) => intent.type === "set-enabled")).toBe(true),
     );
-    expect(mutationSignal).toBeUndefined();
     harness.component.handleInput?.(ESCAPE);
     expect(harness.closes).toBe(1);
     expect(harness.output()).not.toContain("cancel");
@@ -372,13 +371,9 @@ describe("MCP manager overlay", () => {
     expect(harness.mutations.filter((intent) => intent.type === "set-enabled")).toHaveLength(1);
   });
   test("bounds disposal while a non-cancellable reconnect remains host-owned", async () => {
-    let mutationSignal: AbortSignal | undefined;
     const harness = createHarness({
       mutationDisposeGraceMs: 5,
-      mutate: async (_intent, signal) => {
-        mutationSignal = signal;
-        return await new Promise(() => undefined);
-      },
+      mutate: async () => await new Promise(() => undefined),
     });
     await vi.waitFor(() => expect(harness.output()).toContain("github  global"));
     harness.component.handleInput?.(ENTER);
@@ -387,7 +382,6 @@ describe("MCP manager overlay", () => {
     await vi.waitFor(() =>
       expect(harness.mutations.some((intent) => intent.type === "reconnect")).toBe(true),
     );
-    expect(mutationSignal).toBeUndefined();
     await expect(harness.component.dispose()).resolves.toBeUndefined();
     expect(harness.output()).not.toContain("cancel");
   });

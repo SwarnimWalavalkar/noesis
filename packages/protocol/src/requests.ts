@@ -1,3 +1,5 @@
+import type { SignInPrompt } from "./sign-in.ts";
+
 export type ElicitationValue = string | number | boolean | readonly string[];
 
 export type FormField =
@@ -74,6 +76,21 @@ export interface ProviderAuthenticationRequest {
   readonly reason: string;
 }
 
+/** One question of the running sign-in named by `signInId`. The client that started it answers. */
+export interface SignInPromptRequest {
+  readonly signInId: string;
+  readonly prompt: SignInPrompt;
+}
+
+/**
+ * A page a person needs to see, on the machine they are using. The first client to accept opens it,
+ * so it opens once however many clients are attached.
+ */
+export interface OpenUrlRequest {
+  readonly source: string;
+  readonly url: string;
+}
+
 export type FormElicitationResult =
   | {
       readonly action: "accept";
@@ -89,6 +106,17 @@ export type ProviderAuthenticationResult =
   | { readonly action: "accept" | "cancel" }
   | { readonly action: "error"; readonly message: string };
 
+/** Cancelling a prompt cancels the sign-in that asked it. */
+export type SignInPromptResult =
+  | { readonly action: "accept"; readonly value: string }
+  | { readonly action: "cancel" };
+
+/**
+ * Claims the page. Only the client told `accepted` opens it, and repeating the claim after a lost
+ * reply gets the same answer when it carries the same client id.
+ */
+export type OpenUrlResult = { readonly action: "accept" };
+
 /**
  * A question a person has to answer. Every kind shares the identity and time; `kind` names the rest,
  * so a new kind adds a member here and to `RequestAnswer` and changes nothing else.
@@ -101,20 +129,39 @@ export type ClientRequest = {
 export type ClientRequestQuestion =
   | { readonly kind: "form"; readonly form: FormElicitationRequest }
   | { readonly kind: "url"; readonly url: UrlElicitationRequest }
-  | { readonly kind: "provider-sign-in"; readonly signIn: ProviderAuthenticationRequest };
+  | {
+      readonly kind: "provider-sign-in";
+      readonly signIn: ProviderAuthenticationRequest;
+      /** The sign-in a client is running for this request. The other clients leave it alone. */
+      readonly signInId?: string;
+    }
+  | { readonly kind: "sign-in-prompt"; readonly signInPrompt: SignInPromptRequest }
+  | { readonly kind: "open-url"; readonly openUrl: OpenUrlRequest };
 
 export type RequestAnswer =
   | { readonly kind: "form"; readonly result: FormElicitationResult }
   | { readonly kind: "url"; readonly result: UrlElicitationResult }
-  | { readonly kind: "provider-sign-in"; readonly result: ProviderAuthenticationResult };
+  /** A client does this one by calling `signIn` with the request's id, which also settles it. */
+  | { readonly kind: "provider-sign-in"; readonly result: { readonly action: "cancel" } }
+  | { readonly kind: "sign-in-prompt"; readonly result: SignInPromptResult }
+  | { readonly kind: "open-url"; readonly result: OpenUrlResult }
+  /**
+   * This client has no way to show the request. It keeps waiting for the other clients, and is given
+   * up only when every client that follows requests with a client id has said this.
+   */
+  | { readonly kind: "unpresentable"; readonly message: string };
 
-export interface RequestAnswerResult {
-  readonly status:
-    | "accepted"
-    | "already-answered"
-    /** The runtime stopped waiting, for example because the turn ended. */
-    | "cancelled"
-    /** The answer is for a different kind of request. The request keeps waiting. */
-    | "wrong-kind"
-    | "not-found";
-}
+export type RequestAnswerResult =
+  | {
+      readonly status:
+        | "accepted"
+        | "already-answered"
+        /** The runtime stopped waiting, for example because the turn ended. */
+        | "cancelled"
+        /** The answer is for a different kind of request. The request keeps waiting. */
+        | "wrong-kind"
+        /** Never asked here, or settled too long ago to remember. */
+        | "not-found";
+    }
+  /** The answer does not fit what was asked. The request keeps waiting. */
+  | { readonly status: "invalid"; readonly message: string };

@@ -310,12 +310,15 @@ const snapshot: LearningAuditSnapshot = Object.freeze({
     }),
   ]),
 });
+const unexpectedManagement = async (): Promise<never> => {
+  throw new Error("Unexpected Capability change");
+};
 function createHarness(focusRecordId?: string) {
   let closes = 0;
   // SAFETY: This test fixture intentionally supplies a controlled representation at this boundary.
   const component = createLearningAuditOverlay(
     createConditionalObject({
-      runtime: { inspectLearningAudit: async () => snapshot },
+      runtime: { inspectLearningAudit: async () => snapshot, manageCapability: unexpectedManagement },
       sessionId: "session-1",
       colorEnabled: false,
       height: () => 32,
@@ -340,6 +343,7 @@ describe("learning audit overlay", () => {
   test("active-only entry filters paused Capabilities while all activity remains accessible", async () => {
     const component = createLearningAuditOverlay({
       runtime: {
+        manageCapability: unexpectedManagement,
         inspectLearningAudit: async () => ({
           ...snapshot,
           primitives: [
@@ -599,7 +603,7 @@ describe("learning audit overlay", () => {
       ]),
     });
     const component = createLearningAuditOverlay({
-      runtime: { inspectLearningAudit: async () => quiet },
+      runtime: { inspectLearningAudit: async () => quiet, manageCapability: unexpectedManagement },
       sessionId: "session-1",
       colorEnabled: false,
       height: () => 32,

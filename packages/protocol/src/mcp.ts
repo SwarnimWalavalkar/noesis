@@ -117,7 +117,7 @@ export type McpMutationIntent =
       readonly oauth: boolean;
     }
   | {
-      readonly type: "authenticate" | "logout" | "reconnect" | "remove";
+      readonly type: "logout" | "reconnect" | "remove";
       readonly scope: McpScope;
       readonly name: string;
     }
@@ -131,6 +131,4 @@ export type McpMutationIntent =
 
 export interface McpMutationResult {
   readonly message: string;
-  /** The runtime may already open this URL; the TUI still renders it as a copyable fallback. */
-  readonly browserUrl?: string;
 }

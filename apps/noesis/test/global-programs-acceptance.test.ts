@@ -512,7 +512,7 @@ test("a subagent may read and run Programs but cannot publish them globally", as
     const trail = await runtime.startTrail({ title: "Subagent global publication" });
     await runtime.debug.runTurn(trail.trailId, "Save the parent's Program.");
     await runtime.debug.runTurn(trail.trailId, "Spawn a child to try publishing.");
-    const [agent] = await runtime.listSubAgents();
+    const [agent] = (await runtime.readSubAgents()).agents;
     if (!agent) throw new Error("Expected the spawned subagent");
     const transcript = JSON.stringify(await runtime.getSubAgentTranscript(agent.agentId));
     expect(transcript).toContain("cannot save a global Program");

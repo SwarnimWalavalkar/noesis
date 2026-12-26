@@ -25,6 +25,11 @@ export interface TuiStartOptions {
   readonly version?: string;
   /** Best-effort application update notice, resolved without blocking startup. */
   readonly updateNotice?: Promise<string | undefined>;
+  /**
+   * The runtime belongs to another program, such as `noesis serve`, and goes on without this TUI.
+   * Quitting then leaves a running turn alone. Otherwise quitting stops everything.
+   */
+  readonly attached?: boolean;
   /** Application cleanup runs before the closing surface relinquishes the terminal. */
   readonly onShutdown?: () => Promise<void>;
   /** Overrides $VISUAL/$EDITOR for Ctrl+G composer editing. */
@@ -38,17 +43,19 @@ export interface TuiStartOptions {
     | { readonly mode: "resume"; readonly trailId: string };
 }
 
+const noSavedSessions = (runtime: NoesisClientPort): Error =>
+  new Error(`No saved sessions in ${runtime.handshake.home}. Run noesis to start one.`);
+
 type TuiSessionRequest = NonNullable<TuiStartOptions["session"]>;
 export type ResolvedTuiSessionRequest = Exclude<TuiSessionRequest, { readonly mode: "continue" }>;
 
-export function resolveTuiSessionRequest(
+export async function resolveTuiSessionRequest(
   runtime: NoesisClientPort,
   requested: TuiSessionRequest = { mode: "new" },
-): ResolvedTuiSessionRequest {
+): Promise<ResolvedTuiSessionRequest> {
   if (requested.mode !== "continue") return requested;
-  const latest = runtime.listTrailSummaries()[0];
-  if (!latest)
-    throw new Error(`No saved sessions in ${runtime.home ?? "this Noesis home"}. Run noesis to start one.`);
+  const [latest] = await runtime.listTrailSummaries();
+  if (!latest) throw noSavedSessions(runtime);
   return { mode: "resume", trailId: latest.trailId };
 }
 
@@ -110,6 +117,7 @@ export function createTuiSessionPickerOrchestration(input: {
   let handle: OverlayHandle | undefined;
   let finish: ((trailId: string | undefined) => void) | undefined;
   let active: Promise<string | undefined> | undefined;
+  let disposed = false;
   const settle = (trailId: string | undefined): void => {
     const resolve = finish;
     finish = undefined;
@@ -119,128 +127,137 @@ export function createTuiSessionPickerOrchestration(input: {
     input.tui.requestRender();
     resolve?.(trailId);
   };
+  const open = async (options: { readonly startTui?: boolean }): Promise<string | undefined> => {
+    let items = createSessionPickerItems(await input.runtime.listTrailSummaries());
+    if (items.length === 0) throw noSavedSessions(input.runtime);
+    if (disposed) return undefined;
+    const selection = new Promise<string | undefined>((resolve) => {
+      finish = resolve;
+    });
+    let confirmation: SessionPickerItem | undefined;
+    let notice: string | undefined;
+    let deleting = false;
+    const createPicker = (): ResponsiveSessionPicker => {
+      const next = createResponsiveSessionPicker(
+        items,
+        () => Math.max(1, input.height() - (confirmation || notice ? 5 : 2)),
+        input.theme,
+      );
+      next.onSelect = (item) => settle(item.value);
+      next.onCancel = () => settle(undefined);
+      return next;
+    };
+    let picker = createPicker();
+    const confirmDeletion = (): void => {
+      const selected = picker.selectedItem();
+      if (!selected) return;
+      if (selected.value === input.currentTrailId?.()) {
+        notice = "Can't delete the current session. Resume another one first.";
+        input.tui.requestRender();
+        return;
+      }
+      notice = undefined;
+      confirmation = selected;
+      input.tui.requestRender();
+    };
+    const deleteConfirmed = (): void => {
+      const selected = confirmation;
+      if (!selected || deleting) return;
+      deleting = true;
+      input.tui.requestRender();
+      const deletion = input.runtime
+        .deleteTrail(selected.value)
+        .then(async () => await input.runtime.listTrailSummaries());
+      void deletion.then(
+        (summaries) => {
+          deleting = false;
+          confirmation = undefined;
+          items = createSessionPickerItems(summaries);
+          if (items.length === 0) {
+            settle(undefined);
+            return;
+          }
+          picker = createPicker();
+          notice = "Session deleted.";
+          input.tui.requestRender();
+        },
+        (cause: unknown) => {
+          deleting = false;
+          confirmation = undefined;
+          notice = safeTerminalText(cause instanceof Error ? cause.message : String(cause));
+          input.tui.requestRender();
+        },
+      );
+    };
+    let focused = false;
+    const overlay: Component & Focusable = {
+      get focused() {
+        return focused;
+      },
+      set focused(value: boolean) {
+        focused = value;
+      },
+      render(width) {
+        const guidance = confirmation
+          ? [
+              confirmation.label,
+              "Delete this session? Learning and audit records are kept.",
+              deleting ? "Deleting…" : "d again to delete · esc keep",
+            ]
+          : ["↑/↓ move · enter resume · d delete · esc cancel", ...(notice ? [notice] : [])];
+        return [
+          `${styled(input.colorEnabled, `${ANSI.bold}${ANSI.cyan}`, "NOESIS")}  ${styled(input.colorEnabled, ANSI.dim, "resume a session")}`,
+          ...guidance.map((line) => styled(input.colorEnabled, ANSI.dim, elideText(line, width))),
+          ...picker.render(width),
+        ];
+      },
+      handleInput(data) {
+        if (confirmation) {
+          if (data === "\u001b") {
+            confirmation = undefined;
+            input.tui.requestRender();
+          } else if (data === "d" || data === "D") deleteConfirmed();
+          return;
+        }
+        if (data === "d" || data === "D") {
+          confirmDeletion();
+          return;
+        }
+        notice = undefined;
+        picker.handleInput?.(data);
+        input.tui.requestRender();
+      },
+      invalidate() {
+        picker.invalidate();
+      },
+    };
+    handle = input.tui.showOverlay(overlay, {
+      anchor: "center",
+      width: "92%",
+      maxHeight: "90%",
+      margin: 1,
+    });
+    handle.focus();
+    if (options.startTui) input.tui.start();
+    return await selection;
+  };
   return Object.freeze({
     select(options: { readonly startTui?: boolean } = {}) {
       if (active) {
         handle?.focus();
         return active;
       }
-      let items = createSessionPickerItems(input.runtime.listTrailSummaries());
-      if (items.length === 0)
-        return Promise.reject(
-          new Error(
-            `No saved sessions in ${input.runtime.home ?? "this Noesis home"}. Run noesis to start one.`,
-          ),
-        );
-      active = new Promise<string | undefined>((resolve) => {
-        finish = resolve;
+      const opened = open(options).finally(() => {
+        if (active === opened) active = undefined;
       });
-      let confirmation: SessionPickerItem | undefined;
-      let notice: string | undefined;
-      let deleting = false;
-      const createPicker = (): ResponsiveSessionPicker => {
-        const next = createResponsiveSessionPicker(
-          items,
-          () => Math.max(1, input.height() - (confirmation || notice ? 5 : 2)),
-          input.theme,
-        );
-        next.onSelect = (item) => settle(item.value);
-        next.onCancel = () => settle(undefined);
-        return next;
-      };
-      let picker = createPicker();
-      const confirmDeletion = (): void => {
-        const selected = picker.selectedItem();
-        if (!selected) return;
-        if (selected.value === input.currentTrailId?.()) {
-          notice = "Can't delete the current session. Resume another one first.";
-          input.tui.requestRender();
-          return;
-        }
-        notice = undefined;
-        confirmation = selected;
-        input.tui.requestRender();
-      };
-      const deleteConfirmed = (): void => {
-        const selected = confirmation;
-        if (!selected || deleting) return;
-        deleting = true;
-        input.tui.requestRender();
-        void input.runtime.deleteTrail(selected.value).then(
-          () => {
-            deleting = false;
-            confirmation = undefined;
-            items = createSessionPickerItems(input.runtime.listTrailSummaries());
-            if (items.length === 0) {
-              settle(undefined);
-              return;
-            }
-            picker = createPicker();
-            notice = "Session deleted.";
-            input.tui.requestRender();
-          },
-          (cause: unknown) => {
-            deleting = false;
-            confirmation = undefined;
-            notice = safeTerminalText(cause instanceof Error ? cause.message : String(cause));
-            input.tui.requestRender();
-          },
-        );
-      };
-      let focused = false;
-      const overlay: Component & Focusable = {
-        get focused() {
-          return focused;
-        },
-        set focused(value: boolean) {
-          focused = value;
-        },
-        render(width) {
-          const guidance = confirmation
-            ? [
-                confirmation.label,
-                "Delete this session? Learning and audit records are kept.",
-                deleting ? "Deleting…" : "d again to delete · esc keep",
-              ]
-            : ["↑/↓ move · enter resume · d delete · esc cancel", ...(notice ? [notice] : [])];
-          return [
-            `${styled(input.colorEnabled, `${ANSI.bold}${ANSI.cyan}`, "NOESIS")}  ${styled(input.colorEnabled, ANSI.dim, "resume a session")}`,
-            ...guidance.map((line) => styled(input.colorEnabled, ANSI.dim, elideText(line, width))),
-            ...picker.render(width),
-          ];
-        },
-        handleInput(data) {
-          if (confirmation) {
-            if (data === "\u001b") {
-              confirmation = undefined;
-              input.tui.requestRender();
-            } else if (data === "d" || data === "D") deleteConfirmed();
-            return;
-          }
-          if (data === "d" || data === "D") {
-            confirmDeletion();
-            return;
-          }
-          notice = undefined;
-          picker.handleInput?.(data);
-          input.tui.requestRender();
-        },
-        invalidate() {
-          picker.invalidate();
-        },
-      };
-      handle = input.tui.showOverlay(overlay, {
-        anchor: "center",
-        width: "92%",
-        maxHeight: "90%",
-        margin: 1,
-      });
-      handle.focus();
-      if (options.startTui) input.tui.start();
-      return active;
+      active = opened;
+      return opened;
     },
     ownsKeyboardFocus: () => Boolean(handle?.isFocused()),
-    dispose: () => settle(undefined),
+    dispose() {
+      disposed = true;
+      settle(undefined);
+    },
   });
 }
 

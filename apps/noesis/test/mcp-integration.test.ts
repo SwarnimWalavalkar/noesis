@@ -45,7 +45,6 @@ describe("application MCP integration", () => {
       projectDirectory,
       sampling,
       requests: createClientRequestStore(),
-      openUrl: async () => undefined,
       workspaceTrusted: true,
     });
     await new Promise((resolve) => setTimeout(resolve, 0));
@@ -80,7 +79,6 @@ describe("application MCP integration", () => {
       projectDirectory,
       sampling,
       requests: createClientRequestStore(),
-      openUrl: async () => undefined,
       workspaceTrusted: true,
     });
 
@@ -112,7 +110,6 @@ describe("application MCP integration", () => {
       projectDirectory: retryProject,
       sampling,
       requests: createClientRequestStore(),
-      openUrl: async () => undefined,
       workspaceTrusted: true,
     });
     retrying.setLifecycleAuthorizer(async ({ connectionIdentity, execute }) => {
@@ -145,7 +142,6 @@ describe("application MCP integration", () => {
       projectDirectory: uncertainProject,
       sampling,
       requests: createClientRequestStore(),
-      openUrl: async () => undefined,
       workspaceTrusted: true,
     });
     uncertain.setLifecycleAuthorizer(async ({ connectionIdentity, execute }) => {
@@ -176,7 +172,6 @@ describe("application MCP integration", () => {
       projectDirectory,
       sampling,
       requests: createClientRequestStore(),
-      openUrl: async () => undefined,
       workspaceTrusted: true,
     });
     integration.setLifecycleAuthorizer(async () => {
@@ -229,7 +224,6 @@ describe("application MCP integration", () => {
       projectDirectory,
       sampling: controlledSampling,
       requests: createClientRequestStore(),
-      openUrl: async () => undefined,
       workspaceTrusted: true,
     });
     await integration.start();
@@ -289,7 +283,6 @@ describe("application MCP integration", () => {
       projectDirectory,
       sampling,
       requests: createClientRequestStore(),
-      openUrl: async () => undefined,
       workspaceTrusted: false,
     });
 
@@ -345,7 +338,6 @@ describe("application MCP integration", () => {
       projectDirectory,
       sampling,
       requests: createClientRequestStore(),
-      openUrl: async () => undefined,
       workspaceTrusted: false,
     });
     await integration.start();
@@ -396,7 +388,6 @@ describe("application MCP integration", () => {
       projectDirectory,
       sampling,
       requests: createClientRequestStore(),
-      openUrl: async () => undefined,
       workspaceTrusted: true,
     });
 
@@ -462,7 +453,6 @@ describe("application MCP integration", () => {
       projectDirectory,
       sampling,
       requests: createClientRequestStore(),
-      openUrl: async () => undefined,
       workspaceTrusted: true,
     });
 
@@ -508,7 +498,6 @@ describe("application MCP integration", () => {
       projectDirectory,
       sampling,
       requests: createClientRequestStore(),
-      openUrl: async () => undefined,
       workspaceTrusted: true,
     });
     await integration.start();

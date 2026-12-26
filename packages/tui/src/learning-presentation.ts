@@ -1,18 +1,12 @@
-import type { LearningActivitySummary, RuntimeTranscriptEntry, TrailState } from "@noesis/protocol";
+import type { LearningActivitySummary, NoesisClientPort } from "@noesis/protocol";
 import { createConditionalObject } from "@noesis/domain";
 import type { NoesisTuiAction, TuiContextUsage } from "./state.ts";
 import { safeTerminalText } from "./theme.ts";
-interface SettledTurnPresentationRuntime {
-  readonly getTranscript: (trailId: string) => Promise<readonly RuntimeTranscriptEntry[]>;
-  readonly getTrail: (trailId: string) => TrailState | Promise<TrailState>;
-  readonly listLearningActivity?: (trailId: string) => Promise<readonly LearningActivitySummary[]>;
-}
-interface LateLearningRefreshRuntime {
-  readonly waitForLearningActivity?: (
-    trailId: string,
-    jobId: string,
-  ) => Promise<LearningActivitySummary | undefined>;
-}
+type SettledTurnPresentationRuntime = Pick<
+  NoesisClientPort,
+  "getTranscript" | "getTrail" | "listLearningActivity"
+>;
+type LateLearningRefreshRuntime = Pick<NoesisClientPort, "waitForLearningActivity">;
 interface LearningActivityLoad {
   readonly activities: readonly LearningActivitySummary[];
   readonly failure?: Readonly<{
@@ -83,7 +77,6 @@ export function startLateLearningNoticeRefresh(
     onError: (cause: unknown) => void;
   }>,
 ): void {
-  if (!runtime.waitForLearningActivity) return;
   void runtime
     .waitForLearningActivity(request.trailId, request.jobId)
     .then((activity) => {
@@ -114,19 +107,17 @@ export async function settledTurnPresentation(
   runtime: SettledTurnPresentationRuntime,
   request: SettledTurnPresentationRequest,
 ): Promise<SettledTurnPresentation> {
-  const learningActivity: Promise<LearningActivityLoad> = runtime.listLearningActivity
-    ? runtime.listLearningActivity(request.trailId).then(
-        (activities) => Object.freeze({ activities }),
-        (cause: unknown) =>
-          Object.freeze({
-            activities: noLearningActivity,
-            failure: Object.freeze({ error: cause }),
-          }),
-      )
-    : Promise.resolve(Object.freeze({ activities: noLearningActivity }));
+  const learningActivity: Promise<LearningActivityLoad> = runtime.listLearningActivity(request.trailId).then(
+    (activities) => Object.freeze({ activities }),
+    (cause: unknown) =>
+      Object.freeze({
+        activities: noLearningActivity,
+        failure: Object.freeze({ error: cause }),
+      }),
+  );
   const [transcript, trail, learning] = await Promise.all([
     runtime.getTranscript(request.trailId),
-    Promise.resolve(runtime.getTrail(request.trailId)),
+    runtime.getTrail(request.trailId),
     learningActivity,
   ]);
   const actions: NoesisTuiAction[] = [

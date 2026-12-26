@@ -383,9 +383,14 @@ describe("TurnInteractionController", () => {
   });
   test("atomically reroutes exact queued intents into a destination without starting delivery", async () => {
     const intents = createIntentStore();
+    const pendingTexts: (readonly [string, readonly string[]])[] = [];
     let id = 0;
     const controller = createTurnInteractionController({
       intents,
+      onEvent: (event) => {
+        if (event.type === "state")
+          pendingTexts.push([event.snapshot.sessionId, event.snapshot.pending.map(({ text }) => text)]);
+      },
       createIntentId: () => `intent-${String(++id)}`,
       createTurnId: () => `turn-${String(++id)}`,
       now: () => timestamp(++id),
@@ -415,6 +420,13 @@ describe("TurnInteractionController", () => {
       },
     });
     await expect(controller.inspect("source")).resolves.toMatchObject({ pending: [] });
+    // Followers of both sessions hear every change to them.
+    expect(pendingTexts).toEqual([
+      ["source", ["first"]],
+      ["source", ["first", "second"]],
+      ["source", []],
+      ["destination", ["first", "second"]],
+    ]);
     expect(
       intents
         .records()
@@ -461,7 +473,7 @@ describe("TurnInteractionController", () => {
     expect(queued.effect).toBe("queued");
     expect(second.effect).toBe("queued");
     expect(runRequests).toEqual([]);
-    expect(events).toEqual([]);
+    expect(events.map((event) => event.type)).toEqual(["state", "state"]);
     expect(scheduler.size()).toBe(1);
     scheduler.flushOne();
     await waitUntil(() => runRequests.length === 1);

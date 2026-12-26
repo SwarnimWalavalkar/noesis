@@ -114,6 +114,20 @@ noesis --resume SESSION_ID
 
 Use `/fork` within a session to create a new session from it. Messages submitted while a turn is running wait in order.
 
+## Running a server
+
+`noesis serve` runs Noesis for the current project without a terminal interface:
+
+```sh
+noesis serve
+```
+
+While it runs, `noesis` started in the same project with the same home attaches to it. Several terminals can attach, and all of them see the same sessions. Closing one leaves its running turn alone. A question from Noesis appears in every terminal, and the first answer counts. Without a server, `noesis` runs everything itself and stops its work when it closes.
+
+A home has one server, and a server works in one project. Starting `noesis` in another project with the same home stops with a message. `--trust-workspace` belongs on `noesis serve`, because the server loads the skills. Press Ctrl+C or send SIGTERM to stop the server. This ends its running turns.
+
+The server listens on `<home>/run/noesis.sock`, which only your user can open. It writes starts, stops, and the names of failed calls to `<home>/logs/server.log`, and never what was sent. Windows is not supported.
+
 ## Connect MCP servers
 
 Use `/mcp` to add, authenticate, inspect, enable, disable, or remove a local or remote server.

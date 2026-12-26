@@ -1,3 +1,4 @@
+import { createConditionalObject } from "@noesis/domain";
 import type { NoesisClientPort } from "@noesis/protocol";
 import type { OverlayHandle, TUI } from "@earendil-works/pi-tui";
 import { createMcpManagerOverlay, type McpManagerOverlay } from "./mcp-manager.ts";
@@ -12,7 +13,7 @@ export function createTuiMcpOrchestration(options: {
   readonly colorEnabled: boolean;
   readonly height: () => number;
   readonly mutationsEnabled: () => boolean;
-  readonly reportUnavailable: (message: string) => void;
+  readonly openUrl?: ((url: string) => Promise<void>) | undefined;
 }): TuiMcpOrchestration {
   let managerHandle: OverlayHandle | undefined;
   let managerOverlay: McpManagerOverlay | undefined;
@@ -31,20 +32,18 @@ export function createTuiMcpOrchestration(options: {
         managerHandle.focus();
         return;
       }
-      const { listMcpServers, inspectMcpServer, mutateMcp } = options.runtime;
-      if (!listMcpServers || !inspectMcpServer || !mutateMcp) {
-        options.reportUnavailable("MCP management isn't available here.");
-        options.tui.requestRender();
-        return;
-      }
-      managerOverlay = createMcpManagerOverlay({
-        runtime: { listMcpServers, inspectMcpServer, mutateMcp },
-        colorEnabled: options.colorEnabled,
-        height: options.height,
-        mutationsEnabled: options.mutationsEnabled,
-        requestRender: () => options.tui.requestRender(),
-        close: () => void closeManager(),
-      });
+      managerOverlay = createMcpManagerOverlay(
+        createConditionalObject({
+          runtime: options.runtime,
+          colorEnabled: options.colorEnabled,
+          height: options.height,
+          mutationsEnabled: options.mutationsEnabled,
+          requestRender: () => options.tui.requestRender(),
+          close: () => void closeManager(),
+        })
+          .addOptional(options.openUrl ? { openUrl: options.openUrl } : undefined)
+          .finish(),
+      );
       managerHandle = options.tui.showOverlay(managerOverlay, {
         anchor: "center",
         width: "92%",

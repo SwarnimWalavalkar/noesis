@@ -80,12 +80,12 @@ test("Pi codemode inspects and updates configuration and signs in through a stor
   const requests = createClientRequestStore();
   requests.followRequests(([request]) => {
     if (request?.kind !== "provider-sign-in") return;
+    if (request.signInId !== undefined) return;
     signInRequests.push(request.signIn);
-    signedIn.add(request.signIn.providerId);
-    void requests.answerRequest(request.requestId, {
-      kind: "provider-sign-in",
-      result: { action: "accept" },
-    });
+    const { requestId, signIn } = request;
+    queueMicrotask(() =>
+      runtime.signIn({ kind: "provider", providerId: signIn.providerId, requestId }, () => undefined),
+    );
   });
   const runtime = await createApplicationRuntimeComposition({
     config,
@@ -94,7 +94,10 @@ test("Pi codemode inspects and updates configuration and signs in through a stor
       route("other-provider", "other-model", ["low", "high"]),
     ],
     providerAuthStatus: status,
-    authenticateProvider: async (provider) => await status(provider),
+    authenticateProvider: async (provider) => {
+      signedIn.add(provider);
+      return await status(provider);
+    },
     requests,
     createAgent: (codeExecution) => createPiAgentRuntime(home, controlled.models, { codeExecution }),
     createRoleRunner: (configurations) => createPiAgentRoleRunner(home, controlled.models, configurations),

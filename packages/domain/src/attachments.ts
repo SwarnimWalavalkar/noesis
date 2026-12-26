@@ -49,6 +49,7 @@ export const ComposerAttachmentsSchema = z.array(ComposerAttachmentSchema);
 export const ComposerFileInputSchema = z.strictObject({
   name: nameSchema,
   mimeType: mimeSchema,
+  /** Read by the runtime itself, so a client must run on the same machine as the same user. */
   sourcePath: z
     .string()
     .min(1)

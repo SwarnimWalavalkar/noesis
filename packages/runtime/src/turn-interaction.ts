@@ -766,6 +766,7 @@ export function createTurnInteractionController(
           state.resumeGeneration += 1;
         }
         const current = await snapshot(sessionId, state);
+        notify({ type: "state", snapshot: current });
         if (command.type === "submit") scheduleDrain(sessionId, state, dispatchOptions.thinkingLevel);
         // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
         return Object.freeze({
@@ -784,6 +785,7 @@ export function createTurnInteractionController(
           intents,
           reroutedAt: now(),
         });
+        await notifyState(command.sourceSessionId, stateFor(command.sourceSessionId));
         const current = await snapshot(sessionId, state);
         notify({ type: "state", snapshot: current });
         // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.

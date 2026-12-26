@@ -10,6 +10,7 @@ import {
   resolveNoesisConfig,
   updateNoesisConfig,
 } from "@noesis/config";
+import type { NoesisClientPort } from "@noesis/protocol";
 import {
   createPiModelServices,
   createPiSkillLibrary,
@@ -24,11 +25,13 @@ import {
   pickStartupNote,
   runNoesisOnboardingTui,
   startNoesisTui,
+  type TuiStartOptions,
 } from "@noesis/tui";
 import { createBrowserUrlOpener } from "./browser-auth.ts";
 import { runFirstLaunchOnboarding, shouldAutoOnboard } from "./onboarding.ts";
 import { createSurfaceAuthCallbacks, promptsFromSurface } from "./prompt-surface.ts";
 import { createApplicationHost } from "./host.ts";
+import { findProjectServer, serve } from "./serve.ts";
 import { prepareNoesisBuiltInSkills } from "./noesis-skill.ts";
 import { checkForUpdate, NOESIS_VERSION, updateNoesis } from "./update.ts";
 import { type CliInput, parseArgs } from "./cli-args.ts";
@@ -39,6 +42,7 @@ Usage:
   noesis [tui] [--home PATH] [--trust-workspace] [agent options]
   noesis [tui] --continue [--home PATH] [agent options]
   noesis [tui] --resume [SESSION_ID] [--home PATH] [agent options]
+  noesis serve [--home PATH] [--trust-workspace] [agent options]
   noesis onboard [--home PATH]
   noesis inspect|rebuild [--home PATH] [agent options]
   noesis config init [--home PATH]
@@ -61,6 +65,11 @@ Session startup:
   noesis --continue            Resume the single most recently active session
   noesis --resume              Choose a prior session interactively
   noesis --resume SESSION_ID   Resume that exact prior session
+
+Server:
+  noesis serve                 Run Noesis for this project without a terminal interface
+  noesis                       Attach to that server when one is running for the same home
+  Sessions keep running when an attached terminal closes. Stop the server with Ctrl+C or SIGTERM.
 
 Agent options:
   --provider ID              openai-codex, anthropic, openrouter, opencode, or opencode-go
@@ -251,6 +260,26 @@ async function runSkills(input: CliInput): Promise<void> {
   }
   throw new Error("Unknown skills command. Use skills list, install, update, or remove.");
 }
+async function attachToServer(
+  input: CliInput,
+  port: NoesisClientPort,
+  tuiOptions: TuiStartOptions,
+): Promise<void> {
+  if (input.workspaceTrusted)
+    throw new Error(
+      "A Noesis server is already running, and it decides what it trusts. Restart it with `noesis serve --trust-workspace`.",
+    );
+  const options = { ...tuiOptions, attached: true };
+  if (!hasExplicitAgentSettings(input)) {
+    await startNoesisTui(port, options);
+    return;
+  }
+  // The server has its own agent defaults. A choice made for this terminal replaces them here.
+  const { provider, model, thinkingLevel } = (
+    await resolveNoesisConfig({ home: input.home, cli: input.overrides })
+  ).agent;
+  await startNoesisTui(port, { ...options, provider, model, thinkingLevel });
+}
 async function main(): Promise<void> {
   const input = parseArgs(process.argv.slice(2));
   const startupNote = pickStartupNote();
@@ -310,6 +339,25 @@ async function main(): Promise<void> {
     await runOnboarding(input, startupNote, updateNotice);
     return;
   }
+  const tuiOptions = {
+    version: NOESIS_VERSION,
+    startupNote,
+    updateNotice,
+    openUrl: async (url: string) => {
+      openAuthUrl(url);
+    },
+    session: input.session,
+  };
+  // Looked for before any setup, because a server already has its configuration.
+  const server = input.command === "tui" ? await findProjectServer(input.home, process.cwd()) : undefined;
+  if (server) {
+    try {
+      await attachToServer(input, server.port, tuiOptions);
+    } finally {
+      server.close();
+    }
+    return;
+  }
   const autoOnboard = shouldAutoOnboard({
     command: input.command,
     configExists,
@@ -318,10 +366,10 @@ async function main(): Promise<void> {
   });
   if (autoOnboard) await runOnboarding(input, startupNote, updateNotice);
   else if (
-    input.command === "tui" &&
+    ["tui", "serve"].includes(input.command) &&
     !configExists &&
     !hasExplicitAgentSettings(input) &&
-    (!process.stdin.isTTY || !process.stdout.isTTY)
+    (input.command === "serve" || !process.stdin.isTTY || !process.stdout.isTTY)
   )
     throw new Error(
       "No Noesis config found. Run `noesis onboard` in an interactive terminal or `noesis config init` for non-interactive setup.",
@@ -330,14 +378,15 @@ async function main(): Promise<void> {
     home: input.home,
     cli: input.overrides,
   });
+  if (input.command === "serve") {
+    await serve(config, { directory: process.cwd(), workspaceTrusted: input.workspaceTrusted });
+    return;
+  }
   const runtime = await createApplicationHost(config, {
     directory: process.cwd(),
     recoverInterruptedOperations: input.command === "tui",
     workspaceTrusted: input.workspaceTrusted,
     enableMcp: input.command === "tui",
-    openUrl: async (url) => {
-      openAuthUrl(url);
-    },
   });
   try {
     if (input.command === "rebuild") {
@@ -356,21 +405,15 @@ async function main(): Promise<void> {
       );
     else if (input.command === "tui")
       await startNoesisTui(runtime, {
+        ...tuiOptions,
         provider: config.agent.provider,
         model: config.agent.model,
         thinkingLevel: config.agent.thinkingLevel,
-        version: NOESIS_VERSION,
-        startupNote,
-        updateNotice,
         onShutdown: () => runtime.shutdown(),
-        openUrl: async (url) => {
-          openAuthUrl(url);
-        },
-        session: input.session,
       });
     else
       throw new Error(
-        `Unknown command ${input.command}. Use tui, onboard, inspect, rebuild, config, auth, skills, learning, update, or help.`,
+        `Unknown command ${input.command}. Use tui, serve, onboard, inspect, rebuild, config, auth, skills, learning, update, or help.`,
       );
   } finally {
     await runtime.shutdown();
