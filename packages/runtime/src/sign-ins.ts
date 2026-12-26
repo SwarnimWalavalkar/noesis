@@ -27,10 +27,10 @@ export interface SignIns extends Pick<NoesisClientPort, "signIn" | "cancelSignIn
 }
 
 /**
- * Removes what the person typed from everything a sign-in says. A provider's error or notice can
- * repeat a key, and those go out to clients.
+ * Removes known secrets from text. A sign-in uses it for what the person typed, because a provider's
+ * error or notice can repeat a key, and those go out to clients.
  */
-function createRedactor() {
+export function createRedactor() {
   let secrets: readonly string[] = [];
   const redact = (text: string): string =>
     secrets.reduce((redacted, secret) => redacted.replaceAll(secret, "[redacted]"), text);

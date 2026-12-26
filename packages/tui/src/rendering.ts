@@ -631,6 +631,20 @@ export function createQueuedInputsView(view: NoesisView, height: () => number): 
   };
 }
 
+/** What needs a person, whatever session is open. It stays until it is dealt with, at any height. */
+export function createAttentionView(colorEnabled: boolean, lines: () => readonly string[]): Component {
+  return {
+    invalidate() {},
+    render: (width) =>
+      lines().map((line) =>
+        elideText(
+          styled(colorEnabled, `${ANSI.bold}${ANSI.yellow}`, `! ${safeTerminalText(line)}`),
+          Math.max(0, width),
+        ),
+      ),
+  };
+}
+
 export function createSubagentsView(view: NoesisView, height: () => number): Component {
   return {
     invalidate() {},

@@ -189,6 +189,18 @@ export const NOESIS_SLASH_COMMANDS = [
     description: "Resume a saved session",
   },
   {
+    name: "triggers",
+    description: "See what runs on a schedule, turn it on or off, and open its session",
+  },
+  {
+    name: "pause",
+    description: "Stop everything triggers started, and start nothing more",
+  },
+  {
+    name: "unpause",
+    description: "Let triggers run again",
+  },
+  {
     name: "compact",
     description: "Compact the current context",
   },

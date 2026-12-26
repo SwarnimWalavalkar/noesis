@@ -14,7 +14,8 @@ import {
   type ComposerDraftAttachment,
 } from "@noesis/domain";
 import type { AgentRuntimeEvent, AgentSteerResult, AgentThinkingLevel } from "@noesis/agent-types";
-import type { UserIntentRecord } from "@noesis/workspace";
+import type { UserIntentRecord, UserIntentSource } from "@noesis/workspace";
+import type { TurnInputOrigin } from "./turn-settlement.ts";
 /** Claimed collaboration reminders that become the input of one woken foreground turn. */
 export interface CollaborationTurnInput {
   readonly text: string;
@@ -28,6 +29,7 @@ export interface TurnInteractionIntentStore {
   readonly enqueue: (request: {
     readonly intentId: string;
     readonly sessionId: string;
+    readonly source?: UserIntentSource;
     readonly text: string;
     readonly attachments?: readonly ComposerAttachment[];
     readonly queuedBehindTurnId?: string;
@@ -144,10 +146,7 @@ export interface TurnInteractionControllerOptions {
     readonly turnId: string;
     readonly text: string;
     readonly attachments?: readonly ComposerAttachment[];
-    readonly origin?: {
-      readonly kind: "collaboration";
-      readonly mailboxMessageIds: readonly string[];
-    };
+    readonly origin?: TurnInputOrigin;
     readonly thinkingLevel?: AgentThinkingLevel;
     readonly onEvent: (event: AgentRuntimeEvent) => void;
     readonly onReady: () => void;
@@ -179,11 +178,15 @@ export interface TurnInteractionControllerOptions {
 }
 export interface TurnInteractionController {
   readonly inspect: (sessionId: string) => Promise<InteractionSnapshot>;
+  /** `source` says who the message comes from. A client never names it. */
   readonly dispatch: (
     sessionId: string,
     command: InteractionCommand,
     options?: InteractionDispatchOptions,
+    source?: UserIntentSource,
   ) => Promise<InteractionDispatchResult>;
+  /** Takes a message that has not started yet out of the queue for good. */
+  readonly withdraw: (sessionId: string, intentId: string) => Promise<void>;
   /**
    * Ask an idle session to drain pending collaboration reminders. A queue paused by interrupt,
    * failure, or recovery stays paused; its reminders join the next turn the user starts.
@@ -402,6 +405,9 @@ export function createTurnInteractionController(
       state.queuePaused = true;
       throw new Error(`Failed turn ${active.turnId} could not release its claimed intent`);
     }
+    // A person can send a message again. A trigger's turn has had its time, and the next one is due.
+    if (active.origin === "trigger")
+      await options.intents.withdraw({ sessionId, intentId: active.intentId, withdrawnAt: now() });
     if (state.resumeGeneration === resumeGenerationAtStart || steerFailure) state.queuePaused = true;
     delete state.active;
     delete state.steerableIntentId;
@@ -552,6 +558,7 @@ export function createTurnInteractionController(
         text: intentText(claimed),
         ...createConditionalObject({})
           .addOptional(claimed.attachments?.length ? { attachments: claimed.attachments } : undefined)
+          .addOptional(claimed.source === "trigger" ? { origin: "trigger" as const } : undefined)
           .finish(),
         mode: "turn" as const,
       });
@@ -574,6 +581,7 @@ export function createTurnInteractionController(
             text: active.text,
             ...createConditionalObject({})
               .addOptional(active.attachments?.length ? { attachments: active.attachments } : undefined)
+              .addOptional(active.origin ? { origin: { kind: active.origin } } : undefined)
               .finish(),
           } as const)
             .addOptional(thinkingLevel ? { thinkingLevel } : undefined)
@@ -592,6 +600,7 @@ export function createTurnInteractionController(
                   text: active.text,
                   ...createConditionalObject({})
                     .addOptional(active.attachments?.length ? { attachments: active.attachments } : undefined)
+                    .addOptional(active.origin ? { origin: active.origin } : undefined)
                     .finish(),
                 });
               },
@@ -667,6 +676,8 @@ export function createTurnInteractionController(
         let recoveryFailure: unknown;
         try {
           await options.intents.recoverDispatching({ sessionId, recoveredAt: now() });
+          if (active?.origin === "trigger")
+            await options.intents.withdraw({ sessionId, intentId: active.intentId, withdrawnAt: now() });
         } catch (recoveryError) {
           recoveryFailure = recoveryError;
         }
@@ -723,6 +734,7 @@ export function createTurnInteractionController(
     sessionId: string,
     command: InteractionCommand,
     dispatchOptions: InteractionDispatchOptions = {},
+    source: UserIntentSource = "client",
   ): Promise<InteractionDispatchResult> => {
     if (closed) throw new Error("Turn interaction controller is closed");
     if (command.type === "steer" && command.text === undefined && command.attachments?.length)
@@ -765,8 +777,9 @@ export function createTurnInteractionController(
         if (!command.text.trim() && attachments.length === 0)
           throw new Error("Cannot queue an empty message");
         const intent = await options.intents.enqueue({
-          intentId: options.createIntentId(),
+          intentId: command.intentId ?? options.createIntentId(),
           sessionId,
+          source,
           text: command.text,
           ...createConditionalObject({})
             .addOptional(attachments.length ? { attachments } : undefined)
@@ -1132,6 +1145,14 @@ export function createTurnInteractionController(
     });
     return "settlement" in serialized ? await serialized.settlement : serialized.result;
   };
+  const withdraw: TurnInteractionController["withdraw"] = async (sessionId, intentId) => {
+    const state = stateFor(sessionId);
+    await serialize(state, async () => {
+      await ensureRecovered(sessionId, state);
+      await options.intents.withdraw({ sessionId, intentId, withdrawnAt: now() });
+      await notifyState(sessionId, state);
+    });
+  };
   const close = (): Promise<void> => {
     closePromise ??= (async () => {
       closed = true;
@@ -1195,5 +1216,5 @@ export function createTurnInteractionController(
     const state = stateFor(sessionId);
     scheduleDrain(sessionId, state, state.thinkingLevel);
   };
-  return Object.freeze({ inspect, dispatch, hold, wake, close });
+  return Object.freeze({ inspect, dispatch, withdraw, hold, wake, close });
 }

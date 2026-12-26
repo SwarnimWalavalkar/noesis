@@ -17,34 +17,40 @@ function exactText(text: string): string {
 
 const exactLine = (text: string): string => exactText(text).replaceAll("\n", "\\n").replaceAll("\t", "\\t");
 
+/** Deeper values are shown as JSON. Indenting them would leave no room for their text. */
+const MAX_INDENT = 16;
+const MIN_TEXT_WIDTH = 24;
+
 /** Every argument in full. Text keeps its own lines, indented below its name so it cannot pose as a field. */
 function argumentLines(value: JsonValue, width: number, indent = ""): readonly string[] {
   const wrap = (text: string): readonly string[] =>
-    wrapTextWithAnsi(text.replaceAll("\t", "    "), Math.max(8, width - indent.length)).map(
-      (line) => `${indent}${line}`,
-    );
+    wrapTextWithAnsi(text.replaceAll("\t", "    "), width - indent.length).map((line) => `${indent}${line}`);
   if (typeof value === "string")
     return value === "" ? wrap('""') : exactText(value).split("\n").flatMap(wrap);
-  if (Array.isArray(value) && value.length > 0)
-    return value.flatMap((item, index) => [
-      ...wrap(`${String(index + 1)}.`),
-      ...argumentLines(item, width, `${indent}  `),
-    ]);
-  if (isJsonObject(value) && Object.keys(value).length > 0)
-    return Object.entries(value).flatMap(([name, item]) => [
-      ...wrap(`${exactLine(name)}:`),
-      ...argumentLines(item, width, `${indent}  `),
-    ]);
-  return wrap(JSON.stringify(value));
+  const entries = Array.isArray(value)
+    ? value.map((item, index): readonly [string, JsonValue] => [`${String(index + 1)}.`, item])
+    : isJsonObject(value)
+      ? Object.entries(value).map(([name, item]): readonly [string, JsonValue] => [
+          `${exactLine(name)}:`,
+          item,
+        ])
+      : [];
+  if (entries.length === 0 || indent.length >= MAX_INDENT || width - indent.length < MIN_TEXT_WIDTH)
+    return wrap(exactLine(JSON.stringify(value)));
+  return entries.flatMap(([name, item]) => [...wrap(name), ...argumentLines(item, width, `${indent}  `)]);
 }
 
-/** Lines that always stay in view: the borders, the title, the scroll note, two choices, and the keys. */
-const FIXED_LINES = 7;
+/** Lines that always stay in view: the borders, the title, the scroll note, the choice, and the keys. */
+const FIXED_LINES = 6;
+/** Below this, rows would lose text, so nothing can be approved. */
+const MIN_OUTER_WIDTH = 20;
 
 /**
  * Asks whether one action may run. Everything here comes from the stored action. The reviewer's
- * sentence is the only text a model wrote about it, and it is marked as that. Nothing is chosen at
- * first, so a key typed while this appears decides nothing.
+ * sentence is the only text a model wrote about it, and it is marked as that.
+ *
+ * No key that writes or sends a message decides anything here. Keys count only once the screen was
+ * drawn, and approving only once every line was.
  */
 export function createActionApprovalOverlay(
   request: ActionApprovalRequest,
@@ -54,15 +60,18 @@ export function createActionApprovalOverlay(
     readonly colorEnabled: boolean;
     readonly height: () => number;
     readonly requestRender: () => void;
+    /** Undefined when the screen closed without a decision. */
     readonly settle: (result: ActionApprovalResult | undefined) => void;
   },
 ): Component & { readonly cancel: () => void } {
   const { colorEnabled } = options;
-  let choice: "approve" | "deny" | undefined;
   let reason: Input | undefined;
   let offset = 0;
   let page = 1;
   let lastOffset = 0;
+  let drawn = false;
+  /** How many lines from the start were drawn. */
+  let read = 0;
   let settled = false;
   let body: { readonly width: number; readonly lines: readonly string[] } | undefined;
 
@@ -75,6 +84,7 @@ export function createActionApprovalOverlay(
     if (body?.width === width) return body.lines;
     const fact = (name: string, value: string | undefined): readonly string[] =>
       value === undefined ? [] : wrapTextWithAnsi(`${name}: ${exactLine(value)}`, width);
+    const { program } = request;
     const lines = [
       ...fact("Tool", request.tool),
       ...fact("Working directory", request.workingDirectory),
@@ -87,12 +97,21 @@ export function createActionApprovalOverlay(
         request.reason,
       ),
       "",
-      "What will run, in full:",
+      program ? "What it is given, in full:" : "What will run, in full:",
       ...argumentLines(request.arguments, width, "  "),
+      ...(program
+        ? [
+            "",
+            ...wrapTextWithAnsi(`The saved code it runs, in full (${exactLine(program.revisionId)}):`, width),
+            ...argumentLines(program.source, width, "  "),
+          ]
+        : []),
     ];
     body = { width, lines };
+    read = 0;
     return lines;
   };
+  const isRead = (): boolean => body !== undefined && read >= body.lines.length;
   const askReason = (): void => {
     const input = new Input();
     input.focused = true;
@@ -110,27 +129,33 @@ export function createActionApprovalOverlay(
     cancel: () => finish(undefined),
     invalidate() {},
     handleInput(data) {
+      if (!drawn) return;
       if (reason) {
         if (matchesKey(data, "escape")) reason = undefined;
         else reason.handleInput(data);
-      } else if (matchesKey(data, "up")) choice = "approve";
-      else if (matchesKey(data, "down")) choice = "deny";
+      } else if (matchesKey(data, "escape")) return finish(undefined);
+      else if (matchesKey(data, "ctrl+y")) {
+        if (isRead()) finish({ action: "approve" });
+        return;
+      } else if (matchesKey(data, "ctrl+n")) askReason();
       else if (matchesKey(data, "space") || matchesKey(data, "pageDown")) scrollTo(offset + page);
       else if (data === "b" || matchesKey(data, "pageUp")) scrollTo(offset - page);
-      else if (matchesKey(data, "enter") && choice === "approve") return finish({ action: "approve" });
-      else if (matchesKey(data, "enter") && choice === "deny") askReason();
+      else if (matchesKey(data, "down")) scrollTo(offset + 1);
+      else if (matchesKey(data, "up")) scrollTo(offset - 1);
       else return;
       options.requestRender();
     },
     render(outerWidth) {
-      const lines = bodyLines(Math.max(16, outerWidth - 4));
-      page = Math.max(1, Math.floor(options.height() * 0.88) - FIXED_LINES);
+      const lines = bodyLines(Math.max(MIN_OUTER_WIDTH, outerWidth) - 4);
+      const room = Math.floor(options.height() * 0.88) - FIXED_LINES;
+      const isWhole = room > 0 && outerWidth >= MIN_OUTER_WIDTH;
+      page = Math.max(1, room);
       lastOffset = Math.max(0, lines.length - page);
       scrollTo(offset);
+      drawn = true;
+      if (isWhole && offset <= read) read = Math.max(read, Math.min(lines.length, offset + page));
       const row = (text: string): string => elideText(`│ ${text}`, outerWidth);
       const dim = (text: string): string => styled(colorEnabled, ANSI.dim, text);
-      const option = (name: "approve" | "deny", text: string): string =>
-        row(choice === name ? styled(colorEnabled, `${ANSI.bold}${ANSI.cyan}`, `› ${text}`) : `  ${text}`);
       const below = lines.length - offset - page;
       const last = Math.min(lines.length, offset + page);
       return [
@@ -147,9 +172,22 @@ export function createActionApprovalOverlay(
             )
           : row(dim(`Lines ${String(offset + 1)} to ${String(last)} of ${String(lines.length)}`)),
         ...(reason
-          ? [row("Deny. Why? The agent is told. (optional)"), row(reason.render(outerWidth - 4).join(""))]
-          : [option("approve", "Approve and run it"), option("deny", "Deny")]),
-        row(dim(reason ? "enter deny · esc back" : "↑ approve · ↓ deny · enter confirm · space/b scroll")),
+          ? [
+              row(
+                `Deny. Why? (optional, the agent is told) ${reason.render(Math.max(8, outerWidth - 46)).join("")}`,
+              ),
+              row(dim("enter deny · esc back")),
+            ]
+          : [
+              row(
+                isRead()
+                  ? "ctrl+y approve and run it · ctrl+n deny"
+                  : isWhole
+                    ? "ctrl+n deny · read to the end to approve"
+                    : "ctrl+n deny · make the terminal larger to approve",
+              ),
+              row(dim("space/b scroll · esc close, it keeps waiting")),
+            ]),
         dim(`╰─ ${"─".repeat(Math.max(0, outerWidth - 4))}╯`),
       ];
     },
@@ -163,4 +201,22 @@ export function requestSession(
 ): string | undefined {
   if (sessionId === undefined) return undefined;
   return sessionId === currentSessionId ? "this session" : `another session, ${safeTerminalText(sessionId)}`;
+}
+
+/** The line that stays above the composer while actions wait. Undefined when none does. */
+export function waitingActionsNotice(
+  actions: readonly { readonly sessionId?: string }[],
+  currentSessionId: string | undefined,
+): string | undefined {
+  const [oldest] = actions;
+  if (!oldest) return undefined;
+  const session = requestSession(oldest.sessionId, currentSessionId);
+  return [
+    actions.length === 1
+      ? "1 action waits for your approval"
+      : `${String(actions.length)} actions wait for your approval`,
+    // Before the session, which a narrow terminal may cut.
+    "ctrl+r review",
+    ...(session === undefined ? [] : [actions.length === 1 ? session : `oldest in ${session}`]),
+  ].join(" · ");
 }

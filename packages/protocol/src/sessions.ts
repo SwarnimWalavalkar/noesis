@@ -1,6 +1,7 @@
 import type { AgentThinkingLevel } from "@noesis/agent-types";
 import type { ContextSnapshot } from "@noesis/context";
 import type { ComposerAttachment, JsonValue, TrailStatus } from "@noesis/domain";
+import type { TurnOrigin } from "./interaction.ts";
 
 export interface RuntimeTranscriptMessage {
   readonly kind: "message";
@@ -10,8 +11,8 @@ export interface RuntimeTranscriptMessage {
   readonly role: "user" | "assistant" | "system";
   readonly text: string;
   readonly createdAt: string;
-  /** A runtime-delivered collaboration reminder recorded in the user role for the model. */
-  readonly origin?: "collaboration";
+  /** Present on an input that no person wrote as a message. It has the user role for the model. */
+  readonly origin?: TurnOrigin;
 }
 
 export interface RuntimeTranscriptReasoning {
@@ -61,6 +62,8 @@ export interface TrailState {
   readonly turns: readonly { readonly input: string; readonly output: string }[];
   /** Set once the title was generated or chosen, rather than left at its default. */
   readonly titled?: boolean;
+  /** The trigger that started the session, and the name it keeps the session under. */
+  readonly trigger?: { readonly name: string; readonly session?: string };
 }
 
 export interface TrailSummary {
@@ -78,6 +81,10 @@ export interface TrailSummary {
   readonly messageCount: number;
   readonly preview: string;
   readonly titled?: boolean;
+  /** The name of the trigger that started the session. */
+  readonly trigger?: string;
+  /** It holds a result of unattended work that nobody has opened yet. */
+  readonly unread?: boolean;
 }
 
 export interface TrailRecency {

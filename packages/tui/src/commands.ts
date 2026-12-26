@@ -53,6 +53,7 @@ export interface SlashCommandContext {
   ) => Promise<TuiProviderPickerSelection | undefined>;
   readonly ensureProviderAuthenticated?: (providerId: string, providerName: string) => Promise<boolean>;
   readonly selectSession?: () => Promise<string | undefined>;
+  readonly openTriggers?: () => Promise<string | undefined>;
 }
 
 // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
@@ -63,12 +64,14 @@ export const HELP_LINES = [
   "/refine [REQUEST] improves a lasting Noesis behavior · /mcp manages MCP servers",
   "/skill NAME inspects a skill · /skill:NAME [instructions] runs one that shares a command's name",
   "/program MODE NAME · /run ID",
+  "/triggers lists what runs on a schedule · /pause stops all of it · /unpause lets it go on",
   "/resume · /fork · /compact [FOCUS] · /steer [MESSAGE] · /queue resume",
   "enter queues while busy · alt+↑ edits the newest queued · esc esc interrupts",
   "shift+enter newline · ctrl+g external editor",
   "ctrl+v pastes files or an image · /attach PATH · /attachments [PAGE] · /detach NUMBER|all",
   "pasted paths stay text; /attach attaches them",
   "ctrl+o navigates runs and agents · space expands · enter opens",
+  "ctrl+r reviews an action that waits for your approval",
   "/quit · learning runs in the background after each turn",
 ] as const;
 
@@ -547,12 +550,25 @@ export async function runSlashCommand(text: string, context: SlashCommandContext
     return true;
   }
 
-  if (command === "/resume") {
-    if (!context.selectSession) {
+  if (command === "/pause" || command === "/unpause") {
+    const pauses = command === "/pause";
+    await (pauses ? runtime.pauseUnattended() : runtime.resumeUnattended());
+    dispatch({
+      type: "notification-shown",
+      text: pauses ? "Triggers are paused, and what they were doing has stopped" : "Triggers run again",
+      tone: "success",
+    });
+    requestRender();
+    return true;
+  }
+
+  if (command === "/resume" || command === "/triggers") {
+    const select = command === "/resume" ? context.selectSession : context.openTriggers;
+    if (!select) {
       publishInspector("Session switching isn't available here.");
       return true;
     }
-    const selectedTrailId = await context.selectSession();
+    const selectedTrailId = await select();
     if (!selectedTrailId) return true;
     const trail = await resumableTrail(runtime, selectedTrailId);
     await context.prepareTrailSelection?.(trail.trailId);

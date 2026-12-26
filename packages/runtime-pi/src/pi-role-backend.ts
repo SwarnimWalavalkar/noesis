@@ -2,7 +2,6 @@ import { installPromptCacheKey } from "./prompt-cache.ts";
 import { createConditionalObject } from "@noesis/domain";
 import { AgentHarness, TODO_CONTEXT, type AgentLane } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, Models } from "@earendil-works/pi-ai";
-import type { AgentUsage } from "@noesis/agent-types";
 import { createAgentRoleRunner } from "./role-runner.ts";
 import {
   createEphemeralPiSession,
@@ -16,19 +15,9 @@ import type {
   RoleVariantConfiguration,
   RuntimePiAgentRoleRunner,
 } from "./role-types.ts";
+import { usageOf } from "./usage.ts";
 function assistantText(message: AssistantMessage): string {
   return message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("");
-}
-function usageOf(message: AssistantMessage): AgentUsage {
-  const totalTokens =
-    message.usage.totalTokens ||
-    message.usage.input + message.usage.output + message.usage.cacheRead + message.usage.cacheWrite;
-  return Object.freeze({
-    inputTokens: message.usage.input + message.usage.cacheRead + message.usage.cacheWrite,
-    outputTokens: message.usage.output,
-    totalTokens,
-    estimatedCost: message.usage.cost.total,
-  });
 }
 function missingAuthMessage(provider: string): string {
   if (provider === "openai-codex") {

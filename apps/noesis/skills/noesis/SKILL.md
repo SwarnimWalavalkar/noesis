@@ -1,6 +1,6 @@
 ---
 name: noesis
-description: Inspect and change Noesis itself. Use for its configuration (models, reasoning, subagent routes, context budget, compaction), the current session (model, reasoning, title, context use, compaction history), provider sign-in, MCP servers, built-in skills, and deliberate refinement of lasting Capabilities, learned behavior, feedback, scope, activation, or restoration.
+description: Inspect and change Noesis itself. Use for its configuration (models, reasoning, subagent routes, context budget, compaction), the current session (model, reasoning, title, context use, compaction history), provider sign-in, MCP servers, built-in skills, triggers (anything to do on a schedule, every day, at a time, or while the user is away), and deliberate refinement of lasting Capabilities, learned behavior, feedback, scope, activation, or restoration.
 ---
 
 # Working on Noesis itself
@@ -18,7 +18,9 @@ When the user asks what can be configured, answer from this table and from `conf
 | Automatic session titles                           | `config.update` (`titles`)                                     | Applies to the next new session. `null` provider or model uses the session's own; reasoning defaults to `off`.                                                                        |
 | Ambient reflection model and reply wait            | `config.update` (`reflection`)                                 | Applies on the next launch. `null` provider or model uses the foreground route; reasoning defaults to `low`; `idleMinutes` defaults to 10.                                            |
 | Review of your own actions                         | `config.update` (`review`)                                     | Applies from the next action and always asks the user first. The user's rules are in `<home>/review-rules.md`.                                                                        |
+| Limits on unattended spending                      | `config.update` (`unattended`)                                 | Applies at once. See [Work on a schedule](#work-on-a-schedule).                                                                                                                       |
 | Address for the user's other devices               | `config.update` (`server.listen`)                              | `HOST:PORT`, read when the server next starts, after `noesis server stop`. `null` stops listening.                                                                                    |
+| Work on a schedule                                 | file read and write                                            | One file for each trigger in `<home>/triggers/`. See [Work on a schedule](#work-on-a-schedule).                                                                                       |
 | Model provider sign-in                             | `providers.list`, `providers.authenticate`, `providers.logout` | Sign-in runs the `/provider` flow in the TUI.                                                                                                                                         |
 | MCP servers                                        | `mcp.*`                                                        | See [Manage MCP servers](#manage-mcp-servers).                                                                                                                                        |
 | Lasting behavior, preferences, and abilities       | `capabilities.inspect`, `capabilities.refine`                  | See [Deliberate refinement](#deliberate-refinement).                                                                                                                                  |
@@ -59,7 +61,7 @@ Two session changes stay with the user. Explain why and name the command instead
 
 `noesis.describe(name)` starts with `signature.input` and `signature.output`, compact types for each tool's fields. Read them before guessing a field name. The shapes you need most:
 
-- `config.update` input: `{ agent?, agents?, context?, titles?, reflection?, review?, server? }`, where `agent` and `agents` take `{ provider?, model?, thinkingLevel? }`, `context` takes `{ tokenBudget?, autoCompact? }`, `titles` takes `{ enabled?, provider?, model?, thinkingLevel? }`, `reflection` takes `{ provider?, model?, thinkingLevel?, idleMinutes? }`, `review` takes `{ enabled?, provider?, model?, thinkingLevel? }`, and `server` takes `{ listen? }`. Reasoning is `thinkingLevel`.
+- `config.update` input: `{ agent?, agents?, context?, titles?, reflection?, review?, unattended?, server? }`, where `agent` and `agents` take `{ provider?, model?, thinkingLevel? }`, `context` takes `{ tokenBudget?, autoCompact? }`, `titles` takes `{ enabled?, provider?, model?, thinkingLevel? }`, `reflection` takes `{ provider?, model?, thinkingLevel?, idleMinutes? }`, `review` takes `{ enabled?, provider?, model?, thinkingLevel? }`, `unattended` takes `{ maxDollarsPerHour?, maxTokensPerHour? }`, and `server` takes `{ listen? }`. Reasoning is `thinkingLevel`.
 - `config.update` result: `previous`, `effective`, `overridden`, `providers`, and `appliesWhen`.
 - `providers.list({ provider })` models: `{ model, name, default, thinkingLevels }`.
 
@@ -93,6 +95,44 @@ const signedIn = result.providers.every((entry) => entry.authentication?.configu
   : await tools.providers.authenticate({ provider: "anthropic" });
 return { previous: result.previous.agents, now: result.effective.agents, signedIn };
 ```
+
+## Work on a schedule
+
+A trigger is one Markdown file, `<home>/triggers/<name>.md`, with `home` from `config.inspect`. Noesis starts a turn with the file's text at each due time. Create, change, and delete these files with the ordinary file tools, in any session. A change counts within a second.
+
+```markdown
+---
+source: cron
+schedule: "0 9 * * 1-5"
+timezone: Europe/Berlin
+session: fresh
+project: /Users/me/work/app
+enabled: true
+---
+
+Check my open pull requests with `gh`. Start your answer with the ones whose checks fail, and say why they fail. Change nothing. If no check fails, answer exactly [silent].
+```
+
+- `<name>` has only lowercase letters, digits, `-`, and `_`.
+- `source` is always `cron`, and `schedule` has five fields: minute, hour, day of the month, month, day of the week. Once a minute is the fastest.
+- `timezone` is an IANA name. Without it, the server's time zone counts.
+- `session` is `fresh` by default, so each run starts in a new session. Prefer that. Any other name is one session that all runs of this trigger share. Use it only when a run needs the conversation of the last ones, because that session keeps growing.
+- `project` is the absolute directory the turn works in. Without it, that is the home's own workspace.
+- `enabled: false` turns the trigger off and keeps the file.
+
+No other settings exist. Read the file again after a change only if you doubt it. The user sees every trigger, its next run, and errors in its file with `/triggers`.
+
+Write the prompt for someone who knows nothing about this conversation, because a fresh session has none of it:
+
+- Name the repositories, files, people, and commands. Say what the run may change and what it must leave alone.
+- Say what to report. The last message of the run is the result. Its start becomes the notice the user sees, so the most important thing goes first.
+- Say when to stay silent. A run that ends with exactly `[silent]` gives no notice.
+- For something to do once, tell the run to delete its own trigger file when it is done.
+- To report back to this conversation, put this session's ID from `session.inspect` into the prompt and tell the run to end with `agents.send({ to: { kind: "foreground", id: "SESSION_ID" }, message })` through `execute`, then answer `[silent]`. The message starts a turn here when the session is idle.
+
+A run has your usual permissions and the same review of its actions. An action that needs approval waits for the user. A due time is skipped, not made up for, when Noesis did not run, when the computer slept, or when the last run still goes. Triggers run only while the server does.
+
+The user stops everything triggers started with `/pause` or `noesis pause`, and starts again with `/unpause` or `noesis resume`. Spending more than `unattended.maxDollarsPerHour` in an hour does the same by itself. Leave the pause and these limits to the user unless they ask for a change.
 
 ## Choose the smallest lasting form
 

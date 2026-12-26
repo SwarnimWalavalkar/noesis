@@ -66,12 +66,15 @@ export interface ClientRequestStore extends ClientRequestPort {
       signal?: AbortSignal,
       origin?: RequestOrigin,
     ) => Promise<OpenUrlResult | undefined>;
-    /** Waits for as long as it takes. Resolves undefined when it was cancelled before anyone decided. */
+    /**
+     * Waits for as long as it takes. Resolves undefined when it was cancelled before anyone decided,
+     * and to `unavailable` when no client that could ever decide is able to.
+     */
     readonly approveAction: (
       request: ActionApprovalRequest,
       signal: AbortSignal,
       origin: RequestOrigin,
-    ) => Promise<ActionApprovalResult | undefined>;
+    ) => Promise<ActionApprovalOutcome | undefined>;
   };
   /** Settles the exact URL request named by a completion notification from its source. */
   readonly completeUrl: (source: string, elicitationId: string) => boolean;
@@ -83,6 +86,10 @@ export interface ClientRequestStore extends ClientRequestPort {
   /** Permanently closes the store and settles every current or future request as cancelled. */
   readonly shutdown: () => void;
 }
+
+export type ActionApprovalOutcome =
+  | ActionApprovalResult
+  | { readonly action: "unavailable"; readonly message: string };
 
 export interface SignInClaimRequest {
   readonly requestId: string;
@@ -340,11 +347,12 @@ export function createClientRequestStore(
           origin,
         ),
       approveAction: (action: ActionApprovalRequest, signal: AbortSignal, origin: RequestOrigin) =>
-        ask<ActionApprovalResult | undefined>(
+        ask<ActionApprovalOutcome | undefined>(
           { kind: "action", action },
           {
             answered: (response) => (response.kind === "action" ? response.result : undefined),
             cancelled: undefined,
+            unpresentable: (message) => ({ action: "unavailable", message }),
           },
           signal,
           origin,

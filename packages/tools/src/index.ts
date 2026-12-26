@@ -30,6 +30,7 @@ function displayToolName(name: string): string {
   return `${name.slice(0, MAX_TOOL_NAME_CHARACTERS)}… [truncated]`;
 }
 export * from "./builtins.ts";
+export * from "./child-environment.ts";
 export * from "./limits.ts";
 export type ToolImplementation =
   | Readonly<{ kind: "builtin" }>
@@ -67,6 +68,11 @@ export interface ToolEffect {
   readonly resource: string;
   readonly estimatedCost: number;
 }
+/** The exact stored code a call runs, when its input only names it. */
+export interface ToolProgram {
+  readonly revisionId: string;
+  readonly source: string;
+}
 export interface ToolReportedFailure {
   readonly message: string;
   readonly details?: JsonValue;
@@ -94,6 +100,9 @@ export interface ToolDefinition {
   readonly effect: (input: unknown, context: ToolExecutionContext) => ToolEffect;
   /** BOUNDARY: The broker has parsed this erased value with inputSchema before dispatch. */
   readonly execute: (input: unknown, context: ToolExecutionContext) => Promise<JsonValue>;
+  /** Whoever reviews a call sees this code with it. `execute` must run the same revision. */
+  /** BOUNDARY: The broker has parsed this erased value with inputSchema before dispatch. */
+  readonly program?: (input: unknown, context: ToolExecutionContext) => Promise<ToolProgram>;
   /** Classifies a protocol-valid result as an expected tool failure after its effect has settled. */
   readonly reportedFailure?: (output: JsonValue) => ToolReportedFailure | undefined;
 }
@@ -108,6 +117,7 @@ export interface ToolAuthoringDefinition<Input, Output extends JsonValue> {
   readonly outputSchema: z.ZodType<Output>;
   readonly effect: (input: Input, context: ToolExecutionContext) => ToolEffect;
   readonly execute: (input: Input, context: ToolExecutionContext) => Promise<Output>;
+  readonly program?: (input: Input, context: ToolExecutionContext) => Promise<ToolProgram>;
   readonly reportedFailure?: (output: Output) => ToolReportedFailure | undefined;
 }
 export function defineTool<Input, Output extends JsonValue>(
@@ -123,6 +133,7 @@ export function defineTool<Input, Output extends JsonValue>(
   const deriveEffect = definition.effect;
   const execute = definition.execute;
   const reportedFailure = definition.reportedFailure;
+  const program = definition.program;
   const implementationDigest = sha256(
     canonicalJson({
       effect: deriveEffect.toString(),
@@ -150,6 +161,15 @@ export function defineTool<Input, Output extends JsonValue>(
       execute: async (input: unknown, context: ToolExecutionContext) =>
         await execute(input as Input, context),
     } as const)
+      .addOptional(
+        program
+          ? {
+              // BOUNDARY: The broker parses every invocation with inputSchema before these erased closures run.
+              program: async (input: unknown, context: ToolExecutionContext) =>
+                await program(input as Input, context),
+            }
+          : undefined,
+      )
       .addOptional(
         reportedFailure
           ? {
@@ -274,6 +294,7 @@ function freezeDefinition(definition: ToolDefinition): FrozenDefinition {
       .addOptional(definition.parseInput ? { parseInput: definition.parseInput } : undefined)
       .addOptional(definition.parseOutput ? { parseOutput: definition.parseOutput } : undefined)
       .addOptional(definition.reportedFailure ? { reportedFailure: definition.reportedFailure } : undefined)
+      .addOptional(definition.program ? { program: definition.program } : undefined)
       .addOptional(
         !(definition.catalogInputSchema === undefined)
           ? {
@@ -422,6 +443,7 @@ function decisionFailure(
 export interface ToolAction {
   readonly tool: string;
   readonly input: JsonValue;
+  readonly program?: ToolProgram;
   readonly effect: EffectClass;
   readonly callId: string;
   readonly executionId: string;
@@ -557,9 +579,12 @@ export function createToolBroker(options: CreateToolBrokerOptions): ToolBroker {
       // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
       await options.recorder?.record(Object.freeze({ ...baseRecord, status: "running" as const }));
     }
+    const needsReview = options.review !== undefined && recordedStatus !== "completed";
     let effect: ToolEffect;
+    let program: ToolProgram | undefined;
     try {
       effect = entry.definition.effect(parsedInput, context);
+      if (needsReview) program = await entry.definition.program?.(parsedInput, context);
     } catch (error) {
       const executionFailure = inspectEffectExecutionFailure(error);
       const result = failure(
@@ -578,18 +603,22 @@ export function createToolBroker(options: CreateToolBrokerOptions): ToolBroker {
         );
       return result;
     }
-    if (options.review && recordedStatus !== "completed") {
+    if (options.review && needsReview) {
       const { signal, executionId } = context;
       let decision: ToolActionDecision;
       try {
-        decision = await options.review({
-          tool: name,
-          input,
-          effect: effect.effect,
-          callId,
-          executionId,
-          signal,
-        });
+        decision = await options.review(
+          createConditionalObject({
+            tool: name,
+            input,
+            effect: effect.effect,
+            callId,
+            executionId,
+            signal,
+          })
+            .addOptional(program ? { program } : undefined)
+            .finish(),
+        );
       } catch (error) {
         const cause = error instanceof Error ? error.message : String(error);
         decision = { allowed: false, message: `This action could not be reviewed: ${cause}` };

@@ -753,7 +753,11 @@ describe("Noesis transcript rendering", () => {
         content: `Task task_1 completed.\nResult:\n${Array.from({ length: 20 }, (_, index) => `finding ${String(index)}`).join("\n\n")}`,
       },
     ]);
-    let state = reduceTui(initialTuiState("fake"), { type: "collaboration-delivered", text: reminder });
+    let state = reduceTui(initialTuiState("fake"), {
+      type: "input-delivered",
+      origin: "collaboration",
+      text: reminder,
+    });
     expect(state.timeline).toEqual([
       { kind: "message", role: "user", origin: "collaboration", text: reminder },
     ]);

@@ -136,17 +136,30 @@ const SETTINGS = Object.freeze([
   },
   {
     key: "review.provider",
-    description: "Provider for the review model. null uses the foreground provider.",
+    description:
+      "Provider for the review model. Set it together with review.model. With both null, the session's own route reviews. With only one set, the other comes from agent.",
     appliesWhen: NEXT_ACTION,
   },
   {
     key: "review.model",
-    description: "Model that reviews actions. A small, fast one fits. null uses the foreground model.",
+    description: "Model that reviews actions. A small, fast one fits. Set it together with review.provider.",
     appliesWhen: NEXT_ACTION,
   },
   {
     key: "review.thinkingLevel",
     description: "Reasoning level for the review model. Default low.",
+    appliesWhen: NEXT_ACTION,
+  },
+  {
+    key: "unattended.maxDollarsPerHour",
+    description:
+      "Most that triggers and the work they cause may spend in any hour. Reaching it pauses all of it until the user resumes. Default 5.",
+    appliesWhen: NEXT_ACTION,
+  },
+  {
+    key: "unattended.maxTokensPerHour",
+    description:
+      "The same limit in tokens, for models without a known price. Other models do not count here. Default 5,000,000.",
     appliesWhen: NEXT_ACTION,
   },
   {
@@ -189,6 +202,10 @@ const effective = (config: ResolvedNoesisConfig) => ({
     model: config.review.model ?? null,
     thinkingLevel: config.review.thinkingLevel,
   },
+  unattended: {
+    maxDollarsPerHour: config.unattended.maxDollarsPerHour,
+    maxTokensPerHour: config.unattended.maxTokensPerHour,
+  },
   server: { listen: config.server.listen ?? null },
 });
 
@@ -204,6 +221,20 @@ export const supportedThinkingLevels = (
 ): readonly Route["thinkingLevel"][] => (route.thinkingLevels.length > 0 ? route.thinkingLevels : ["off"]);
 
 const sameRoute = (left: Route, right: Route): boolean => AGENT_KEYS.every((key) => left[key] === right[key]);
+
+/**
+ * The provider and model that review actions, which belong together. With neither set, it is the
+ * session's own route. With one set, the other comes from the configured foreground route, never from
+ * the session, so a session on another provider is not asked for a model it lacks.
+ */
+export function reviewRoute(
+  review: { readonly provider?: string | undefined; readonly model?: string | undefined },
+  configured: Pick<Route, "provider" | "model">,
+  session: Pick<Route, "provider" | "model">,
+): Pick<Route, "provider" | "model"> {
+  const base = review.provider === undefined && review.model === undefined ? session : configured;
+  return { provider: review.provider ?? base.provider, model: review.model ?? base.model };
+}
 
 /**
  * The routes before and after a patch. `stored` is the foreground route config.json will hold, starting from
@@ -283,13 +314,18 @@ export const routesAfter = (
     ),
   };
   const reviewBefore: Route = {
-    provider: before.review.provider ?? before.agent.provider,
-    model: before.review.model ?? before.agent.model,
+    ...reviewRoute(before.review, before.agent, session),
     thinkingLevel: before.review.thinkingLevel,
   };
   const review: Route = {
-    provider: patched(patch.review?.provider, reviewBefore.provider, agent.provider),
-    model: patched(patch.review?.model, reviewBefore.model, agent.model),
+    ...reviewRoute(
+      {
+        provider: patched(patch.review?.provider, before.review.provider, undefined),
+        model: patched(patch.review?.model, before.review.model, undefined),
+      },
+      agent,
+      session,
+    ),
     thinkingLevel: patched(
       patch.review?.thinkingLevel,
       reviewBefore.thinkingLevel,
@@ -335,13 +371,14 @@ const EffectiveSchema = z.strictObject({
     thinkingLevel: ThinkingLevelSchema,
     idleMinutes: z.number(),
   }),
-  /** A null provider or model uses the foreground route. */
+  /** With a null provider and model, the session's own route reviews. */
   review: z.strictObject({
     enabled: z.boolean(),
     provider: z.string().nullable(),
     model: z.string().nullable(),
     thinkingLevel: ThinkingLevelSchema,
   }),
+  unattended: z.strictObject({ maxDollarsPerHour: z.number(), maxTokensPerHour: z.number() }),
   server: z.strictObject({ listen: z.string().nullable() }),
 });
 const ConfigSourceSchema = z.enum(["cli", "environment", "config", "default"]);
@@ -361,6 +398,7 @@ const AppliesWhenSchema = z.strictObject({
   titles: z.string(),
   reflection: z.string(),
   review: z.string(),
+  unattended: z.string(),
   server: z.string(),
 });
 
@@ -511,7 +549,7 @@ export function createConfigurationTools(port: ConfigurationPort, session: Route
       name: "config.update",
       label: "Update Noesis configuration",
       description:
-        "Change Noesis's configuration with one partial patch of agent, agents, context, titles, reflection, review, and server fields. null clears a field so its default applies; for agents it inherits the foreground route, for the title provider and model it uses the session's own, and for reflection and review the foreground route. A change to review always asks the user. Provider and model IDs are checked against providers.list. Returns the previous and new effective values, fields still overridden by command-line or environment settings, and provider sign-in status for routes that need it.",
+        "Change Noesis's configuration with one partial patch of agent, agents, context, titles, reflection, review, unattended, and server fields. null clears a field so its default applies; for agents it inherits the foreground route, for the provider and model of titles and review it uses the session's own, and for reflection the foreground route. A change to review always asks the user. Provider and model IDs are checked against providers.list. Returns the previous and new effective values, fields still overridden by command-line or environment settings, and provider sign-in status for routes that need it.",
       inputSchema: NoesisConfigPatchSchema,
       outputSchema: ConfigUpdateOutputSchema,
       effect: () => ({ effect: "write", resource: "config:noesis", estimatedCost: 0 }),
@@ -568,6 +606,7 @@ export function createConfigurationTools(port: ConfigurationPort, session: Route
             titles: NEXT_SESSION_TITLE,
             reflection: NEXT_LAUNCH,
             review: NEXT_ACTION,
+            unattended: NEXT_ACTION,
             server: NEXT_SERVER,
           },
         };

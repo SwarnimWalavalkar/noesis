@@ -15,7 +15,7 @@ import {
   updateNoesisConfig,
 } from "@noesis/config";
 import { connectToServer } from "@noesis/client";
-import { hasErrorCode, type NoesisClientPort } from "@noesis/protocol";
+import { hasErrorCode, type NoesisClientPort, type UnattendedState } from "@noesis/protocol";
 import {
   createPiModelServices,
   createPiSkillLibrary,
@@ -25,6 +25,7 @@ import {
   type PiAuthOperations,
 } from "@noesis/runtime-pi";
 import {
+  describeTrigger,
   OnboardingInterruptedError,
   type OnboardingSurface,
   pickStartupNote,
@@ -36,7 +37,7 @@ import { runFirstLaunchOnboarding, shouldAutoOnboard } from "./onboarding.ts";
 import { createSurfaceAuthCallbacks, promptsFromSurface } from "./prompt-surface.ts";
 import { type Choose, chooseProject, clientAgent, openSession } from "./client-session.ts";
 import { createApplicationHost } from "./host.ts";
-import { runPrompt } from "./run-prompt.ts";
+import { runPrompt, type Prompt } from "./run-prompt.ts";
 import { readTrailState } from "./runtime-composition.ts";
 import { findServer, serve, serversAreSupported, serverStatus, startServer, stopServer } from "./serve.ts";
 import { resolveListenAddress, serverUrl } from "./server-address.ts";
@@ -56,6 +57,7 @@ Usage:
   noesis server status|stop [--home PATH]
   noesis server token [--new] [--home PATH]
   noesis server login URL [--home PATH]
+  noesis triggers|pause|resume [--server URL] [--home PATH]
   noesis onboard [--home PATH]
   noesis inspect|rebuild [--home PATH] [agent options]
   noesis config init [--home PATH]
@@ -93,6 +95,13 @@ Server:
   noesis server stop           Stop it. The next noesis starts a new one
   noesis serve                 Run it in this terminal instead
   --standalone                 Run everything in this process, without a server
+
+Triggers:
+  noesis triggers              List what runs on a schedule, when it runs next and how it last went.
+                               Each one is a file in the home's triggers directory
+  noesis pause                 Stop everything triggers started, and start nothing more
+  noesis resume                Let triggers run again
+  Triggers run while the server does.
 
 Other devices:
   noesis config set --listen HOST:PORT   Also serve your other devices, from the next server start on.
@@ -352,7 +361,8 @@ async function openPort(input: CliInput, notes: ClientNotes): Promise<OpenedPort
     }
     const config = await resolveNoesisConfig({ home: input.home, cli: input.overrides });
     if (standalone) {
-      const host = await createApplicationHost(config);
+      // Triggers belong to a program that stays. One that prints an answer would end them with itself.
+      const host = await createApplicationHost(config, { triggers: { fire: input.command === "tui" } });
       return { port: host, close: host.shutdown, attached: false };
     }
     const { provider, model, thinkingLevel } = config.agent;
@@ -379,14 +389,14 @@ async function serverNotice(
     ? `The running server was started without the ${provider} key of this terminal. Run noesis server stop, then noesis, to use it`
     : undefined;
 }
-/** The prompt argument, then whatever is piped in. */
-async function readPrompt(given: string | undefined): Promise<string> {
+/** The prompt argument, with whatever is piped in next to it. Without an argument, the piped text is the prompt. */
+async function readPrompt(given: string | undefined): Promise<Prompt> {
   if (given === undefined && process.stdin.isTTY)
     throw new Error('noesis run needs a prompt: noesis run "PROMPT", or pipe one in.');
-  const input = given === undefined ? await text(process.stdin) : await readPipedInput();
-  const prompt = [given, input].filter((part) => part?.trim()).join("\n\n");
-  if (!prompt) throw new Error("The prompt is empty.");
-  return prompt;
+  const typed = given ?? (await text(process.stdin));
+  if (!typed.trim()) throw new Error("The prompt is empty.");
+  const pipedInput = given === undefined ? "" : await readPipedInput();
+  return pipedInput.trim() ? { text: typed, pipedInput } : { text: typed };
 }
 const SILENT_INPUT_MS = 3_000;
 /** Reads what comes in next to a prompt argument, without hanging on an input nobody writes to. */
@@ -428,7 +438,13 @@ async function runClient(input: CliInput, notes: ClientNotes): Promise<void> {
         : undefined;
     if (prompt !== undefined) {
       if (notice) console.error(notice);
-      process.exitCode = await runPromptInSession(port, input, { ...agent, directory: here }, prompt);
+      process.exitCode = await runPromptInSession(
+        port,
+        input,
+        { ...agent, directory: here },
+        prompt,
+        attached,
+      );
       return;
     }
     const choose: Choose = async (message, choices) =>
@@ -478,6 +494,34 @@ async function runClient(input: CliInput, notes: ClientNotes): Promise<void> {
     await close();
   }
 }
+/** Runs `noesis triggers`, `noesis pause`, and `noesis resume`. */
+async function runTriggers(input: CliInput, notes: ClientNotes): Promise<void> {
+  const { port, close } = await openPort(input, notes);
+  try {
+    if (input.command === "pause") {
+      await port.pauseUnattended();
+      console.log("Triggers are paused, and what they were doing has stopped. `noesis resume` goes on.");
+      return;
+    }
+    if (input.command === "resume") {
+      await port.resumeUnattended();
+      console.log("Triggers run again.");
+      return;
+    }
+    const state = Promise.withResolvers<UnattendedState>();
+    const unfollow = port.followUnattended(state.resolve);
+    const { paused } = await state.promise.finally(unfollow);
+    const triggers = await port.listTriggers();
+    if (paused) console.log(`All triggers are paused. ${paused.reason} \`noesis resume\` goes on.\n`);
+    console.log(
+      triggers.length === 0
+        ? "There are no triggers. Ask Noesis to do something on a schedule."
+        : triggers.map((trigger) => describeTrigger(trigger).join("\n")).join("\n\n"),
+    );
+  } finally {
+    await close();
+  }
+}
 /** The exit code a shell gives a program that lost the reader of its output. */
 const BROKEN_PIPE_EXIT_CODE = 141;
 const INTERRUPTING_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
@@ -485,7 +529,8 @@ async function runPromptInSession(
   port: NoesisClientPort,
   { session }: CliInput,
   { directory, ...agent }: ReturnType<typeof clientAgent> & { readonly directory: string | undefined },
-  prompt: string,
+  prompt: Prompt,
+  othersCanAttach: boolean,
 ): Promise<number> {
   const project = directory === undefined ? {} : { directory };
   const find = async (): Promise<string> => {
@@ -524,6 +569,7 @@ async function runPromptInSession(
         },
       },
       interrupt.signal,
+      { othersCanAttach },
     );
     return outputClosed ? BROKEN_PIPE_EXIT_CODE : exitCode;
   } finally {
@@ -640,6 +686,10 @@ async function main(): Promise<void> {
       : Promise.resolve(undefined);
   if (input.command === "tui" || input.command === "run") {
     await runClient(input, { startupNote, updateNotice });
+    return;
+  }
+  if (["triggers", "pause", "resume"].includes(input.command)) {
+    await runTriggers(input, { startupNote, updateNotice });
     return;
   }
   const configExists = await hasConfig(input.home);

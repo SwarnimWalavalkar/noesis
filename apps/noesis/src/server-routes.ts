@@ -55,7 +55,12 @@ const attachments = z
   .readonly()
   .exactOptional();
 const interactionCommand = z.discriminatedUnion("type", [
-  z.strictObject({ type: z.enum(["submit", "enqueue"]), text: z.string(), attachments }),
+  z.strictObject({
+    type: z.enum(["submit", "enqueue"]),
+    intentId: id.max(200).exactOptional(),
+    text: z.string(),
+    attachments,
+  }),
   z.strictObject({ type: z.literal("steer"), text: z.string().exactOptional(), attachments }),
   z.strictObject({ type: z.literal("reroute-pending"), sourceSessionId: id, intentIds: texts }),
   z.strictObject({ type: z.enum(["restore-newest", "resume-queue", "pause-queue"]) }),
@@ -209,6 +214,11 @@ export function createServerRoutes(port: NoesisClientPort) {
       (send, sessionId, after?: number) => port.followSubAgents(sessionId, send, after),
       z.tuple([id, sequence.optional()]),
     ),
+    listTriggers: request(port.listTriggers, none),
+    setTriggerEnabled: request(port.setTriggerEnabled, z.tuple([id, z.boolean()])),
+    pauseUnattended: request(port.pauseUnattended, none),
+    resumeUnattended: request(port.resumeUnattended, none),
+    followUnattended: stream(port.followUnattended, none),
     listSkills: request(port.listSkills, oneId),
     inspectSkill: request(port.inspectSkill, z.tuple([id, id])),
     listPrograms: request(port.listPrograms, oneId),

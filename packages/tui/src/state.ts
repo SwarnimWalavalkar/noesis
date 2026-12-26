@@ -4,6 +4,7 @@ import type {
   RuntimeAgentDefaults,
   RuntimeTranscriptEntry,
   TrailState,
+  TurnOrigin,
 } from "@noesis/protocol";
 import { createConditionalObject, type JsonValue, type ComposerAttachment } from "@noesis/domain";
 import type { ContextSnapshot } from "@noesis/context";
@@ -34,7 +35,7 @@ export interface TuiMessage {
   readonly role: "user" | "assistant" | "system";
   readonly text: string;
   /** A collaboration reminder delivered to the model in the user role, not typed by the user. */
-  readonly origin?: "collaboration";
+  readonly origin?: TurnOrigin;
   /** View-local identity used only until the runtime admits a submitted prompt. */
   readonly localSubmissionId?: string;
   readonly messageId?: string;
@@ -234,7 +235,8 @@ export type NoesisTuiAction =
       readonly text: string;
     }
   | {
-      readonly type: "collaboration-delivered";
+      readonly type: "input-delivered";
+      readonly origin: TurnOrigin;
       readonly text: string;
     }
   | {
@@ -717,12 +719,12 @@ export function reduceTui(state: NoesisTuiState, action: NoesisTuiAction): Noesi
         ...state,
         timeline: [...state.timeline, tuiUserMessage(action.text, action.attachments)],
       };
-    case "collaboration-delivered":
+    case "input-delivered":
       return {
         ...state,
         timeline: [
           ...state.timeline,
-          { kind: "message", role: "user", origin: "collaboration", text: action.text },
+          { kind: "message", role: "user", origin: action.origin, text: action.text },
         ],
       };
     case "stream-delta":

@@ -111,11 +111,23 @@ Routine reflection does not interrupt the conversation. Credential export, recov
 
 Noesis acts without asking for most things. Before it changes a file, runs a command, or reaches the network, a second, smaller model reads that action and lets it run or flags it. Reading does not need a review.
 
-A flagged action waits for the user. Every open Noesis shows it, also one that shows another session, and the first answer counts. The screen shows the exact tool, all of its arguments, the working directory, and the project. Noesis draws it from the stored action, so the agent cannot describe its own action there. The reviewer's reason is marked as the reviewer's opinion. Approving runs the action once. The agent is told when an action was denied, with the reason if the user gave one, and goes on from there. Other actions that need no approval keep running.
+A flagged action waits for the user. Every open Noesis shows a line that says so, also one that shows another session, and the first answer counts. The line takes no keys. The user opens the action with Ctrl+R and decides with Ctrl+Y or Ctrl+N, which mean nothing in the composer, so typing a message can never approve anything. The screen shows the exact tool, its arguments in full, the saved code it runs if there is any, the working directory, and the project. Approving counts only once all of it was on the screen. Noesis draws it from the stored action, so the agent cannot describe its own action there. The reviewer's reason is marked as the reviewer's opinion. Approving runs the action once. The agent is told when an action was denied, with the reason if the user gave one, and goes on from there. Other actions that need no approval keep running.
 
-The reviewer sees the action, what the user asked for, and the agent's last few actions. It does not see files, web pages, or other results that a tool returned, so text from a stranger cannot argue with it. It is still a model and can be wrong in both directions. If it fails or takes longer than 30 seconds, the action waits for the user.
+The reviewer sees the action, what the user asked for, the agent's last few actions, and what the user denied earlier in the session. It does not see files, web pages, or other results that a tool returned, so text from a stranger cannot argue with it. It is still a model and can be wrong in both directions. If it fails or takes longer than 30 seconds, the action waits for the user.
 
-What gets flagged is up to the user. The rules are a short text in `review-rules.md` that they can change in their own words, such as "always ask before sending email". A change to that file or to the review's settings always waits for the user. [Action review settings](configuration.md#review-the-agents-actions) explains both.
+What gets flagged is up to the user. The rules are a short text in `review-rules.md` that they can change in their own words, such as "always ask before sending email". A change to that file with the file tool, or to the review's settings, always waits for the user. Other ways to the same end, such as a shell command, are for the reviewer to catch. [Action review settings](configuration.md#review-the-agents-actions) explains both.
+
+## Work nobody started by hand
+
+Noesis can act on a schedule while the user does something else. The user asks for it in their own words, and Noesis writes a trigger: one Markdown file with a schedule and a prompt. The file is the whole trigger. The user can read it, change it, or delete it like any other file.
+
+A triggered turn is an ordinary turn. It has the same permissions and the same action review, with the file's prompt as the instruction. An action that needs the user waits until they come back. Turns the user starts never wait for triggered ones.
+
+The result stays in the session of the run. Open clients show one line when a run has something to say, fails, or needs approval, and the list of sessions marks results nobody has read. A run with nothing worth telling says nothing. The transcript marks a turn that a trigger started.
+
+The user can always see what is scheduled, when it runs next, and how it last went. One command stops all of it, also what is running now, until the user lets it go on. Every client shows that it is stopped. The same happens when this work spends more than its hourly limit. Runs that were missed are not made up for.
+
+[Run work on a schedule](configuration.md#run-work-on-a-schedule) has the file format and the limits.
 
 ## Self-improvement the user can understand
 

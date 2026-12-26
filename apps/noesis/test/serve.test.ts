@@ -163,12 +163,15 @@ describe.skipIf(process.platform === "win32")("noesis serve", () => {
     const piped = await run(["run", "Review this."], "the piped diff\n").ended();
     expect(piped).toMatchObject({
       code: 0,
-      output: expect.stringMatching(/Review this\.[^]*the piped diff/u),
+      output: expect.stringMatching(/Review this\.[^]*piped-input\.txt/u),
     });
 
     const connection = await connectToServer(serverSocketPath(home));
     if (!connection) throw new Error("Expected the server that the first run started");
     const trailId = (await connection.port.listTrailSummaries())[0]?.trailId ?? "";
+    // Only the typed words are the user's own. The piped text is a file next to them.
+    const asked = (await connection.port.getTranscript(trailId)).find((entry) => entry.kind === "message");
+    expect(asked).toMatchObject({ text: "Review this.", attachments: [{ name: "piped-input.txt" }] });
     const interaction = async () => await connection.port.inspectInteraction(trailId);
     const held = run(["run", "Hold on.", "--session", trailId]);
     await vi.waitFor(async () => expect((await interaction()).phase).toBe("running"), { timeout: 25_000 });

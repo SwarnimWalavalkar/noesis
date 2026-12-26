@@ -50,6 +50,9 @@ const COMMANDS = new Set([
   "run",
   "serve",
   "server",
+  "triggers",
+  "pause",
+  "resume",
   "onboard",
   "inspect",
   "rebuild",
@@ -132,7 +135,7 @@ export function parseArgs(argv: readonly string[]): CliInput {
   const command = args[0] === undefined || args[0].startsWith("--") ? "tui" : args[0];
   if (!COMMANDS.has(command))
     throw new Error(
-      `Unknown command ${command}. Use tui, run, serve, server, onboard, inspect, rebuild, config, auth, skills, learning, update, or help.`,
+      `Unknown command ${command}. Use tui, run, serve, server, triggers, pause, resume, onboard, inspect, rebuild, config, auth, skills, learning, update, or help.`,
     );
   const commandIndex = command === "tui" && args[0]?.startsWith("--") ? -1 : 0;
   const consumed = new Set<number>();
@@ -218,6 +221,7 @@ export function parseArgs(argv: readonly string[]): CliInput {
   if (command === "tui" || command === "run")
     for (const name of ["--continue", "--trust-workspace", "--server", "--standalone"])
       allowedOptions.add(name);
+  if (["triggers", "pause", "resume"].includes(command)) allowedOptions.add("--server");
   if (command === "tui") allowedOptions.add("--resume");
   if (command === "run") allowedOptions.add("--session");
   if (command === "serve") for (const name of ["--listen", "--allow-any-address"]) allowedOptions.add(name);

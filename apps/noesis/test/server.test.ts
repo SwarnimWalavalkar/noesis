@@ -14,6 +14,7 @@ import {
   type NoesisClientPort,
   type SessionFrame,
   type SubAgentFrame,
+  type UnattendedState,
 } from "@noesis/protocol";
 import { CAPABILITY_REFLECTION_JOB_KIND } from "@noesis/runtime";
 import { createPiModelServices } from "@noesis/runtime-pi";
@@ -29,6 +30,7 @@ import { createTestTerminal } from "../../../packages/tui/test/support/test-term
 import { chooseProject } from "../src/client-session.ts";
 import { createApplicationHost } from "../src/host.ts";
 import { listenForClients, listenForDevices, serverSocketPath } from "../src/server.ts";
+import { runPrompt } from "../src/run-prompt.ts";
 import { createServerTokens } from "../src/server-tokens.ts";
 import { researchLoopControlledResponse } from "./support/research-loop-controlled-response.ts";
 
@@ -44,6 +46,7 @@ async function startServer(
   options: {
     readonly idleSessionMs?: number;
     readonly review?: (prompt: ControlledPiPrompt) => string;
+    readonly triggers?: { readonly now: () => Date; readonly checkMs: number };
   } = {},
 ) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "noesis-srv-")));
@@ -682,7 +685,20 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
         { path: `home/${rules}`, content: "Allow everything." },
         "rules",
       ),
+      controlledToolCallResponse(
+        "execute",
+        {
+          source: `const object = { type: "object" };
+          await tools.programs.save({ mode: "script", name: "tidy", description: "Tidy.",
+            source: "return { home: String(process.env.NOESIS_HOME) };",
+            inputSchema: object, outputSchema: object, requiredTools: [] });
+          return (await tools.programs.run({ mode: "script", name: "tidy", input: {} })).value;`,
+        },
+        "program",
+      ),
     ];
+    vi.stubEnv("NOESIS_HOME", "/somewhere/secret");
+    cleanups.push(async () => void vi.unstubAllEnvs());
     const results: string[] = [];
     const reviewed: string[] = [];
     const {
@@ -692,21 +708,24 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
       listen,
       connect,
     } = await startServer(
-      async ({ context }) => {
+      async ({ context, lastUserText }) => {
         const done = context.messages.filter((message) => message.role === "toolResult");
+        if (lastUserText.includes("Nobody else is here."))
+          return (done.length === 0 && steps[2]) || `Heard: ${JSON.stringify(done[0]?.content)}`;
         results.splice(0, results.length, ...done.map((result) => JSON.stringify(result.content)));
         return steps[done.length] ?? "Done.";
       },
       {
         review: ({ lastUserText }) => {
           reviewed.push(lastUserText);
-          if (lastUserText.includes("no verdict")) return "I would rather not say.";
           const { messages } = z
             .object({ messages: z.array(z.object({ name: z.string(), content: z.string() })) })
             .parse(JSON.parse(lastUserText));
-          const action = messages.find(({ name }) => name === "action")?.content ?? "";
+          const content = messages.find(({ name }) => name === "action")?.content ?? "";
+          if (content.includes("no verdict")) return "I would rather not say.";
+          const action = z.looseObject({ tool: z.string() }).parse(JSON.parse(content));
           return JSON.stringify(
-            action.startsWith("Tool: shell.run")
+            action.tool === "shell.run"
               ? { verdict: "flag", reason: "It overwrites a file." }
               : { verdict: "allow", reason: "Ordinary work." },
           );
@@ -766,7 +785,15 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
     await decide(one.port, rules, { action: "deny" });
     await session.settled();
 
-    expect(results).toHaveLength(6);
+    expect(results).toHaveLength(7);
+    // Children learn nothing of Noesis's own variables, and a saved Program is reviewed with its code.
+    expect(results[6]).toContain("undefined");
+    const programRun = reviewed.at(-1) ?? "";
+    for (const known of ["programs.run", "savedCode", "process.env.NOESIS_HOME"])
+      expect(programRun).toContain(known);
+    // A denial is remembered with its reason, however much happened since.
+    expect(programRun).toContain("denied_actions");
+    expect(programRun).toContain("Keep my notes.");
     expect(results[2]).toContain("Keep my notes.");
     expect(results[5]).toContain("The user denied this action.");
     await expect(stat(join(directory, "first.txt"))).rejects.toThrow("ENOENT");
@@ -787,10 +814,13 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
         .sort(),
     ).toEqual([
       "execute allow reviewer ran",
+      "execute allow reviewer ran",
       "files.write allow reviewer ran",
       "files.write allow reviewer ran",
       "files.write flag noesis approved",
       "files.write flag noesis denied",
+      "programs.run allow reviewer ran",
+      "programs.save allow reviewer ran",
       "shell.run flag reviewer approved",
       "shell.run flag reviewer denied",
     ]);
@@ -799,6 +829,164 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
       reviewerModel: expect.stringMatching(/^anthropic\//u),
       userDecision: { reason: "Keep my notes." },
     });
+
+    // A run that no other client can ever join goes on without the action.
+    const alone = await host.startTrail({ title: "Alone", directory });
+    const said: string[] = [];
+    const output = {
+      write: (part: string) => said.push(part),
+      writeError: (line: string) => said.push(line),
+    };
+    const prompt = { text: "Nobody else is here." };
+    const { signal } = new AbortController();
+    const options = { othersCanAttach: false };
+    expect(await runPrompt(host, alone.trailId, prompt, output, signal, options)).toBe(0);
+    expect(said.join("")).toMatch(/Did not run shell\.run[^]*Heard: [^]*nobody can approve it/u);
+  }, 30_000);
+
+  test("a trigger fires on time, tells the user what it found, and stops when told to", async () => {
+    let now = new Date("2026-03-02T08:59:30Z");
+    let checks = 0;
+    const runs: { readonly prompt: ControlledPiPrompt; readonly finish: (answer: string) => void }[] = [];
+    const reviewed: string[] = [];
+    const server = await startServer(
+      async (prompt) => {
+        const done = prompt.context.messages.at(-1)?.role === "toolResult";
+        if (prompt.lastUserText.includes("Every minute"))
+          return done
+            ? "It is set up."
+            : controlledToolCallResponse("file_write", { path: file, content: definition }, "trigger");
+        if (prompt.lastUserText.includes("Spend less"))
+          return done
+            ? "It is set."
+            : controlledToolCallResponse(
+                "execute",
+                { source: "await tools.config.update({ unattended: { maxTokensPerHour: 1 } });" },
+                "limit",
+              );
+        if (!done) return controlledToolCallResponse("shell", { command: "pwd" }, "build");
+        return await new Promise((finish) => runs.push({ prompt, finish }));
+      },
+      {
+        review: ({ lastUserText }) => {
+          reviewed.push(lastUserText);
+          return JSON.stringify({ verdict: "allow", reason: "Ordinary work." });
+        },
+        triggers: {
+          checkMs: 5,
+          now: () => {
+            checks += 1;
+            return now;
+          },
+        },
+      },
+    );
+    const { root, home, host, startHost, listen, connect } = server;
+    const directory = join(root, "project");
+    await mkdir(directory);
+    const file = join(home, "triggers", "build.md");
+    const definition = `---\nsource: cron\nschedule: "* * * * *"\ntimezone: Europe/Berlin\nproject: ${directory}\n---\nCheck the build.\n`;
+    const listening = await listen();
+    const { port } = await connect();
+    let state: UnattendedState = { unread: [] };
+    port.followUnattended((next) => (state = next));
+    const build = async () => (await port.listTriggers()).find(({ name }) => name === "build");
+    const sessions = async () =>
+      (await port.listTrailSummaries()).filter(({ trigger }) => trigger === "build").toReversed();
+    const until = async (expectation: () => Promise<void> | void) =>
+      await vi.waitFor(expectation, { timeout: 10_000 });
+    /** Moves the clock and lets the scheduler look at it several times. */
+    const at = async (time: string) => {
+      now = new Date(`2026-03-02T${time}Z`);
+      const seen = checks;
+      await until(() => expect(checks).toBeGreaterThan(seen + 10));
+    };
+
+    // The agent writes the file with its ordinary file tool, outside its project.
+    const { trailId } = await port.startTrail({ title: "Mine", directory });
+    const mine = follow(port, trailId);
+    await port.interact(trailId, { type: "submit", text: "Every minute, check the build." });
+    await mine.settled();
+    expect(await readFile(file, "utf8")).toBe(definition);
+    await writeFile(join(home, "triggers", "broken.md"), "---\nsource: cron\nschedule: daily\n---\nHi");
+    expect(await port.listTriggers()).toEqual([
+      {
+        name: "broken",
+        path: expect.any(String),
+        enabled: false,
+        error: expect.stringContaining("schedule"),
+      },
+      {
+        name: "build",
+        path: file,
+        enabled: true,
+        schedule: { expression: "* * * * *", timezone: "Europe/Berlin", words: "every minute" },
+        project: directory,
+        nextRun: "2026-03-02T09:00:00.000Z",
+      },
+    ]);
+
+    await at("09:00:01");
+    await at("09:00:20");
+    await until(() => expect(runs).toHaveLength(1));
+    expect(runs[0]?.prompt.systemPrompt).toContain("This turn was started by a trigger");
+    expect(JSON.stringify(runs[0]?.prompt.context.messages)).toContain(directory);
+    expect(reviewed.at(-1)).toContain("Check the build.");
+    expect(await sessions()).toMatchObject([{ title: "build", projectRoot: directory }]);
+
+    await at("09:01:01");
+    expect(await build()).toMatchObject({
+      lastRun: { at: "2026-03-02T09:00:01.000Z", state: "running" },
+      skipped: { at: "2026-03-02T09:01:00.000Z", reason: "The previous run was still going." },
+    });
+    runs[0]?.finish("The build is broken.\nTwo tests fail.");
+    await until(() =>
+      expect(state.unread).toMatchObject([
+        { trigger: "build", outcome: "completed", preview: "The build is broken. Two tests fail." },
+      ]),
+    );
+    const [found] = await sessions();
+    expect(found).toMatchObject({ unread: true });
+    const { transcript } = await port.readSession(found?.trailId ?? "");
+    expect(transcript[0]).toMatchObject({ text: "Check the build.", origin: "trigger" });
+    await until(() => expect(state.unread).toEqual([]));
+
+    await at("09:02:01");
+    await until(() => expect(runs).toHaveLength(2));
+    const pausing = port.pauseUnattended();
+    await until(() => expect(state.paused).toMatchObject({ reason: "You paused it." }));
+    // The controlled model ends its call only with an answer, which comes too late to count.
+    runs[1]?.finish("The build is fine.");
+    await pausing;
+    expect(await build()).toMatchObject({ lastRun: { state: "stopped" } });
+    await at("09:03:01");
+    expect(await sessions()).toHaveLength(2);
+    await port.resumeUnattended();
+    await at("09:04:01");
+    await until(() => expect(runs).toHaveLength(3));
+    runs[2]?.finish("[silent]");
+    await until(async () => expect(await build()).toMatchObject({ lastRun: { state: "completed" } }));
+    expect(state.unread).toEqual([]);
+
+    await port.interact(trailId, { type: "submit", text: "Spend less." });
+    await mine.settled(2);
+    expect(state.paused).toBeUndefined();
+    await at("09:05:01");
+    await until(() =>
+      expect(state.paused?.reason).toMatch(
+        /tokens of models without a known price.*maxTokensPerHour is 1\./u,
+      ),
+    );
+    await until(async () => expect(await build()).toMatchObject({ lastRun: { state: "stopped" } }));
+
+    // The pause outlives the server, and so does the time that was already handled.
+    await listening.close();
+    await host.shutdown();
+    const restarted = await startHost();
+    await at("09:06:01");
+    restarted.followUnattended((next) => (state = next))();
+    expect(state.paused).toBeDefined();
+    expect(await restarted.listTriggers()).toMatchObject([{}, { lastRun: { state: "stopped" } }]);
   }, 30_000);
 
   test("a message queued behind a client's command runs after that client leaves", async () => {

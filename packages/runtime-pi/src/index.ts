@@ -15,6 +15,7 @@ import {
   type AgentContextInspection,
   type AgentRuntimeImage,
   type AgentRuntimeEvent,
+  type AgentUsage,
   type AgentRuntimeRequest,
   type AgentRuntimeResult,
   type AgentSteerResult,
@@ -64,6 +65,7 @@ export { foregroundToolContext } from "./context-inspection.ts";
 export * from "./model-catalog.ts";
 export * from "./model-selection.ts";
 export * from "./mcp-sampling.ts";
+import { usageOf } from "./usage.ts";
 export * from "./pi-role-backend.ts";
 export * from "./provider-ids.ts";
 export * from "./role-context.ts";
@@ -458,6 +460,7 @@ export function createPiAgentRuntime(
   const run = async (
     request: AgentRuntimeRequest,
     emit: (event: AgentRuntimeEvent) => void,
+    onUsage?: (usage: AgentUsage) => void,
   ): Promise<AgentRuntimeResult> => {
     const plan = verifyFrozenRequest(request);
     const history = historyForRequest(request, plan);
@@ -860,6 +863,7 @@ export function createPiAgentRuntime(
           }
           if (event.message.role !== "assistant") return;
           terminalAssistant = event.message;
+          onUsage?.(usageOf(event.message));
           if (execution.controller.signal.aborted) return;
           const inspection = contextInspections.get(request.trailId);
           const cache = inspectCacheUsage(event.message.usage);
