@@ -1089,8 +1089,6 @@ export async function createWorkspaceStore(
     recoverPending: recoverPendingPublications,
     cleanupAbandoned: cleanupAbandonedPublications,
   });
-  await recoverPendingPublications();
-  await cleanupAbandonedPublications();
   const search = createSearchIndex(database, paths);
   const readDatabaseRow = async (ref: DatabaseRowRef): Promise<DatabaseRow | undefined> => {
     const row = db
@@ -1312,6 +1310,11 @@ export async function createWorkspaceStore(
   try {
     acquireRuntimeOwner();
     options.afterRuntimeOwnerAcquiredForTesting?.();
+    // What a live owner is publishing looks unfinished to every other process that opens the home.
+    if (runtimeOwnerId || !liveRuntimeOwner(db)) {
+      await recoverPendingPublications();
+      await cleanupAbandonedPublications();
+    }
     if (options.recoverInterruptedOperations) {
       const interruptedAt = now();
       recoverInterruptedRuntimeSessions(interruptedAt);

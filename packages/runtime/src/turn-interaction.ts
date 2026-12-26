@@ -1123,9 +1123,12 @@ export function createTurnInteractionController(
           result: Object.freeze({ effect: "idle" as const, snapshot: current }),
         });
       }
-      if (command.type === "restore-newest") {
+      if (command.type === "restore-newest" || command.type === "take-back") {
         // What a trigger brought is not the user's to edit.
-        const newest = (await listQueue(sessionId, state)).findLast(({ source: from }) => from === "client");
+        const newest = (await listQueue(sessionId, state)).findLast(
+          ({ source: from, intentId }) =>
+            from === "client" && (command.type === "restore-newest" || intentId === command.intentId),
+        );
         let restored: UserIntentRecord | undefined;
         if (newest?.status === "held" && state.active) {
           const released = await options.intents.releaseHeldSteer({

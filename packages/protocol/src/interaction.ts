@@ -33,6 +33,11 @@ export type InteractionCommand =
       readonly type: "restore-newest";
     }
   | {
+      /** Takes this one message out of the queue, wherever it waits there. */
+      readonly type: "take-back";
+      readonly intentId: string;
+    }
+  | {
       readonly type: "resume-queue";
     }
   | {

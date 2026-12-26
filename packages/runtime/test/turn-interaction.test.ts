@@ -932,6 +932,22 @@ describe("TurnInteractionController", () => {
       effect: "restored",
       restoredText: "line one\n\nline three  ",
     });
+    // One message can be taken back although a newer one of somebody else waits behind it.
+    await controller.dispatch("session-1", { type: "enqueue", intentId: "failed", text: "mine" });
+    await controller.dispatch("session-1", {
+      type: "enqueue",
+      intentId: "other",
+      text: "from another client",
+    });
+    for (const effect of ["restored", "idle"])
+      expect(await controller.dispatch("session-1", { type: "take-back", intentId: "failed" })).toMatchObject(
+        {
+          effect,
+        },
+      );
+    expect((await controller.inspect("session-1")).pending.map(({ intentId }) => intentId)).toContain(
+      "other",
+    );
     expect(requests).toEqual([]);
     await controller.close();
   });

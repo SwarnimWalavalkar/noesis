@@ -66,6 +66,7 @@ const interactionCommand = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("steer"), text: z.string().exactOptional(), attachments }),
   z.strictObject({ type: z.literal("reroute-pending"), sourceSessionId: id, intentIds: texts }),
   z.strictObject({ type: z.enum(["restore-newest", "resume-queue", "pause-queue"]) }),
+  z.strictObject({ type: z.literal("take-back"), intentId: id }),
   z.strictObject({ type: z.literal("interrupt"), turnId: id }),
 ]);
 
