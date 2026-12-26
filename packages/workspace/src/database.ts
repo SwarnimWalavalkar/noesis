@@ -103,6 +103,10 @@ async function applyMigrations(connection: DatabaseSync, now: () => string): Pro
     );
   };
   const applied = readApplied();
+  // What a newer release stored may not be what this one would read or write.
+  const known = Number.parseInt(files.at(-1) ?? "0", 10);
+  if (Math.max(0, ...applied) > known)
+    throw new Error("A newer version of Noesis has used this home. Run `noesis update` to open it.");
 
   // SQLite cannot rebuild a table that other tables reference while foreign keys are enforced, and
   // the setting cannot change inside a transaction. Each migration therefore runs with foreign keys

@@ -77,7 +77,7 @@ export const HELP_LINES = [
   "pasted paths stay text; /attach attaches them",
   "ctrl+o navigates runs and agents · space expands · enter opens",
   "ctrl+r reviews an action that waits for your approval",
-  "/quit · learning runs in the background after each turn",
+  "/quit · learning runs on a schedule, as the trigger reflect",
 ] as const;
 
 const THINKING_LEVELS = Object.freeze([

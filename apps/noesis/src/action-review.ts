@@ -14,6 +14,7 @@ import {
 } from "@noesis/tools";
 import type { ActionReviewRecord, NoesisWorkspaceStore } from "@noesis/workspace";
 import { z } from "zod";
+import { parseTriggerFile } from "./trigger-files.ts";
 
 export const REVIEW_RULES_FILE = "review-rules.md";
 /** One review, with its one repair of malformed output. */
@@ -21,8 +22,8 @@ const REVIEW_TIMEOUT_MS = 30_000;
 const RULES_CHARACTERS = 16_000;
 const INSTRUCTION_CHARACTERS = 4_000;
 /** What the reviewer sees of what the user said in the session before a trigger woke it. */
-export const EARLIER_INSTRUCTIONS = 5;
-const EARLIER_INSTRUCTION_CHARACTERS = 2_000;
+export const EARLIER_INSTRUCTIONS = 20;
+const EARLIER_INSTRUCTION_CHARACTERS = 1_000;
 const RECENT_ACTIONS = 10;
 const RECENT_ARGUMENT_CHARACTERS = 400;
 const DENIED_ACTIONS = 20;
@@ -87,8 +88,14 @@ export interface ReviewedAgent {
   readonly refuseFlagged?: string;
   /** Set when the built-in trigger started this work as a reflection pass, as its inbox item says. */
   readonly reflectionPass?: boolean;
-  /** Set when the turn goes on after a restart. A call it makes again is not judged a second time. */
-  readonly continued?: boolean;
+  readonly startedBy: "user" | "trigger" | "agent";
+  /** The trigger behind this work. A rule that the user kept for one trigger is only for that one. */
+  readonly trigger?: string;
+  /**
+   * The calls a turn made before a restart, when it goes on after one. A call it makes again is not
+   * judged a second time.
+   */
+  readonly callsBefore?: readonly Pick<ToolAction, "tool" | "input">[];
   /** The tools of the turn's frozen catalog, so the reviewer learns what a named one does. */
   readonly tools?: () => readonly ReviewedTool[];
 }
@@ -286,6 +293,21 @@ async function writtenTriggerFile(
   return await writtenFileContent(path, input).catch(() => undefined);
 }
 
+/** A trigger file with a mistake never runs, so the agent learns of it while it can still correct it. */
+async function triggerFileMistake(
+  home: string,
+  project: string,
+  action: ToolAction,
+): Promise<string | undefined> {
+  const text = await writtenTriggerFile(home, project, action);
+  if (text === undefined || !isJsonObject(action.input) || typeof action.input["path"] !== "string")
+    return undefined;
+  const path = resolve(project, action.input["path"]);
+  if (!path.endsWith(".md")) return undefined;
+  const file = parseTriggerFile(path, text);
+  return file.ok ? undefined : `Nothing was written, because this trigger would never run. ${file.error}`;
+}
+
 function workingDirectory(project: string, action: ToolAction): string {
   const { input } = action;
   return isJsonObject(input) && typeof input["cwd"] === "string" ? resolve(project, input["cwd"]) : project;
@@ -348,6 +370,12 @@ function toolDescriptions(tools: readonly ReviewedTool[], action: ToolAction): r
   return leftOut === 0 ? lines : [...lines, { leftOut, why: "More descriptions than the reviewer reads." }];
 }
 
+const recentAction = ({ tool, input }: Pick<ToolAction, "tool" | "input">): RecentAction => ({
+  tool,
+  arguments: cutMiddle(JSON.stringify(input), RECENT_ARGUMENT_CHARACTERS),
+  decision: undefined,
+});
+
 /** A named text block. The text itself may say anything, so it is marked as data in the role's prompt. */
 function message(name: string, content: string): AgentMessage {
   return Object.freeze({ role: "user" as const, name, content });
@@ -375,6 +403,8 @@ export function createActionReviews(options: ActionReviewOptions) {
     if (rule !== undefined) return byNoesis(rule);
     const triggerFile = await writtenTriggerFile(options.home, agent.project, action);
     const described = JSON.stringify({
+      // Beside the action, because a trigger's prompt may claim to be another trigger.
+      byTrigger: agent.trigger ?? null,
       tool: action.tool,
       project: agent.project,
       workingDirectory: workingDirectory(agent.project, action),
@@ -398,12 +428,26 @@ export function createActionReviews(options: ActionReviewOptions) {
         agent.origin.sessionId,
         [
           message("review_rules", rules),
-          ...(agent.reflectionPass ? [message("turn", JSON.stringify({ kind: "reflection_pass" }))] : []),
+          message(
+            "turn",
+            JSON.stringify(
+              createConditionalObject({
+                noesisHome: options.home,
+                startedBy: agent.startedBy,
+              })
+                .addOptional(agent.reflectionPass ? { kind: "reflection_pass" } : undefined)
+                .addOptional(agent.callsBefore ? { continuedAfterRestart: true } : undefined)
+                .finish(),
+            ),
+          ),
           message(
             "instruction",
             asLines(
               instruction.map(({ from, text }) => ({
                 from,
+                ...(from === "trigger_file" && agent.trigger !== undefined
+                  ? { trigger: agent.trigger }
+                  : undefined),
                 text: cutMiddle(
                   text,
                   from === "user_earlier" ? EARLIER_INSTRUCTION_CHARACTERS : INSTRUCTION_CHARACTERS,
@@ -524,23 +568,21 @@ export function createActionReviews(options: ActionReviewOptions) {
 
   /** Reviews the actions of one agent's turn. */
   return (agent: ReviewedAgent): ToolActionReview => {
-    const recentActions: RecentAction[] = [];
+    const recentActions = (agent.callsBefore ?? []).slice(-RECENT_ACTIONS).map(recentAction);
     return async (action) => {
+      const mistake = await triggerFileMistake(options.home, agent.project, action);
+      if (mistake !== undefined) return { allowed: false, message: mistake };
       // The fixed rule holds with the review turned off too, or the agent could change it unseen.
       if (!options.enabled() && (await fixedRule(options.home, agent.project, action)) === undefined)
         return { allowed: true };
       const recent = [...recentActions];
-      const entry: RecentAction = {
-        tool: action.tool,
-        arguments: cutMiddle(JSON.stringify(action.input), RECENT_ARGUMENT_CHARACTERS),
-        decision: undefined,
-      };
+      const entry = recentAction(action);
       recentActions.push(entry);
       if (recentActions.length > RECENT_ACTIONS) recentActions.shift();
       if (action.effect === "read") return { allowed: true };
       const resume = await options.pauseTimeLimits(action.executionId);
       try {
-        const earlier = agent.continued ? await options.records.findForCall(action.callId) : undefined;
+        const earlier = agent.callsBefore ? await options.records.findForCall(action.callId) : undefined;
         if (earlier) {
           const decision = await decidedBefore(agent, action, earlier);
           entry.decision =

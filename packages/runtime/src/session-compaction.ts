@@ -15,6 +15,8 @@ export const MAX_COMPACTION_SUMMARY_TOKENS = 8000;
 export const DEFAULT_NON_HISTORY_CONTEXT_RESERVE_TOKENS = 32768;
 export const DEFAULT_TOOL_CONTEXT_RESERVE_TOKENS = 4096;
 const SUMMARY_INPUT_RESERVE_TOKENS = 4096;
+/** What the check before a model request adds for each message. */
+const MESSAGE_FRAMING_TOKENS = 8;
 export const CONTEXT_NOTEBOOK_ENVELOPE_RESERVE_TOKENS = 256;
 export interface SessionContextMessage {
   /** File references for continuity notes; binary image content is not summarized as text. */
@@ -78,7 +80,7 @@ export function contextNotebookTokenBudget(historyTokenBudget: number): number {
   return Math.max(1, Math.min(MAX_COMPACTION_SUMMARY_TOKENS, Math.floor(historyTokenBudget / 4)));
 }
 function estimateContextMessageTokens(message: SessionContextMessage): number {
-  return estimateContextTokens(renderContextMessageContent(message));
+  return MESSAGE_FRAMING_TOKENS + estimateContextTokens(renderContextMessageContent(message));
 }
 function renderContextMessageContent(message: SessionContextMessage): string {
   return renderFrozenConversationHistoryContent(message);

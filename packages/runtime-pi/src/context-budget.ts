@@ -223,7 +223,15 @@ function estimateMessageTokens(message: AgentMessage): number {
   // Image token costs depend on the provider's resizing/detail rules. Do not
   // reject images using a made-up universal estimate. Reported usage below
   // includes their actual cost once the provider has processed the request.
-  return estimateInputTokens(imageSafeJson(message));
+  // A text counts as it is sent, without the fields that Pi keeps beside it. In a session of many short
+  // messages those fields would weigh more than the text, and compaction only counts the text.
+  if (message.role !== "user" && message.role !== "assistant")
+    return estimateInputTokens(imageSafeJson(message));
+  if (typeof message.content === "string") return estimateInputTokens(message.content);
+  return message.content.reduce(
+    (total, block) => total + estimateInputTokens(block.type === "text" ? block.text : imageSafeJson(block)),
+    0,
+  );
 }
 
 function heuristicMessageTokens(messages: readonly AgentMessage[]): number {

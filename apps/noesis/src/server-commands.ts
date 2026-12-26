@@ -78,6 +78,8 @@ export function describeServer(
       `for ${durationInWords(now - Date.parse(since))}`,
     ].join(", "),
   );
+  const tasks = state?.agentTasks ?? 0;
+  if (tasks > 0) turns.push(counted(tasks, "subagent task"));
   const { secrets } = status;
   return [
     `Noesis ${version} is serving ${home}`,
@@ -153,6 +155,7 @@ function serverData({ status, home, state, installed }: ServerFacts) {
         clients: state.clients,
         sessions: state.sessions,
         turns: state.running,
+        agentTasks: state.agentTasks ?? 0,
         queued: state.queued,
         maxConcurrent: state.maxConcurrent ?? null,
         paused: state.paused ?? null,

@@ -147,7 +147,7 @@ at: 2027-03-31 09:00
 Remind me to call the dentist about the appointment in April. The number is in ~/notes/dentist.md.
 ```
 
-- `at` is a day and a time, to the minute or with seconds. It is local time in `timezone`, or in the server's time zone without that setting. An offset such as `2027-03-31T09:00+02:00`, or `Z`, says it exactly. Ask the shell for `date` first when you count from now.
+- `at` is a day and a time, to the minute or with seconds. It is local time in `timezone`, or in the server's time zone without that setting. An offset such as `2027-03-31T09:00+02:00`, or `Z`, says it exactly. Take the time now from `session.now` of `session.inspect` when you count from now.
 - It runs once. When its time passes while Noesis is off, asleep, or paused, it runs as soon as it can, so a time in the past runs at once.
 - Afterwards the file stays and `/triggers` shows it as done. An edit that leaves `at` alone does not run it again. A new `at` does. To look again later, a run may put a new time into its own file.
 - Its run has a session of its own, like every trigger. Give the prompt what it needs from this conversation, and tell it to report back here when that matters. When the run is your own work that goes on, [wake this session](#wait-then-go-on-in-this-conversation) instead.
@@ -200,7 +200,7 @@ Events wait for each other and for a place under `unattended.maxConcurrent`. Non
 
 ## Wait, then go on in this conversation
 
-When your own work has to go on later, after a time or when an event arrives, do not keep the turn open. Write a trigger whose `session` is this session's ID, `session.sessionId` from `session.inspect`, and end the turn. Its prompt arrives here later as a message from the trigger, and the turn it starts has this whole conversation. Nobody waits for that turn, and its message is not the user's.
+When your own work has to go on later, after a time or when an event arrives, do not keep the turn open. Call `session.inspect`. Its `session.sessionId` is this session's ID, and its `session.now` is the time now. Write a trigger with the line `session: ` and that ID, and end the turn. Its prompt arrives here later as a message from the trigger, and the turn it starts has this whole conversation. Nobody waits for that turn, and its message is not the user's.
 
 After a time, that is `source: once` with `at` and `session`. For an event, it is a webhook that runs once:
 
@@ -222,7 +222,7 @@ You are releasing version 2.4 of me/app in this conversation. You pushed commit 
 ```
 
 - `once: true` belongs to a webhook only, and is not `source: once`. The trigger runs for the first event that passes `filter` and `ignore`, and then it is done. Later events are not taken.
-- `at` is the deadline, written like the `at` of `source: once`. When no event came by then, the trigger runs once without one, the prompt is followed by a line that says the event did not come, and it is done. When the event came first, the time does nothing. Always give one, because an event may never come. A new `at` arms a trigger that is done again. Without `at`, it stays done under its name, so the next wait needs another name.
+- `at` is the deadline, written like the `at` of `source: once`. When no event came by then, the trigger runs once without one, the prompt is followed by a line that says the event did not come, and it is done. When the event came first, the time does nothing. Always give one, because an event may never come. Count it from `session.now` of `session.inspect`: a time that has passed runs the trigger at once. A new `at` arms a trigger that is done again. Without `at`, it stays done under its name, so the next wait needs another name.
 - A file with a mistake never runs, and then nothing wakes you. After you wrote it, run `noesis triggers check NAME` and read what it says.
 - Write the trigger first, and then start what you wait for. An event that arrives while this turn still runs waits behind it. What the user writes here goes first.
 - Write the prompt for yourself after a long pause: what you were doing, what you waited for, and what to do next, both when it came and when it did not. End it with a check, as the example does: a command or a file to read that shows the work was really done, to run before the report.

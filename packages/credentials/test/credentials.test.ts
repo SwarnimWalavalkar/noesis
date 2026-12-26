@@ -1,5 +1,6 @@
+import { spawnSync } from "node:child_process";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 import { z } from "zod";
@@ -10,6 +11,7 @@ import {
   createSecureCredentialStore,
   KEY_VARIABLE,
   openCredentialFile,
+  withFileLock,
 } from "../src/index.ts";
 
 const SecretsSchema = z.record(z.string().min(1), z.string().min(1));
@@ -268,4 +270,14 @@ describe("key providers", () => {
     });
     expect((await imported.importKey(await file.exportKey())).id).toBe(made.id);
   });
+});
+
+test("a lock whose process ended does not hold anybody up", async () => {
+  const path = join(await newHome(), "auth.json");
+  const { pid = 0 } = spawnSync(process.execPath, ["--version"]);
+  await writeFile(
+    `${path}.lock`,
+    JSON.stringify({ token: "old", pid, hostname: hostname(), createdAt: Date.now() }),
+  );
+  await expect(withFileLock(path, async () => "done", { timeout: 1_000 })).resolves.toBe("done");
 });

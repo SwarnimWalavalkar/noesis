@@ -46,16 +46,19 @@ export async function runPrompt(
     written += text;
   };
 
+  /** Takes this prompt out of the queue, and never what somebody else sent. False when it is not there. */
+  const takeBack = async (): Promise<boolean> =>
+    intentId !== undefined &&
+    turnId === undefined &&
+    (await port.interact(trailId, { type: "take-back", intentId })).effect === "restored";
+
   const stopTurn = async (): Promise<void> => {
     if (turnId !== undefined) {
       await port.interact(trailId, { type: "interrupt", turnId });
       return;
     }
     // It may still wait behind another turn. Once it started, this runs again with its turn.
-    const { pending } = await port.inspectInteraction(trailId);
-    if (intentId === undefined || pending.at(-1)?.intentId !== intentId) return;
-    await port.interact(trailId, { type: "restore-newest" });
-    finish(INTERRUPTED_EXIT_CODE);
+    if (await takeBack()) finish(INTERRUPTED_EXIT_CODE);
   };
   const stop = (): void =>
     void stopTurn().catch((cause: unknown) => {
@@ -63,22 +66,35 @@ export async function runPrompt(
       finish(INTERRUPTED_EXIT_CODE);
     });
 
+  let ended = false;
+  /** A prompt that could not start would stay first in the queue and hold up everything after it. */
+  const end = (code: number): void => {
+    ended = true;
+    void takeBack()
+      .catch(() => undefined)
+      .finally(() => finish(code));
+  };
+
   /** The queue held the prompt at some point, so from then on it can also be lost. */
   let queued = false;
   /** Ends when the prompt will not run: it was taken out of the queue, or the queue stopped. */
   const checkQueue = async (seen: InteractionSnapshot): Promise<void> => {
     const isMine = (entry: { readonly intentId: string } | undefined) => entry?.intentId === intentId;
-    if (intentId === undefined || turnId !== undefined || interrupt.aborted) return;
+    if (ended || intentId === undefined || turnId !== undefined || interrupt.aborted) return;
     if (isMine(seen.active)) return;
     if (seen.pending.some(isMine)) {
       queued = true;
       if (!seen.queuePaused || seen.queueHeld) return;
-      const newest = isMine(seen.pending.at(-1));
-      if (newest) await port.interact(trailId, { type: "restore-newest" }).catch(() => undefined);
+      // The queue says that the prompt left it before the answer to this comes.
+      ended = true;
+      if (!(await takeBack().catch(() => false))) {
+        ended = false;
+        const now = await port.inspectInteraction(trailId);
+        if (!now.pending.some(isMine)) await checkQueue(now);
+        return;
+      }
       output.writeError(
-        `The queue of this session was paused before your prompt ran, for example because its running turn was interrupted. ${
-          newest ? "The prompt was taken back." : "The prompt is still in the queue."
-        }`,
+        "The queue of this session was paused before your prompt ran, for example because its running turn was interrupted. The prompt was taken back.",
       );
       finish(1);
       return;
@@ -119,10 +135,10 @@ export async function runPrompt(
     ) {
       if (event.outcome === "failed") output.writeError(event.error ?? "The turn failed.");
       if (event.outcome === "aborted") output.writeError("The turn was interrupted.");
-      finish(event.outcome === "completed" ? 0 : interrupt.aborted ? INTERRUPTED_EXIT_CODE : 1);
+      end(event.outcome === "completed" ? 0 : interrupt.aborted ? INTERRUPTED_EXIT_CODE : 1);
     } else if (event.type === "interaction-failed") {
       output.writeError(event.error);
-      finish(1);
+      end(1);
     }
   };
 

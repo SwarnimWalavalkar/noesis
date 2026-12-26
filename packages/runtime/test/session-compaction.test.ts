@@ -13,6 +13,9 @@ import {
   type SessionContextMessage,
 } from "../src/session-compaction.ts";
 
+/** What the check before a model request adds for each message. */
+const MESSAGE_FRAMING = 8;
+
 const message = (
   id: string,
   content: string,
@@ -89,7 +92,7 @@ describe("session compaction", () => {
       message("6", "f".repeat(48), false),
     ]);
 
-    const window = prepareCompactionWindow(messages, undefined, 68, {
+    const window = prepareCompactionWindow(messages, undefined, 62 + 6 * MESSAGE_FRAMING, {
       compactorInputTokenBudget: 1_000,
     });
 
@@ -107,7 +110,7 @@ describe("session compaction", () => {
       message("4", "recent response", false),
     ]);
 
-    const window = prepareCompactionWindow(messages, undefined, 15, {
+    const window = prepareCompactionWindow(messages, undefined, 15 + 2 * MESSAGE_FRAMING, {
       compactorInputTokenBudget: 1_000,
     });
 
@@ -152,8 +155,8 @@ describe("session compaction", () => {
     if (!notebook) throw new Error("Expected a context notebook");
     expect(() => resolvedSessionContext(messages, checkpoint, 15)).toThrow("matching assembled notebook");
     expect(() => resolveContextNotebook([checkpoint], 1)).toThrow("/compact cannot shrink immutable notes");
-    const current = resolvedSessionContext(messages, checkpoint, 15, notebook);
-    const window = prepareCompactionWindow(messages, checkpoint, 15, {
+    const current = resolvedSessionContext(messages, checkpoint, 15 + 2 * MESSAGE_FRAMING, notebook);
+    const window = prepareCompactionWindow(messages, checkpoint, 15 + 2 * MESSAGE_FRAMING, {
       compactorInputTokenBudget: 1_000,
       notebook,
     });
@@ -277,7 +280,7 @@ describe("session compaction", () => {
       message("3", "next", true),
       message("4", "next-answer", false),
     ]);
-    const window = prepareCompactionWindow(messages, undefined, 20, {
+    const window = prepareCompactionWindow(messages, undefined, 20 + 2 * MESSAGE_FRAMING, {
       compactorInputTokenBudget: 100_000,
     });
     if (!window) throw new Error("Expected a compaction window");
@@ -329,7 +332,7 @@ test("compaction sizes attachment reference text exactly once", () => {
     ...message("attached", "question", true),
     attachmentText: "Original: /workspace/artifacts/file",
   };
-  const expected = estimateContextTokens(`${entry.content}\n${entry.attachmentText}`);
+  const expected = MESSAGE_FRAMING + estimateContextTokens(`${entry.content}\n${entry.attachmentText}`);
   expect(resolvedSessionContext([entry], undefined, expected)).toMatchObject({
     estimatedTokens: expected,
     exceedsBudget: false,

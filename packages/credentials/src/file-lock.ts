@@ -76,9 +76,11 @@ async function removeStaleLock(path: string, staleAfter: number): Promise<void> 
     if (metadata.isSymbolicLink() || !metadata.isFile()) {
       throw new Error(`${path}: lock path must be a regular file`);
     }
-    if (Date.now() - metadata.mtimeMs <= staleAfter) return;
     const record = await readLockRecord(path);
-    if (record?.hostname === hostname() && processIsAlive(record.pid)) return;
+    // On this computer the process that made the lock says whether it still counts, whatever its age.
+    if (record?.hostname === hostname()) {
+      if (processIsAlive(record.pid)) return;
+    } else if (Date.now() - metadata.mtimeMs <= staleAfter) return;
     await unlink(path).catch((cause: unknown) => {
       if (!isCode(cause, "ENOENT")) throw cause;
     });

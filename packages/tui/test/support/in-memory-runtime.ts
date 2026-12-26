@@ -575,6 +575,15 @@ export function createInMemoryTestRuntime(
         intentId = restored.intentId;
       }
       emitInteractionState(trailId, state);
+    } else if (command.type === "take-back") {
+      const at = state.pending.findIndex((entry) => entry.intentId === command.intentId);
+      const [taken] = at < 0 ? [] : state.pending.splice(at, 1);
+      if (taken) {
+        effect = "restored";
+        restoredText = taken.text;
+        intentId = taken.intentId;
+      }
+      emitInteractionState(trailId, state);
     } else if (command.type === "resume-queue") {
       state.queuePaused = false;
       effect = "resumed";

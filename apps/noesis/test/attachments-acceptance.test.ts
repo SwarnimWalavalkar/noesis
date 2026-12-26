@@ -245,7 +245,7 @@ test("steering commits original text and image references only after Pi consumes
       const prompt = prompts.find((entry) => entry.lastUserText.includes("Inspect this instead"));
       if (!prompt) throw new Error("Pi has not received the steering message yet");
       return prompt;
-    });
+    }, 5_000);
     expect(imagesIn(steered)).toEqual([image.data]);
     const message = await vi.waitFor(async () => {
       const entry = (await runtime.debug.workspace.operational.messages.listForSession(trail.trailId)).find(

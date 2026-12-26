@@ -2350,9 +2350,7 @@ describe("Noesis TUI lifecycle", () => {
     expect(terminal.output).not.toContain("/learn · /evaluate");
 
     terminal.type("?\r");
-    await vi.waitFor(() =>
-      expect(terminal.output).toContain("learning runs in the background after each turn"),
-    );
+    await vi.waitFor(() => expect(terminal.output).toContain("learning runs on a schedule"));
     expect(terminal.output).not.toContain("/learn · /evaluate");
     expect(terminal.output).toContain("add an ID or LEVEL");
 
