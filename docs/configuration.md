@@ -253,7 +253,7 @@ A line compares one text, number, or true and false. It never matches a list or 
 
 Three steps are left to you:
 
-1. Run `noesis triggers secret github` on the computer that runs Noesis. It asks for the secret without showing it, or reads it from standard input. Enter the same secret at the sender. Noesis keeps it in `~/.noesis/webhook-secrets.json`, which only your user can read. `--remove` deletes it. The environment variable `NOESIS_WEBHOOK_SECRET_GITHUB` of the server counts first, with the name in capitals and `_` for every other character.
+1. Run `noesis secrets set github` on the computer that runs Noesis, or let Noesis ask you for it in a masked input. It asks for the secret without showing it, or reads it from standard input. Enter the same secret at the sender. Noesis keeps it in `~/.noesis/secrets.json`, which only your user can read. `noesis secrets` lists the names, and `noesis secrets remove github` deletes it. The environment variable `NOESIS_SECRET_GITHUB` of the server counts first, with the name in capitals and `_` for every other character.
 2. Run `noesis config set --webhooks 127.0.0.1:7790`, then `noesis server restart`. From then on, the server takes webhooks at that address. `noesis serve --webhooks 127.0.0.1:7790` does it for one server, and `off` turns it off. `noesis server status` shows the address.
 3. Make the port reachable with [Tailscale Funnel](https://tailscale.com/kb/1223/funnel): `tailscale funnel 7790`. At the sender, enter `https://YOUR-MACHINE.YOUR-TAILNET.ts.net/hooks/review-pr`. The last part is the name of the file. On GitHub, choose the content type `application/json`.
 

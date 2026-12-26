@@ -49,8 +49,7 @@ import { runServerCommand, startHomeServer } from "./server-commands.ts";
 import { createServerTokens } from "./server-tokens.ts";
 import { prepareNoesisBuiltInSkills } from "./noesis-skill.ts";
 import { readReflectionStatus } from "./reflection.ts";
-import { WebhookSecretNameSchema } from "./trigger-files.ts";
-import { createWebhookSecrets, webhookSecretVariable } from "./webhook-secrets.ts";
+import { createSecrets, isOverridden, SECRETS_FILE, SecretNameSchema, secretVariable } from "./secrets.ts";
 import { checkForUpdate, NOESIS_VERSION, updateNoesis } from "./update.ts";
 import { type CliInput, parseArgs } from "./cli-args.ts";
 import { computeLearningReport, formatLearningReport } from "./learning-report.ts";
@@ -486,13 +485,26 @@ async function runTriggers(input: CliInput, notes: ClientNotes): Promise<void> {
     await close();
   }
 }
-/** Runs `noesis triggers secret`. Only this computer keeps the secret, and nothing prints it. */
-async function runTriggerSecret(input: CliInput): Promise<void> {
-  const name = WebhookSecretNameSchema.safeParse(input.secretName);
+/** Runs `noesis secrets`. Only this computer keeps the secrets, and nothing prints one. */
+async function runSecrets(input: CliInput): Promise<void> {
+  const secrets = createSecrets(input.home);
+  if (input.subcommand === "list") {
+    const names = await secrets.names();
+    console.log(
+      names.length === 0
+        ? `No secrets are kept in ${join(input.home, SECRETS_FILE)}. \`noesis secrets set NAME\` keeps one.`
+        : names
+            .map((name) =>
+              isOverridden(name) ? `${name}  (${secretVariable(name)} of the environment replaces it)` : name,
+            )
+            .join("\n"),
+    );
+    return;
+  }
+  const name = SecretNameSchema.safeParse(input.secretName);
   if (!name.success)
     throw new Error(`The name of a secret ${name.error.issues[0]?.message ?? "is not valid"}.`);
-  const secrets = createWebhookSecrets(input.home);
-  if (input.remove) {
+  if (input.subcommand === "remove") {
     await secrets.remove(name.data);
     console.log(`Forgot the secret ${name.data}.`);
     return;
@@ -504,14 +516,14 @@ async function runTriggerSecret(input: CliInput): Promise<void> {
   };
   if (process.stdin.isTTY)
     await runSetupSurface(async (surface) => await save(await surface.secret(`Secret ${name.data}`)), {
-      subtitle: "webhook secret",
+      subtitle: "secret",
       cancelMessage: "Cancelled; no secret was kept.",
       requiresTerminal: "This asks for the secret. Pipe it in to set it without a terminal.",
     });
   else await save(await text(process.stdin));
-  const variable = webhookSecretVariable(name.data);
+  const variable = secretVariable(name.data);
   console.log(
-    `Kept the secret ${name.data}. It counts from the next delivery on, unless the server was started with ${variable}.`,
+    `Kept the secret ${name.data}. It counts from its next use, unless the server was started with ${variable}.`,
   );
 }
 /** Prints what the last completed reflection said, in full. */
@@ -724,8 +736,8 @@ async function main(): Promise<void> {
     await runClient(input, { startupNote, updateNotice });
     return;
   }
-  if (input.command === "triggers" && input.subcommand === "secret") {
-    await runTriggerSecret(input);
+  if (input.command === "secrets") {
+    await runSecrets(input);
     return;
   }
   if (["triggers", "pause", "resume"].includes(input.command)) {

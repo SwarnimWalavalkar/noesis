@@ -41,11 +41,12 @@ export interface ClientRequestStore extends ClientRequestPort {
    * that raised it, where there is one.
    */
   readonly ask: {
+    /** Resolves to `unavailable` when no client that could ever answer is able to show it. */
     readonly elicitForm: (
       request: FormElicitationRequest,
       signal?: AbortSignal,
       origin?: RequestOrigin,
-    ) => Promise<FormElicitationResult>;
+    ) => Promise<FormElicitationOutcome>;
     readonly elicitUrl: (
       request: UrlElicitationRequest,
       signal?: AbortSignal,
@@ -78,6 +79,8 @@ export interface ClientRequestStore extends ClientRequestPort {
   };
   /** How many clients follow the requests, which every terminal does for as long as it is open. */
   readonly clientCount: () => number;
+  /** Whether a client that shows requests is attached, or left only a moment ago and may come back. */
+  readonly canPresent: () => boolean;
   /** Settles the exact URL request named by a completion notification from its source. */
   readonly completeUrl: (source: string, elicitationId: string) => boolean;
   /**
@@ -88,6 +91,10 @@ export interface ClientRequestStore extends ClientRequestPort {
   /** Permanently closes the store and settles every current or future request as cancelled. */
   readonly shutdown: () => void;
 }
+
+export type FormElicitationOutcome =
+  | FormElicitationResult
+  | { readonly action: "unavailable"; readonly message: string };
 
 export type ActionApprovalOutcome =
   | ActionApprovalResult
@@ -220,10 +227,12 @@ export function createClientRequestStore(
     });
   };
 
-  /** A client that only watches does not count. With nobody left to show a request, it waits for a client. */
+  /** A client that only watches does not count. */
+  const presentingClients = (): readonly string[] =>
+    [...followers.values(), ...away.keys()].filter((clientId) => clientId !== undefined);
+  /** With nobody left to show a request, it waits for a client. */
   const giveUpIfNobodyCanShow = (entry: PendingRequest, message: string): void => {
-    const presenting = [...followers.values(), ...away.keys()].filter((clientId) => clientId !== undefined);
-    if (presenting.every((clientId) => entry.unable.has(clientId))) entry.giveUp(message);
+    if (presentingClients().every((clientId) => entry.unable.has(clientId))) entry.giveUp(message);
   };
   const returned = (clientId: string): void => {
     clearTimeout(away.get(clientId));
@@ -286,11 +295,12 @@ export function createClientRequestStore(
   return Object.freeze({
     ask: Object.freeze({
       elicitForm: (form: FormElicitationRequest, signal?: AbortSignal, origin?: RequestOrigin) =>
-        ask<FormElicitationResult>(
+        ask<FormElicitationOutcome>(
           { kind: "form", form },
           {
             answered: (response) => (response.kind === "form" ? response.result : undefined),
             cancelled: { action: "cancel" },
+            unpresentable: (message) => ({ action: "unavailable", message }),
           },
           signal,
           origin,
@@ -374,6 +384,7 @@ export function createClientRequestStore(
       Object.freeze(answer(requestId, response, clientId)),
     claimSignIn,
     clientCount: () => followers.size,
+    canPresent: () => presentingClients().length > 0,
     completeUrl(source: string, elicitationId: string) {
       const match = list().find(
         (request) =>

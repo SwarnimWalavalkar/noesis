@@ -98,8 +98,8 @@ export interface UnattendedWorkOptions {
   readonly checkMs?: number | undefined;
   readonly records: NoesisWorkspaceStore["operational"]["triggers"];
   readonly limits: () => { readonly maxDollarsPerHour: number; readonly maxTokensPerHour: number };
-  /** The secret that a webhook trigger names, when it is set. */
-  readonly webhookSecret: (name: string) => Promise<string | undefined>;
+  /** The named secret that a webhook trigger names, when it is set. */
+  readonly secret: (name: string) => Promise<string | undefined>;
   /** Keeps the body of a delivery as a file. */
   readonly keepDelivery: (delivery: WebhookDelivery) => Promise<ArtifactFileRef>;
   /** Opens the session a run goes to: the one the trigger keeps under `session`, or a new one. */
@@ -139,6 +139,10 @@ export interface UnattendedWorkOptions {
   readonly tidy: (now: string, triggers: readonly string[]) => Promise<void>;
 }
 
+/** What a command to copy adds so that it reaches this home from any terminal. */
+export const homeOptionFor = (home: string): string =>
+  home === join(homedir(), ".noesis") ? "" : ` --home ${/\s/u.test(home) ? JSON.stringify(home) : home}`;
+
 /**
  * The work no person started: it fires triggers on time, runs turns a few at a time, counts what they
  * spend, and stops all of it on request. A turn is a person's only when the inbox item that started it
@@ -151,8 +155,7 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
   const folder = createTriggerFolder(options.directory);
   // A command to copy has to reach this home from any terminal.
   const home = dirname(options.directory);
-  const homeOption =
-    home === join(homedir(), ".noesis") ? "" : ` --home ${/\s/u.test(home) ? JSON.stringify(home) : home}`;
+  const homeOption = homeOptionFor(home);
   const timestamp = (): string => options.now().toISOString();
 
   let state: UnattendedState = Object.freeze(
@@ -523,9 +526,9 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
     name: string,
   ): Promise<{ readonly secret: string } | { readonly error: string }> => {
     try {
-      const secret = await options.webhookSecret(name);
+      const secret = await options.secret(name);
       return secret === undefined
-        ? { error: `Its secret is not set. \`noesis triggers secret ${name}${homeOption}\` asks for it.` }
+        ? { error: `Its secret is not set. \`noesis secrets set ${name}${homeOption}\` asks for it.` }
         : { secret };
     } catch (cause) {
       return { error: `Its secret cannot be read. ${cause instanceof Error ? cause.message : ""}`.trim() };
@@ -751,7 +754,7 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
     if ("error" in read)
       return failed(
         `The secret ${secretName} is not set or cannot be read.`,
-        `noesis triggers secret ${secretName}${homeOption}`,
+        `noesis secrets set ${secretName}${homeOption}`,
       );
     passed(`The secret ${secretName} is set.`);
     const listener = options.webhooksUrl();

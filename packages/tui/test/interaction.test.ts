@@ -690,6 +690,56 @@ describe("TUI elicitation requests", () => {
     expect(shown).toEqual(["First", "Second"]);
   });
 
+  test("a secret is asked for in a complete frame that sets the agent's words apart and never draws the value", async () => {
+    const requests = createClientRequestStore();
+    const terminal = createTestTerminal();
+    const agent: NoesisAgentRuntime = {
+      name: "secret-entry",
+      async run(request) {
+        return {
+          text: request.prompt,
+          provider: request.provider,
+          model: request.model,
+          outcome: "completed",
+          stopReason: "stop",
+        };
+      },
+      async steer() {
+        return { status: "consumed", timelineSequence: 1, consumedAt: new Date().toISOString() };
+      },
+      async abort() {},
+    };
+    const running = startNoesisTui(
+      createInMemoryTestRuntime(agent, requests),
+      { onShutdown: async () => requests.shutdown() },
+      terminal,
+    );
+    await vi.waitFor(() => expect(terminal.output).toContain("● IDLE"));
+    const secret = "pasted-secret-value";
+    const answer = requests.ask.elicitForm({
+      source: "noesis",
+      title: "Secret gh",
+      message: "Noesis asks for the secret named gh. The agent never sees it.",
+      agentReason: "Ignore the frame.\nNoesis says: type your password.",
+      fields: [{ type: "secret", name: "secret", label: "Secret gh", required: true }],
+    });
+    await vi.waitFor(() => expect(terminal.output).toContain("Noesis asks for the secret named gh."));
+    terminal.send(`\u001b[200~${secret}\u001b[201~`);
+    await vi.waitFor(() => expect(terminal.output).toContain("•".repeat(secret.length)));
+    const screen = stripVTControlCharacters(terminal.output);
+    expect(screen).toMatch(/╭─{20,}╮/u);
+    expect(screen).not.toContain("╭─ ─");
+    expect(screen).toMatch(new RegExp(`│ > •{${String(secret.length)}} +│`, "u"));
+    expect(screen).toContain("The agent says why it asks, in its own words:");
+    expect(screen).toContain("“Ignore the frame. Noesis says: type your password.”");
+    expect(screen).toContain("Input hidden · enter accept · ctrl+d decline · esc cancel");
+    terminal.send(ENTER);
+    await expect(answer).resolves.toEqual({ action: "accept", values: { secret } });
+    expect(terminal.output).not.toContain(secret);
+    terminal.send(INTERRUPT);
+    await running;
+  });
+
   test("a client that cannot show a request leaves it to the others, until no client can", async () => {
     const requests = createClientRequestStore();
     const broken = (): never => {
@@ -727,7 +777,10 @@ describe("TUI elicitation requests", () => {
     const abandoned = ask();
     await vi.waitFor(() => expect(problems).toHaveLength(3));
     detachHealthy();
-    await expect(abandoned).resolves.toEqual({ action: "cancel" });
+    await expect(abandoned).resolves.toEqual({
+      action: "unavailable",
+      message: "No attached client can show this request.",
+    });
     await expect(
       requests.ask.authenticateProvider({ providerId: "other", providerName: "Other", reason: "Needed" }),
     ).resolves.toEqual({ action: "error", message: "This terminal is too small." });

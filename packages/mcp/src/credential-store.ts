@@ -115,6 +115,8 @@ export function createSecureMcpSecretCredentialStore(path: string): McpSecretCre
 }
 export interface SecureCredentialStore<Credential> {
   readonly read: (key: string) => Promise<Credential | undefined>;
+  /** The keys it holds, and nothing of what is kept under them. */
+  readonly keys: () => Promise<readonly string[]>;
   readonly write: (key: string, credential: Credential) => Promise<void>;
   readonly update: (key: string, update: (current: Credential | undefined) => Credential) => Promise<void>;
   readonly delete: (key: string) => Promise<void>;
@@ -231,6 +233,11 @@ export function createSecureCredentialStore<Credential>(
       enqueue(async () => {
         await secureDirectory();
         return await withMcpFileLock(path, async () => (await readAll())[key]);
+      }),
+    keys: () =>
+      enqueue(async () => {
+        await secureDirectory();
+        return await withMcpFileLock(path, async () => Object.keys(await readAll()).sort());
       }),
     write: (key: string, credential: Credential) =>
       enqueue(async () => {

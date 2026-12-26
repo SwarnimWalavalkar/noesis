@@ -3,6 +3,7 @@ import { basename, isAbsolute, join } from "node:path";
 import { frontmatterValue, readFrontmatter } from "@noesis/domain";
 import { REFLECTION_TRIGGER } from "@noesis/workspace";
 import { Cron } from "croner";
+import { SecretNameSchema } from "./secrets.ts";
 import { z } from "zod";
 
 /** The folder of trigger files under the home, made when it is missing. */
@@ -28,11 +29,6 @@ const isTimezone = (timezone: string): boolean => {
 /** How a sender signs what it sends. */
 export const WEBHOOK_SCHEMES = ["github", "slack", "standard"] as const;
 export type WebhookScheme = (typeof WEBHOOK_SCHEMES)[number];
-
-/** The name a trigger file gives its secret. The secret itself is never in the file. */
-export const WebhookSecretNameSchema = z
-  .string()
-  .regex(NAME, "may hold only lowercase letters, digits, - and _, up to 64 of them");
 
 /**
  * Where to look in a delivery, and the values it may have there. A path goes into the JSON body, and one
@@ -81,7 +77,7 @@ const TriggerSettingsSchema = z.discriminatedUnion("source", [
   z.strictObject({
     source: z.literal("webhook"),
     scheme: z.enum(WEBHOOK_SCHEMES),
-    secret: WebhookSecretNameSchema,
+    secret: SecretNameSchema,
     /** A delivery starts a run only when every one of these matches. */
     filter: ConditionsSchema.exactOptional(),
     /** A delivery that matches any of these is dropped. */

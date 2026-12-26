@@ -16,6 +16,7 @@ import {
 import {
   PROTOCOL_VERSION,
   type ActionApprovalResult,
+  type FormElicitationRequest,
   type NoesisClientPort,
   type SessionFrame,
   type SubAgentFrame,
@@ -37,7 +38,7 @@ import { createApplicationHost } from "../src/host.ts";
 import { listenForClients, listenForDevices, serverSocketPath } from "../src/server.ts";
 import { runPrompt } from "../src/run-prompt.ts";
 import { createServerTokens } from "../src/server-tokens.ts";
-import { createWebhookSecrets } from "../src/webhook-secrets.ts";
+import { createSecrets } from "../src/secrets.ts";
 import { listenForWebhooks, MAX_DELIVERY_BYTES } from "../src/webhooks.ts";
 import { researchLoopControlledResponse } from "./support/research-loop-controlled-response.ts";
 
@@ -56,6 +57,9 @@ const DigestResponseSchema = z.object({
       }),
     ),
   }),
+});
+const ReviewerInputSchema = z.object({
+  messages: z.array(z.object({ name: z.string().optional(), content: z.string() })),
 });
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => {
@@ -1211,7 +1215,7 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
     await trigger("other", "scheme: standard", "secret: other", "session: other");
     await trigger("off", "scheme: github", "secret: gh", "enabled: false");
     await trigger("unset", "scheme: github", "secret: unset");
-    const secrets = createWebhookSecrets(home);
+    const secrets = createSecrets(home);
     await secrets.save("gh", "github-secret-value");
     await secrets.save("chat", "slack-secret-value");
     await secrets.save("other", `whsec_${Buffer.from("standard-secret-value").toString("base64")}`);
@@ -1298,7 +1302,7 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
     });
     expect((await summary("chat"))?.refused).toMatchObject({ reason: "timestamp", count: 1 });
     expect(await summary("unset")).toMatchObject({
-      error: expect.stringContaining("noesis triggers secret unset"),
+      error: expect.stringContaining("noesis secrets set unset"),
       webhook: { secretIsSet: false },
     });
 
@@ -1385,6 +1389,123 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
     expect(stored[0]?.includes("trigger:pr@d-1")).toBe(true);
     for (const secret of ["github-secret-value", "slack-secret-value", "standard-secret-value"])
       expect(stored.some((bytes) => bytes.includes(secret))).toBe(false);
+  }, 60_000);
+
+  test("the agent asks the user for a secret in a masked input whose value it never sees, and never from a trigger's turn", async () => {
+    const value = "typed-into-the-form";
+    const reason = "The pr trigger checks GitHub's signature with it.";
+    const source = `const saved = await tools.secrets.request({ name: "gh", reason: ${JSON.stringify(reason)} });
+      return { saved, listed: await tools.secrets.list({}) };`;
+    const reviewed: string[] = [];
+    const { home, host, logged, listen, connect } = await startServer(
+      async ({ context }) =>
+        context.messages.at(-1)?.role === "toolResult"
+          ? "Done."
+          : controlledToolCallResponse("execute", { source }, randomUUID()),
+      {
+        review: ({ lastUserText }) => {
+          reviewed.push(lastUserText);
+          return JSON.stringify({ verdict: "allow", reason: "Ordinary work." });
+        },
+      },
+    );
+    await listen();
+    const { port } = await connect();
+    const forms: FormElicitationRequest[] = [];
+    port.followRequests((pending) => {
+      for (const request of pending)
+        if (request.kind === "form" && !forms.includes(request.form)) {
+          forms.push(request.form);
+          void port.answerRequest(
+            request.requestId,
+            { kind: "form", result: { action: "accept", values: { secret: value } } },
+            "test-client",
+          );
+        }
+    }, "test-client");
+    await writeFile(
+      join(home, "triggers", "pr.md"),
+      "---\nsource: webhook\nscheme: github\nsecret: gh\n---\nLook at the event.\n",
+    );
+    await writeFile(
+      join(home, "triggers", "ask.md"),
+      '---\nsource: cron\nschedule: "0 0 1 1 *"\n---\nAsk for the secret gh.\n',
+    );
+    const hooks = await listenForWebhooks(
+      host.webhooks,
+      { host: "127.0.0.1", address: "127.0.0.1", port: 0 },
+      (line) => logged.push(line),
+    );
+    cleanups.push(hooks.close);
+    const deliver = async () => {
+      const body = JSON.stringify({ action: "opened" });
+      const signature = createHmac("sha256", value).update(body).digest("hex");
+      const response = await fetch(`${hooks.url}/hooks/pr`, {
+        method: "POST",
+        body,
+        headers: {
+          "x-github-event": "pull_request",
+          "x-github-delivery": randomUUID(),
+          "x-hub-signature-256": `sha256=${signature}`,
+        },
+      });
+      return await response.text();
+    };
+    expect(await deliver()).toBe("Not found");
+
+    const { trailId } = await port.startTrail({ title: "Secret" });
+    const turn = follow(port, trailId);
+    await port.interact(trailId, { type: "submit", text: "Set up the secret of my GitHub trigger." });
+    await turn.settled();
+    expect(forms).toEqual([
+      {
+        source: "noesis",
+        title: "Secret gh",
+        message: expect.stringContaining("The trigger file pr.md uses it"),
+        agentReason: reason,
+        fields: [{ name: "secret", label: "Secret gh", type: "secret", required: true }],
+      },
+    ]);
+    expect(await createSecrets(home).read("gh")).toBe(value);
+    const { workspace } = host.debug;
+    const asked = (await workspace.operational.toolCalls.listForSession(trailId)).filter(
+      ({ toolName }) => toolName === "secrets.request",
+    );
+    expect(asked).toMatchObject([{ status: "completed" }]);
+    expect(JSON.stringify(asked)).toContain('"saved":true');
+    const listed = (await workspace.operational.toolCalls.listForSession(trailId)).filter(
+      ({ toolName }) => toolName === "secrets.list",
+    );
+    expect(JSON.stringify(listed)).toContain('{"name":"gh","set":true,"usedBy":["pr"]}');
+    // The reviewer of the code learns from the catalog what the tool it names does.
+    const { messages } = ReviewerInputSchema.parse(JSON.parse(reviewed[0] ?? "null"));
+    const reviewerSaw = (name: string) => messages.find((message) => message.name === name)?.content;
+    expect(reviewerSaw("action")).toContain('"tool":"execute"');
+    expect(JSON.parse(reviewerSaw("tool_descriptions")?.split("\n")[0] ?? "null")).toMatchObject({
+      tool: "secrets.request",
+      from: "noesis",
+      description: expect.stringContaining("the agent never receives it"),
+    });
+    // The server takes the trigger's deliveries from now on, without a restart.
+    expect(await deliver()).toBe("accepted");
+
+    // A turn that its trigger started has nobody to answer, so it is refused at once.
+    await port.runTrigger("ask");
+    await vi.waitFor(
+      async () => expect((await port.listTriggerRuns("ask"))[0]).toMatchObject({ state: "completed" }),
+      { timeout: 10_000 },
+    );
+    const [run] = await port.listTriggerRuns("ask");
+    const refused = (await workspace.operational.toolCalls.listForSession(run?.sessionId ?? "")).filter(
+      ({ toolName }) => toolName === "secrets.request",
+    );
+    expect(refused).toMatchObject([{ status: "failed" }]);
+    expect(JSON.stringify(refused)).toContain("noesis secrets set gh");
+    expect(forms).toHaveLength(1);
+
+    const stored = [await readFile(workspace.paths.database), Buffer.from(logged.join("\n"))];
+    stored.push(await readFile(`${workspace.paths.database}-wal`).catch(() => Buffer.alloc(0)));
+    expect(stored.some((bytes) => bytes.includes(value))).toBe(false);
   }, 60_000);
 
   test("the user never waits behind deliveries, which run two at a time, oldest first, while their trigger is on", async () => {
