@@ -41,7 +41,7 @@ import type {
   TrailSummary,
 } from "./sessions.ts";
 import type { SignInFrame, SignInTarget } from "./sign-in.ts";
-import type { TriggerSummary, UnattendedState } from "./triggers.ts";
+import type { RunTriggerResult, TriggerSummary, UnattendedState } from "./triggers.ts";
 
 /** The members that send frames until stopped. Every other member besides the handshake is a request. */
 export type ClientPortStream =
@@ -184,6 +184,13 @@ export interface NoesisClientPort {
   readonly listTriggers: () => Promise<readonly TriggerSummary[]>;
   /** Writes `enabled` in the trigger's file. */
   readonly setTriggerEnabled: (name: string, enabled: boolean) => Promise<void>;
+  /**
+   * Starts one run now, also when the trigger is off. It is refused while triggers are paused and
+   * while the trigger's last run still goes.
+   */
+  readonly runTrigger: (name: string) => Promise<RunTriggerResult>;
+  /** Marks how the trigger's runs ended as read. A message or a waiting action of theirs stays. */
+  readonly markTriggerRead: (name: string) => Promise<void>;
   /** Stops every running turn that nobody started by hand, drops the queued ones, and starts no more. */
   readonly pauseUnattended: () => Promise<void>;
   /** Lets triggers fire again. What was due in between is not made up for. */

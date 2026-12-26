@@ -162,11 +162,15 @@ function isWithin(root: string, path: string): boolean {
     (displacement !== ".." && !displacement.startsWith(`..${sep}`) && !isAbsolute(displacement))
   );
 }
-/** `others` are canonical directories outside the project that the tools may use as well. */
+/**
+ * `project` and `others` are canonical directories, the others being outside the project and open to
+ * the tools as well. A path that names one of them through a link above it, such as `/tmp` on macOS,
+ * counts as inside.
+ */
 function projectPath(project: string, path: string, others: readonly string[] = []): string {
   const requested = resolvedPath(project, path);
-  const root = [project, ...others].find((candidate) => isWithin(candidate, requested));
-  if (root === undefined) throw new Error(`Path is outside the active project: ${path}`);
+  const roots = [project, ...others];
+  const root = roots.find((candidate) => isWithin(candidate, requested));
   let existing = requested;
   while (true) {
     try {
@@ -187,7 +191,10 @@ function projectPath(project: string, path: string, others: readonly string[] = 
     throw new Error(`Path contains an unresolved symbolic link: ${path}`);
   }
   const canonical = resolve(canonicalAncestor, relative(existing, requested));
-  if (!isWithin(root, canonical))
+  if (root === undefined && !roots.some((candidate) => isWithin(candidate, canonical)))
+    throw new Error(`Path is outside the active project: ${path}`);
+  // A link in the project stays in the project, so a repository cannot lead a write to another root.
+  if (root !== undefined && !isWithin(root, canonical))
     throw new Error(`Path escapes the active project through a symbolic link: ${path}`);
   return canonical;
 }

@@ -216,6 +216,8 @@ export function parseTriggerFile(path: string, text: string): TriggerFile {
     return invalid("The file name may hold only lowercase letters, digits, - and _, up to 64 of them");
   const document = readFrontmatter(text);
   if (!document.ok) return invalid(document.error);
+  if (document.repeated !== undefined)
+    return invalid(`${document.repeated}: it is there twice, so keep only one of the lines`);
   for (const field of document.fields.keys())
     if (RESERVED.test(field)) return invalid(`${field}: this name cannot be used`);
   const parsed = TriggerSettingsSchema.safeParse(settingsOf(document.fields));
@@ -268,11 +270,15 @@ export function createTriggerFolder(directory: string) {
     known = next;
     return Array.from(next.values(), ({ file }) => file);
   };
-  /** Writes `enabled` in the file and leaves every other byte as it is. */
-  const setEnabled = async (name: string, enabled: boolean): Promise<void> => {
+  const readOne = async (name: string): Promise<Extract<TriggerFile, { readonly ok: true }>> => {
     const trigger = (await read()).find((candidate) => candidate.name === name);
     if (!trigger) throw new Error(`There is no trigger ${name}.`);
     if (!trigger.ok) throw new Error(`${trigger.path} has an error: ${trigger.error}.`);
+    return trigger;
+  };
+  /** Writes `enabled` in the file and leaves every other byte as it is. */
+  const setEnabled = async (name: string, enabled: boolean): Promise<void> => {
+    const trigger = await readOne(name);
     const text = await readFile(trigger.path, "utf8");
     const close = text.search(/\r?\n---\r?\n/u);
     const head = text.slice(0, close);
@@ -286,6 +292,8 @@ export function createTriggerFolder(directory: string) {
   };
   return Object.freeze({
     read,
+    /** Throws when there is no such file, and when it has an error. */
+    readOne,
     setEnabled,
   });
 }

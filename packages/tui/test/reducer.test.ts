@@ -504,6 +504,7 @@ describe("Noesis TUI reducer", () => {
           intentId: "intent-active",
           turnId: "turn-active",
           text: "active",
+          startedAt: "2026-07-31T10:00:00.000Z",
         },
         queuedInputs: [
           { queueId: "q1", text: "first\nmessage", createdAt: "2026-07-31T10:00:00.000Z" },

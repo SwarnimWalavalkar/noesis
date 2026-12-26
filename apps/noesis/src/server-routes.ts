@@ -217,6 +217,8 @@ export function createServerRoutes(port: NoesisClientPort) {
     ),
     listTriggers: request(port.listTriggers, none),
     setTriggerEnabled: request(port.setTriggerEnabled, z.tuple([id, z.boolean()])),
+    runTrigger: request(port.runTrigger, oneId),
+    markTriggerRead: request(port.markTriggerRead, oneId),
     pauseUnattended: request(port.pauseUnattended, none),
     resumeUnattended: request(port.resumeUnattended, none),
     followUnattended: stream(port.followUnattended, none),

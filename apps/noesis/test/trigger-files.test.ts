@@ -76,3 +76,11 @@ test("a schedule keeps its local time across a change to summer time, and never 
     "0 0 1 * *",
   ]);
 });
+
+test("a setting that is there twice is an error, because only one of the two can be meant", () => {
+  const file = '---\nsource: cron\nschedule: "* * * * *"\nenabled: false\nenabled: true\n---\nGo.';
+  expect(parseTriggerFile("/triggers/twice.md", file)).toMatchObject({
+    ok: false,
+    error: expect.stringContaining("enabled: it is there twice"),
+  });
+});

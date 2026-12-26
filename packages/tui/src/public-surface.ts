@@ -11,6 +11,7 @@ export * from "./rendering.ts";
 export * from "./route-picker.ts";
 export * from "./runtime-event-surface.ts";
 export * from "./safe-editor.ts";
+export type { TuiServer } from "./server-link.ts";
 export * from "./session-picker.ts";
 export * from "./state.ts";
 export { describeTrigger } from "./triggers.ts";

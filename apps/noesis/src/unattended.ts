@@ -1,5 +1,6 @@
 import type { AgentUsage } from "@noesis/agent-types";
-import { basename } from "node:path";
+import { homedir } from "node:os";
+import { basename, dirname, join } from "node:path";
 import { type ArtifactFileRef, createConditionalObject } from "@noesis/domain";
 import type {
   InteractionSnapshot,
@@ -27,12 +28,16 @@ const LATE_MS = 60_000;
 const HOUR_MS = 60 * 60_000;
 const DAY_MS = 24 * HOUR_MS;
 const PREVIEW_CHARACTERS = 300;
+const PROMPT_PREVIEW_CHARACTERS = 600;
 /** How many deliveries of one webhook may wait. The sender tries again later with the rest. */
 const MAX_WAITING_DELIVERIES = 100;
 /** What a turn says to say nothing. The prompt of every triggered turn names it. */
 export const SILENT = "[silent]";
 const STOPPED = "Noesis stopped during this run.";
 const PAUSED = "Triggers were paused.";
+const SESSION_PAUSED = "Messages you queued in its session are paused.";
+/** Follows the prompt of a webhook's trigger when a person starts it, because no event came with it. */
+const NO_DELIVERY = "The user started this run by hand, so no webhook delivery came with it.";
 
 /** Names one due time or delivery of one trigger, so the inbox takes it only once. */
 const itemId = (trigger: string, event: string): string => `trigger:${trigger}@${event}`;
@@ -111,6 +116,10 @@ export interface UnattendedWorkOptions {
 export async function createUnattendedWork(options: UnattendedWorkOptions) {
   const { records } = options;
   const folder = createTriggerFolder(options.directory);
+  // A command to copy has to reach this home from any terminal.
+  const home = dirname(options.directory);
+  const homeOption =
+    home === join(homedir(), ".noesis") ? "" : ` --home ${/\s/u.test(home) ? JSON.stringify(home) : home}`;
   const timestamp = (): string => options.now().toISOString();
 
   let state: UnattendedState = Object.freeze(
@@ -166,6 +175,11 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
         .addOptional(settings.project === undefined ? undefined : { project: settings.project })
         .finish(),
     );
+  /** The user paused messages of their own there, so what is queued behind them would not start. */
+  const waitsForUser = async (sessionId: string): Promise<boolean> => {
+    const { phase, queuePaused, pending } = await options.inspect(sessionId);
+    return phase === "idle" && queuePaused && pending.length > 0;
+  };
   /** A trigger that cannot start says so once, and not again every time. */
   const recordFailedStart = async (
     name: string,
@@ -206,9 +220,7 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
       if (await stillGoing(name, run?.fired?.sessionId))
         return await skip("The previous run was still going.");
       const sessionId = await openSession(name, settings);
-      const { phase, queuePaused, pending } = await options.inspect(sessionId);
-      if (phase === "idle" && queuePaused && pending.length > 0)
-        return await skip("Messages you queued in its session are paused.");
+      if (await waitsForUser(sessionId)) return await skip(SESSION_PAUSED);
       const intentId = itemId(name, scheduledAt);
       await options.queue.dispatch(sessionId, { type: "enqueue", intentId, text: prompt }, {}, "trigger");
       await records.recordFire({ name, scheduledAt, intentId, sessionId, firedAt: timestamp() });
@@ -439,7 +451,7 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
     try {
       const secret = await options.webhookSecret(name);
       return secret === undefined
-        ? { error: `Its secret is not set. \`noesis triggers secret ${name}\` asks for it.` }
+        ? { error: `Its secret is not set. \`noesis triggers secret ${name}${homeOption}\` asks for it.` }
         : { secret };
     } catch (cause) {
       return { error: `Its secret cannot be read. ${cause instanceof Error ? cause.message : ""}`.trim() };
@@ -480,7 +492,11 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
     const skipped = run?.skipped;
     return Object.freeze(
       createConditionalObject({ name, path, enabled: settings?.enabled ?? false })
-        .addOptional(trigger.ok ? undefined : { error: trigger.error })
+        .addOptional(
+          trigger.ok
+            ? { prompt: trigger.prompt.slice(0, PROMPT_PREVIEW_CHARACTERS) }
+            : { error: trigger.error },
+        )
         .addOptional(settings && (await describeStart(name, settings)))
         .addOptional(settings && settings.session !== "fresh" ? { session: settings.session } : undefined)
         .addOptional(settings?.project === undefined ? undefined : { project: settings.project })
@@ -506,10 +522,59 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
     );
   };
 
-  /** Who looks at the triggers sees why one could not start, so that is read. */
   const listTriggers: NoesisClientPort["listTriggers"] = async () => {
-    if (await records.clearUnread({})) await refreshUnread();
-    return await describeTriggers();
+    const triggers = await describeTriggers();
+    // Nobody can open a trigger that is gone to read why it did not start.
+    const lost = new Set(
+      state.unread.flatMap(({ sessionId, trigger }) =>
+        sessionId === undefined && trigger !== undefined && !triggers.some(({ name }) => name === trigger)
+          ? [trigger]
+          : [],
+      ),
+    );
+    for (const trigger of lost) await records.clearUnread({ trigger });
+    if (lost.size > 0) await refreshUnread();
+    return triggers;
+  };
+
+  const markTriggerRead: NoesisClientPort["markTriggerRead"] = async (name) => {
+    const ended = state.unread.filter(
+      ({ trigger, outcome }) => trigger === name && (outcome === "completed" || outcome === "failed"),
+    );
+    for (const { sessionId } of ended)
+      await records.clearUnread(
+        createConditionalObject({ trigger: name })
+          .addOptional(sessionId === undefined ? undefined : { sessionId })
+          .finish(),
+      );
+    if (ended.length > 0) await refreshUnread();
+  };
+
+  /**
+   * Runs a trigger's work now, also when its file is off or gone, and returns its session. A trial
+   * is not recorded as a run of the trigger.
+   */
+  const runNow = async (request: {
+    readonly name: string;
+    readonly prompt: string;
+    readonly trial: boolean;
+    readonly openSession: () => Promise<string>;
+  }): Promise<string> => {
+    const { name, prompt, trial } = request;
+    let sessionId = "";
+    await serialize(async () => {
+      if (state.paused) throw new Error(`Triggers are paused. ${state.paused.reason}`);
+      const run = (await records.listRuns()).find((candidate) => candidate.name === name);
+      if (await stillGoing(name, run?.fired?.sessionId)) throw new Error("The previous run is still going.");
+      sessionId = await request.openSession();
+      if (await waitsForUser(sessionId)) throw new Error(SESSION_PAUSED);
+      const scheduledAt = timestamp();
+      const intentId = runNowItemId(name, scheduledAt);
+      await options.queue.dispatch(sessionId, { type: "enqueue", intentId, text: prompt }, {}, "trigger");
+      if (!trial) await records.recordFire({ name, scheduledAt, intentId, sessionId, firedAt: scheduledAt });
+      await startQueued();
+    });
+    return sessionId;
   };
 
   const webhooks = Object.freeze<WebhookReceiver>({
@@ -566,6 +631,7 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
     port: Object.freeze({
       listTriggers,
       setTriggerEnabled: folder.setEnabled,
+      markTriggerRead,
       pauseUnattended: async () => await pause("You paused it."),
       resumeUnattended: resume,
       followUnattended: (listener) => {
@@ -647,32 +713,16 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
       );
       await refreshUnread();
     },
-    /**
-     * Runs a trigger's work now, also when its file is off or gone, and returns its session. A trial
-     * is not recorded as a run of the trigger.
-     */
-    runNow: async (request: {
-      readonly name: string;
-      readonly prompt: string;
-      readonly trial: boolean;
-      readonly openSession: () => Promise<string>;
-    }): Promise<string> => {
-      const { name, prompt, trial } = request;
-      let sessionId = "";
-      await serialize(async () => {
-        if (state.paused) throw new Error(`Triggers are paused. ${state.paused.reason}`);
-        const run = (await records.listRuns()).find((candidate) => candidate.name === name);
-        if (await stillGoing(name, run?.fired?.sessionId))
-          throw new Error("The previous run is still going.");
-        sessionId = await request.openSession();
-        const scheduledAt = timestamp();
-        const intentId = runNowItemId(name, scheduledAt);
-        await options.queue.dispatch(sessionId, { type: "enqueue", intentId, text: prompt }, {}, "trigger");
-        if (!trial)
-          await records.recordFire({ name, scheduledAt, intentId, sessionId, firedAt: scheduledAt });
-        await startQueued();
+    runNow,
+    /** Runs a trigger now, as its file says it. */
+    runTrigger: async (name: string): Promise<string> => {
+      const { settings, prompt } = await folder.readOne(name);
+      return await runNow({
+        name,
+        prompt: settings.source === "webhook" ? `${prompt}\n\n${NO_DELIVERY}` : prompt,
+        trial: false,
+        openSession: async () => await openSession(name, settings),
       });
-      return sessionId;
     },
     /** An action of the session's work was flagged. Who does not look at the session learns it now. */
     actionFlagged: async (

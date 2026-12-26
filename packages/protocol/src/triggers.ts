@@ -10,6 +10,8 @@ export interface TriggerSummary {
    */
   readonly error?: string;
   readonly enabled: boolean;
+  /** The start of its prompt. */
+  readonly prompt?: string;
   /** When it fires, as the file says it and in words. Missing when something else than time starts it. */
   readonly schedule?: { readonly expression: string; readonly timezone: string; readonly words: string };
   /** What starts it, when that is a webhook. */
@@ -39,12 +41,17 @@ export interface TriggerSummary {
   readonly skipped?: { readonly at: string; readonly reason: string };
 }
 
+/** A run of the built-in reflection does not start when there is nothing for it to read. */
+export type RunTriggerResult =
+  | { readonly status: "started"; readonly sessionId: string }
+  | { readonly status: "nothing_new" };
+
 /**
  * What a session has for a user who was not looking: how work that no person started ended, an action
  * of it that needs their decision, or a message that another session sent to it.
  */
 export interface UnreadResult {
-  /** Missing when a trigger could not even open its session. Listing the triggers marks that as read. */
+  /** Missing when a trigger could not even open its session. */
   readonly sessionId?: string;
   readonly sessionTitle?: string;
   /** The trigger behind it. Missing when the work goes back to another agent's message only. */

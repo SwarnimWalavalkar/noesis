@@ -6454,6 +6454,10 @@ export async function createApplicationRuntimeComposition(
     });
     return { status: "started", sessionId, turns };
   };
+  const runTrigger: NoesisClientPort["runTrigger"] = async (name) =>
+    name === REFLECTION_TRIGGER
+      ? await reflect()
+      : { status: "started", sessionId: await unattendedWork.runTrigger(name) };
   const compareReflection: NoesisClientPort["compareReflection"] = async (sessionId) => {
     const trail = await loadTrail(sessionId);
     const session = await workspace.operational.sessions.get(sessionId);
@@ -7341,6 +7345,7 @@ export async function createApplicationRuntimeComposition(
   if (options.triggers?.fire !== false) await unattendedWork.start();
   return Object.freeze({
     ...unattendedWork.port,
+    runTrigger,
     webhooks: unattendedWork.webhooks,
     handshake: Object.freeze({
       protocolVersion: PROTOCOL_VERSION,

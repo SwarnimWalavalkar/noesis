@@ -111,6 +111,10 @@ Capability updated · Verify research against primary sources
 
 Routine reflection does not interrupt the conversation. Credential export, recovery or audit control, and irreversible external actions without foreground user intent require an explicit decision through protected code.
 
+## When the server goes away
+
+A terminal says at once in its status line that its Noesis server is gone, and what happens next. If the server crashed, the terminal starts it again by itself. If it was told to stop, it stays stopped until the user sends a message, which starts it again. A message sent in between waits for the server and runs once. A terminal that uses a server on another device cannot start it, so it waits and says so.
+
 ## Action review
 
 Noesis acts without asking for most things. Before it changes a file, runs a command, or reaches the network, a second, smaller model reads that action and lets it run or flags it. Reading does not need a review.
@@ -127,11 +131,11 @@ Noesis can act on a schedule, or when another service such as GitHub or Slack se
 
 A triggered turn is an ordinary turn. It has the same permissions and the same action review, with the file's prompt as the instruction. The reviewer is told that this prompt comes from a file, which the agent may have written, and not from the user. An action that needs the user waits until they come back. Turns the user starts never wait for triggered ones.
 
-The result stays in the session of the run. Open clients show one line when a run has something to say, fails, or needs approval, and the list of sessions marks results nobody has read. A message that a run sends to another conversation appears there at once, marked as unread, and starts no turn. A run with nothing worth telling says nothing. The transcript marks a turn that a trigger started.
+The result stays in the session of the run. Open clients show one line when a run has something to say, fails, or needs approval, and the list of sessions marks results nobody has read. A result is news and looks like news. Only a run that failed, an action that waits for the user, and a pause look like a warning. A message that a run sends to another conversation appears there at once, marked as unread, and starts no turn. A run with nothing worth telling says nothing. The transcript marks a turn that a trigger started.
 
 An event from a webhook is something others wrote. The agent sees it as data next to the prompt, and the reviewer never sees it. Only signed events count, and the user enters the secret for that in a command, never in the conversation or in the file. A run whose own action causes a new event would start itself again. The file says which events to ignore, and the spending limit is only the last stop.
 
-The user can always see what is scheduled or waits for events, when it runs next, what is missing for it, and how it last went. One command stops all of it, also what is running now, until the user lets it go on. Every client shows that it is stopped. The same happens when this work spends more than its hourly limit. Runs that were missed are not made up for, except a missed reflection.
+The user can always see what is scheduled or waits for events, when it runs next, what is missing for it, and how it last went. `/triggers` shows all of it in one panel, says how to fix a trigger that cannot run, and marks the ones with new results. Selecting a trigger there shows its result and marks it as read. The others stay unread. From the same panel the user runs a trigger now, turns it on or off, opens its session, or pauses everything. One command stops all of it, also what is running now, until the user lets it go on. Every client shows that it is stopped. The same happens when this work spends more than its hourly limit. Runs that were missed are not made up for, except a missed reflection.
 
 The same limits and the same stop hold for everything a person did not start: a triggered turn, the agents it uses, and a turn that another session's message woke. `noesis --continue` and the list of sessions show the sessions the user started. Those of triggers are in a list of their own. A run that had nothing to say is removed after a week.
 

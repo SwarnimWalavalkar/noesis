@@ -34,7 +34,13 @@ const state = (turnId?: string): TurnInteractionEvent => {
         : {
             ...idle,
             phase: "running",
-            active: { intentId: `intent:${turnId}`, turnId, text: "hello", mode: "turn" },
+            active: {
+              intentId: `intent:${turnId}`,
+              turnId,
+              startedAt: "2026-03-02T08:00:00.000Z",
+              text: "hello",
+              mode: "turn",
+            },
           },
   };
 };

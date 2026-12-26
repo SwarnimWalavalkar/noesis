@@ -121,7 +121,7 @@ Check my open pull requests with `gh`. Start your answer with the ones whose che
 - `project` is the absolute directory the turn works in. Without it, that is the home's own workspace.
 - `enabled: false` turns the trigger off and keeps the file. Runs that wait are taken back, also when the file is deleted.
 
-No other settings exist for `cron`. Read the file again after a change only if you doubt it. The user sees every trigger, its next run, and errors in its file with `/triggers`.
+No other settings exist for `cron`. Write each setting once. A file with the same setting twice is an error and does not run. Read the file again after a change only if you doubt it. The user sees every trigger, its next run, its last result, and errors in its file with `/triggers`, and can run one there at once to try it.
 
 Write the prompt for someone who knows nothing about this conversation, because a fresh session has none of it:
 
