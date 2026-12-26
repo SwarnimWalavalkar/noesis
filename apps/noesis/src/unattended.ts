@@ -31,8 +31,6 @@ import {
 } from "./trigger-files.ts";
 import { sendTestDelivery, type WebhookDelivery, webhookPath, type WebhookReceiver } from "./webhooks.ts";
 
-/** How many turns may run that no person started. A turn a person started never waits for them. */
-const MAX_RUNNING = 2;
 const CHECK_MS = 1_000;
 /** A due time noticed later than this passed while the computer slept, so it counts as missed. */
 const LATE_MS = 60_000;
@@ -101,6 +99,11 @@ export interface UnattendedWorkOptions {
   readonly directory: string;
   readonly now: () => Date;
   readonly checkMs?: number | undefined;
+  /**
+   * How many turns may run that no person started, as configured now. A turn a person started never
+   * waits for them. It is read each time a place is counted, and a lower limit stops no run.
+   */
+  readonly maxConcurrent: () => number;
   readonly records: NoesisWorkspaceStore["operational"]["triggers"];
   /**
    * The named secret that a webhook trigger names, when it is set. For a request whose sender is not
@@ -360,7 +363,9 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
   /** How many more turns may start. One that waits for a person leaves its place to others. */
   const freePlaces = async (): Promise<number> => {
     const waiting = await options.waiting();
-    return MAX_RUNNING - Array.from(running).filter((sessionId) => !waiting.has(sessionId)).length;
+    return (
+      options.maxConcurrent() - Array.from(running).filter((sessionId) => !waiting.has(sessionId)).length
+    );
   };
   /** Nothing is awaited after the count, so two sessions never take the same place. */
   const enter = async (sessionId: string): Promise<boolean> => {
@@ -929,6 +934,7 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
       const { dollars, unpricedTokens } = await records.getSpend(hourAgo());
       return createConditionalObject({
         queued: (await records.listOpenItems()).filter(({ status }) => status === "pending").length,
+        maxConcurrent: options.maxConcurrent(),
         spending: { dollars, tokens: unpricedTokens },
       })
         .addOptional(state.paused && { paused: state.paused })

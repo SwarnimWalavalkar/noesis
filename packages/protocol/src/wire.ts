@@ -96,6 +96,8 @@ export interface ServerState {
   readonly agentTasks?: number;
   /** Runs of triggers that wait for their turn. */
   readonly queued: number;
+  /** How many such runs may work at the same time. A server that is older does not say. */
+  readonly maxConcurrent?: number;
   readonly paused?: { readonly reason: string; readonly at: string };
   /** What work that nobody started by hand spent in the last hour. */
   readonly spending: {

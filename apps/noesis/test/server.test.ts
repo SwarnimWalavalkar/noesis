@@ -75,6 +75,8 @@ async function startServer(
     readonly review?: (prompt: ControlledPiPrompt) => string;
     readonly triggers?: { readonly now: () => Date; readonly checkMs: number };
     readonly reflection?: "per-turn";
+    /** `unattended.maxConcurrent` of the configuration. */
+    readonly maxConcurrent?: number;
   } = {},
 ) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "noesis-srv-")));
@@ -97,9 +99,13 @@ async function startServer(
   );
   const startHost = async () => {
     const config = await resolveNoesisConfig({ home, env: {}, cli: route });
-    const { reflection: mode = config.reflection.mode, ...hostOptions } = options;
+    const {
+      reflection: mode = config.reflection.mode,
+      maxConcurrent = config.unattended.maxConcurrent,
+      ...hostOptions
+    } = options;
     const started = await createApplicationHost(
-      { ...config, reflection: { ...config.reflection, mode } },
+      { ...config, reflection: { ...config.reflection, mode }, unattended: { maxConcurrent } },
       { ...hostOptions, services: { ...services, models: controlled.models } },
     );
     cleanups.push(started.shutdown);
@@ -1527,7 +1533,7 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
     expect(stored.some((bytes) => bytes.includes(value))).toBe(false);
   }, 60_000);
 
-  test("the user never waits behind deliveries, which run two at a time, oldest first, while their trigger is on", async () => {
+  test("the user never waits behind deliveries, which run as many at a time as configured, oldest first, while their trigger is on", async () => {
     const started: string[] = [];
     const ends = new Map<string, () => void>();
     const { home, host } = await startServer(
@@ -1537,7 +1543,7 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
         if (id !== undefined) await new Promise<void>((resolve) => ends.set(id, resolve));
         return "[silent]";
       },
-      { triggers: { checkMs: 5, now: () => new Date() } },
+      { triggers: { checkMs: 5, now: () => new Date() }, maxConcurrent: 2 },
     );
     const trigger = async (name: string, enabled = true) =>
       await writeFile(

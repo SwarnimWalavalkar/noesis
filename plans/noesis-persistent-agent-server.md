@@ -168,7 +168,7 @@ We do not adopt `@earendil-works/pi-server` as the server. It is experimental an
 - the prompt text
 - a status and, once a turn has taken it, the turn id
 
-The server stores the item before it acknowledges. Each session runs one turn at a time, and sessions run in parallel. A turn the user is waiting on starts ahead of unattended turns: in each session, items from a client are taken first, whenever they came. An item that no client sent needs one of the two places for unattended work. The place is given back after each turn, and the item that waits longest in any session gets it next. `/steer` without text and taking a message back see only what a client sent.
+The server stores the item before it acknowledges. Each session runs one turn at a time, and sessions run in parallel. A turn the user is waiting on starts ahead of unattended turns: in each session, items from a client are taken first, whenever they came. An item that no client sent needs one of the places for unattended work. There were two at first. Since 2026-12-25 the number is the setting `unattended.maxConcurrent`, 10 by default, read each time a place is counted, so a change applies without a restart and a lower number stops no run. The place is given back after each turn, and the item that waits longest in any session gets it next. `/steer` without text and taking a message back see only what a client sent.
 
 ### 5. Triggers
 

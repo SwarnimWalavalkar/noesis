@@ -37,6 +37,8 @@ const FOREGROUND_ROUTE_TIMING =
 const NEXT_TURN = "Applies from the next turn.";
 const NEXT_LAUNCH = "Applies when Noesis next starts.";
 const NEXT_ACTION = "Applies from the next action.";
+const NEXT_PLACE =
+  "Applies at once, from the next run that starts. A lower limit stops no run that already works.";
 const NEXT_SERVER = "Applies when the server next starts, after `noesis server restart`.";
 const NEXT_SESSION_TITLE =
   "Applies to the next session's first message; existing titles stay. session.update renames the current session.";
@@ -161,6 +163,12 @@ const SETTINGS = Object.freeze([
     appliesWhen: NEXT_ACTION,
   },
   {
+    key: "unattended.maxConcurrent",
+    description:
+      "How many turns that no person started, such as runs of triggers, may run at the same time. The others wait for a place. A turn the user starts never waits for them. A whole number from 1 to 100. Default 10.",
+    appliesWhen: NEXT_PLACE,
+  },
+  {
     key: "server.listen",
     description:
       "HOST:PORT on which the server also serves the user's other devices, such as this computer's Tailscale address. null serves this computer only.",
@@ -208,6 +216,7 @@ const effective = (config: ResolvedNoesisConfig) => ({
     model: config.review.model ?? null,
     thinkingLevel: config.review.thinkingLevel,
   },
+  unattended: { maxConcurrent: config.unattended.maxConcurrent },
   server: { listen: config.server.listen ?? null },
   webhooks: { listen: config.webhooks.listen ?? null },
 });
@@ -382,6 +391,7 @@ const EffectiveSchema = z.strictObject({
     model: z.string().nullable(),
     thinkingLevel: ThinkingLevelSchema,
   }),
+  unattended: z.strictObject({ maxConcurrent: z.number() }),
   server: z.strictObject({ listen: z.string().nullable() }),
   webhooks: z.strictObject({ listen: z.string().nullable() }),
 });
@@ -402,6 +412,7 @@ const AppliesWhenSchema = z.strictObject({
   titles: z.string(),
   reflection: z.string(),
   review: z.string(),
+  unattended: z.string(),
   server: z.string(),
   webhooks: z.string(),
 });
@@ -556,7 +567,7 @@ export function createConfigurationTools(port: ConfigurationPort, session: Route
       name: "config.update",
       label: "Update Noesis configuration",
       description:
-        "Change Noesis's configuration with one partial patch of agent, agents, context, titles, reflection, review, server, and webhooks fields. null clears a field so its default applies; for agents it inherits the foreground route, for the provider and model of titles and review it uses the session's own, and for reflection the foreground route. A change to review always asks the user. Provider and model IDs are checked against providers.list. Returns the previous and new effective values, fields still overridden by command-line or environment settings, and provider sign-in status for routes that need it.",
+        "Change Noesis's configuration with one partial patch of agent, agents, context, titles, reflection, review, unattended, server, and webhooks fields. null clears a field so its default applies; for agents it inherits the foreground route, for the provider and model of titles and review it uses the session's own, and for reflection the foreground route. A change to review always asks the user. Provider and model IDs are checked against providers.list. Returns the previous and new effective values, fields still overridden by command-line or environment settings, and provider sign-in status for routes that need it.",
       inputSchema: NoesisConfigPatchSchema,
       outputSchema: ConfigUpdateOutputSchema,
       effect: () => ({ effect: "write", resource: "config:noesis", estimatedCost: 0 }),
@@ -614,6 +625,7 @@ export function createConfigurationTools(port: ConfigurationPort, session: Route
             titles: NEXT_SESSION_TITLE,
             reflection: NEXT_LAUNCH,
             review: NEXT_ACTION,
+            unattended: NEXT_PLACE,
             server: NEXT_SERVER,
             webhooks: NEXT_SERVER,
           },

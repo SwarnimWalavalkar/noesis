@@ -115,6 +115,9 @@ export function describeServer(
             "Triggers",
             [
               state.paused ? `paused. ${state.paused.reason} \`noesis resume\` goes on` : "on",
+              ...(state.maxConcurrent === undefined || state.paused
+                ? []
+                : [`at most ${counted(state.maxConcurrent, "run")} at the same time`]),
               ...(state.queued > 0 ? [`${counted(state.queued, "run")} waiting`] : []),
             ].join(", "),
           ),
@@ -151,6 +154,7 @@ function serverData({ status, home, state, installed }: ServerFacts) {
         sessions: state.sessions,
         turns: state.running,
         queued: state.queued,
+        maxConcurrent: state.maxConcurrent ?? null,
         paused: state.paused ?? null,
         spending: state.spending,
         approvals: state.approvals,

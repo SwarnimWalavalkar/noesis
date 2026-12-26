@@ -321,6 +321,7 @@ describe.skipIf(process.platform === "win32")("noesis serve", () => {
           webhooksUrl: expect.stringMatching(/^http:\/\/127\.0\.0\.1:\d+$/u),
           turns: [{ startedBy: "person" }],
           queued: 0,
+          maxConcurrent: 10,
           paused: null,
           spending: { dollars: 0 },
           approvals: 0,
