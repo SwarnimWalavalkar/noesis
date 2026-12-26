@@ -82,7 +82,7 @@ Use a capable model when a decision depends on meaning. Do not use keywords or r
 
 Code may record facts such as a failed tool, cancellation, latency, or direct tool call. It must not treat words such as "always," "never," or "actually" as proof of meaning.
 
-Reflection is one pass over every turn that settled since the last pass, in all projects. It is an ordinary turn with the full tool set, which the trigger file `triggers/reflect.md` starts once a day in a session of its own. Action review, the spending limit, and the pause apply to it like to any triggered turn. Its method is in the built-in `noesis` skill. A pass with nothing new to read makes no model call.
+Reflection is one pass over every turn that settled since the last pass, in all projects. It is an ordinary turn with the full tool set, which the trigger file `triggers/reflect.md` starts once a day in a session of its own. Action review and the pause apply to it like to any triggered turn. Its method is in the built-in `noesis` skill. A pass with nothing new to read makes no model call.
 
 The pass reads `reflection.digest`, page by page. For each turn the digest has what was said and by whom (the user, a trigger's prompt, or another agent), how the turn ended, the reply, the Capabilities whose guidance it had, the calls that failed, and the start of the others. The first page also has the Capability library with track records and load counts, and the triggers with what became of their results. Every text and list has a fixed limit, and the digest reports facts only. It does not point out patterns. The pass opens turns in full with the history tools, and may hand whole sessions to subagents, which advise and do not publish.
 

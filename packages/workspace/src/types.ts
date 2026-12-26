@@ -894,19 +894,18 @@ export interface OperationalRepositories {
     }) => Promise<boolean>;
     readonly getPause: () => Promise<{ readonly reason: string; readonly at: string } | undefined>;
     readonly pause: (pause: { readonly reason: string; readonly at: string }) => Promise<void>;
-    /** Ends the pause and starts counting what is spent from zero. */
     readonly resume: () => Promise<void>;
-    /** What was spent since a time, as far as it is still counted. */
+    /** What was spent since a time, as far as it is still kept. */
     readonly getSpend: (
       since: string,
     ) => Promise<{ readonly dollars: number; readonly unpricedTokens: number }>;
-    /** Adds one model call, forgets everything before `since`, and resolves to the sum that is left. */
+    /** Adds one model call and forgets everything before `since`. */
     readonly recordSpend: (spend: {
       readonly dollars: number;
       readonly unpricedTokens: number;
       readonly at: string;
       readonly since: string;
-    }) => Promise<{ readonly dollars: number; readonly unpricedTokens: number }>;
+    }) => Promise<void>;
   };
   readonly reflection: {
     /** Nothing before the home got its reflection trigger. */

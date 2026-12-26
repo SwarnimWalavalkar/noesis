@@ -6900,7 +6900,6 @@ export async function createApplicationRuntimeComposition(
     now: options.triggers?.now ?? (() => new Date()),
     checkMs: options.triggers?.checkMs,
     records: workspace.operational.triggers,
-    limits: () => liveConfig.unattended,
     secret: createSecrets(options.config.home).read,
     keepDelivery: async ({ trigger, deliveryId, fileName, body }) => {
       const digest = createHash("sha256")

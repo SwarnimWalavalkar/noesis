@@ -932,14 +932,6 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
           return done
             ? "It is set up."
             : controlledToolCallResponse("file_write", { path: file, content: definition }, "trigger");
-        if (prompt.lastUserText.includes("Spend less"))
-          return done
-            ? "It is set."
-            : controlledToolCallResponse(
-                "execute",
-                { source: "await tools.config.update({ unattended: { maxTokensPerHour: 1 } });" },
-                "limit",
-              );
         if (!done) return controlledToolCallResponse("shell", { command: "pwd" }, "build");
         return await new Promise((finish) => runs.push({ prompt, finish }));
       },
@@ -1050,15 +1042,12 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
     await until(async () => expect(await build()).toMatchObject({ lastRun: { state: "completed" } }));
     expect(state.unread).toEqual([]);
 
-    await port.interact(trailId, { type: "submit", text: "Spend less." });
-    await mine.settled(2);
-    expect(state.paused).toBeUndefined();
     await at("09:05:01");
-    await until(() =>
-      expect(state.paused?.reason).toMatch(
-        /tokens of models without a known price.*maxTokensPerHour is 1\./u,
-      ),
-    );
+    await until(() => expect(runs).toHaveLength(4));
+    const pausedAgain = port.pauseUnattended();
+    await until(() => expect(state.paused).toBeDefined());
+    runs[3]?.finish("The build is fine.");
+    await pausedAgain;
     await until(async () => expect(await build()).toMatchObject({ lastRun: { state: "stopped" } }));
 
     // The pause outlives the server, and so does the time that was already handled.
@@ -1949,12 +1938,7 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
     expect(state.unread.map(({ outcome }) => outcome)).toContain("message");
     await new Promise((resolve) => setTimeout(resolve, 300));
     expect(turns).toBe(stopped);
-    const spent = await host.debug.workspace.operational.triggers.recordSpend({
-      dollars: 0,
-      unpricedTokens: 0,
-      at: now.toISOString(),
-      since: "2026-03-02T07:00:00.000Z",
-    });
+    const spent = await host.debug.workspace.operational.triggers.getSpend("2026-03-02T07:00:00.000Z");
     expect(spent.dollars + spent.unpricedTokens).toBeGreaterThan(0);
     await host.shutdown();
 

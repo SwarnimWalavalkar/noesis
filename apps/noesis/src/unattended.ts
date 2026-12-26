@@ -102,7 +102,6 @@ export interface UnattendedWorkOptions {
   readonly now: () => Date;
   readonly checkMs?: number | undefined;
   readonly records: NoesisWorkspaceStore["operational"]["triggers"];
-  readonly limits: () => { readonly maxDollarsPerHour: number; readonly maxTokensPerHour: number };
   /**
    * The named secret that a webhook trigger names, when it is set. For a request whose sender is not
    * known yet, a key that could not be read is not asked for again.
@@ -928,15 +927,9 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
     /** What a server says about this work. */
     status: async () => {
       const { dollars, unpricedTokens } = await records.getSpend(hourAgo());
-      const { maxDollarsPerHour, maxTokensPerHour } = options.limits();
       return createConditionalObject({
         queued: (await records.listOpenItems()).filter(({ status }) => status === "pending").length,
-        spending: {
-          dollars,
-          maxDollars: maxDollarsPerHour,
-          tokens: unpricedTokens,
-          maxTokens: maxTokensPerHour,
-        },
+        spending: { dollars, tokens: unpricedTokens },
       })
         .addOptional(state.paused && { paused: state.paused })
         .finish();
@@ -1129,27 +1122,17 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
     forget: async (sessionId: string): Promise<void> => {
       if (unattended.has(sessionId) && !(await options.hasSubAgents(sessionId))) unattended.delete(sessionId);
     },
-    /** Counts one model call of a session's turn or its helpers, when it is unattended work. */
+    /** Records one model call of a session's turn or its helpers, when it is unattended work. */
     spend: async (sessionId: string, usage: AgentUsage): Promise<void> => {
       if (!unattended.has(sessionId)) return;
       const { estimatedCost, totalTokens } = usage;
-      const now = options.now();
-      const spent = await records.recordSpend({
+      await records.recordSpend({
         dollars: estimatedCost,
         // A model without a known price costs nothing on paper, so its tokens are counted instead.
         unpricedTokens: estimatedCost > 0 ? 0 : totalTokens,
-        at: now.toISOString(),
+        at: options.now().toISOString(),
         since: hourAgo(),
       });
-      const { maxDollarsPerHour, maxTokensPerHour } = options.limits();
-      const reason =
-        spent.dollars >= maxDollarsPerHour
-          ? `It spent $${spent.dollars.toFixed(2)} within an hour, and unattended.maxDollarsPerHour is ${String(maxDollarsPerHour)}.`
-          : spent.unpricedTokens >= maxTokensPerHour
-            ? `It used ${spent.unpricedTokens.toLocaleString("en")} tokens of models without a known price within an hour, and unattended.maxTokensPerHour is ${maxTokensPerHour.toLocaleString("en")}.`
-            : undefined;
-      // Not awaited: it ends the very turn that reports here.
-      if (reason !== undefined && !state.paused) void pause(reason).catch(() => undefined);
     },
     /** A client opened the session, the user wrote there, or it is gone. */
     markRead: async (sessionId: string): Promise<void> => {

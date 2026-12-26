@@ -351,10 +351,7 @@ export function createTriggerStateStore(database: WorkspaceDatabase): Operationa
       ).run(reason, at);
     },
     resume: async () => {
-      database.transaction(() => {
-        db.prepare("DELETE FROM unattended_pause").run();
-        db.prepare("DELETE FROM unattended_spend").run();
-      });
+      db.prepare("DELETE FROM unattended_pause").run();
     },
     getSpend: async (since) => {
       const row = db
@@ -374,13 +371,6 @@ export function createTriggerStateStore(database: WorkspaceDatabase): Operationa
           dollars,
           unpricedTokens,
         );
-        const row = db
-          .prepare("SELECT TOTAL(dollars) AS dollars, SUM(unpriced_tokens) AS tokens FROM unattended_spend")
-          .get();
-        return Object.freeze({
-          dollars: requiredNumber(row, "dollars"),
-          unpricedTokens: requiredNumber(row, "tokens"),
-        });
       }),
   } satisfies OperationalRepositories["triggers"]);
 }

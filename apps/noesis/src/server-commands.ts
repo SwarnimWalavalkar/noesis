@@ -121,11 +121,9 @@ export function describeServer(
           line(
             "Spent this hour",
             [
-              `${dollars(state.spending.dollars)} of ${dollars(state.spending.maxDollars)} by triggers and agents`,
+              `${dollars(state.spending.dollars)} by triggers and agents`,
               ...(state.spending.tokens > 0
-                ? [
-                    `${state.spending.tokens.toLocaleString("en-US")} of ${state.spending.maxTokens.toLocaleString("en-US")} tokens of models without a known price`,
-                  ]
+                ? [`${state.spending.tokens.toLocaleString("en-US")} tokens of models without a known price`]
                 : []),
             ].join(", "),
           ),

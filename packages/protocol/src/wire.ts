@@ -97,13 +97,11 @@ export interface ServerState {
   /** Runs of triggers that wait for their turn. */
   readonly queued: number;
   readonly paused?: { readonly reason: string; readonly at: string };
-  /** What work that nobody started by hand spent in the last hour, and when it is paused. */
+  /** What work that nobody started by hand spent in the last hour. */
   readonly spending: {
     readonly dollars: number;
-    readonly maxDollars: number;
     /** Only of models without a known price. */
     readonly tokens: number;
-    readonly maxTokens: number;
   };
   /** Actions that wait for the user. */
   readonly approvals: number;
