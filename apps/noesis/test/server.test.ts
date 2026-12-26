@@ -972,7 +972,9 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
       await vi.waitFor(expectation, { timeout: 10_000 });
     /** One line of the instruction, as it stands in the reviewer's JSON input. */
     const instruction = (from: string, text: string) =>
-      JSON.stringify(JSON.stringify({ from, text })).slice(1, -1);
+      JSON.stringify(
+        JSON.stringify(from === "user" ? { from, text } : { from, trigger: "build", text }),
+      ).slice(1, -1);
     /** Moves the clock and lets the scheduler look at it several times. */
     const at = async (time: string) => {
       now = new Date(`2026-03-02T${time}Z`);
@@ -1669,10 +1671,11 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
     // The reviewer learns what the user asked for there, and that a trigger goes on with it now.
     const shown = ReviewerInputSchema.parse(JSON.parse(reviewed[0] ?? "")).messages;
     const partOf = (part: string) => shown.find(({ name }) => name === part)?.content;
-    expect(partOf("turn")).toBe(JSON.stringify({ noesisHome: home, startedByTrigger: "ci" }));
+    expect(partOf("turn")).toBe(JSON.stringify({ noesisHome: home, startedBy: "trigger" }));
+    expect(partOf("action")).toContain('"byTrigger":"ci"');
     expect(partOf("instruction")?.split("\n")).toEqual([
       JSON.stringify({ from: "user_earlier", text: "Start the build." }),
-      JSON.stringify({ from: "trigger_file", text: "Go on with ci." }),
+      JSON.stringify({ from: "trigger_file", trigger: "ci", text: "Go on with ci." }),
     ]);
     await until(async () =>
       expect(await summary("ci")).toMatchObject({

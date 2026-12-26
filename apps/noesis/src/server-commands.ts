@@ -155,6 +155,7 @@ function serverData({ status, home, state, installed }: ServerFacts) {
         clients: state.clients,
         sessions: state.sessions,
         turns: state.running,
+        agentTasks: state.agentTasks ?? 0,
         queued: state.queued,
         maxConcurrent: state.maxConcurrent ?? null,
         paused: state.paused ?? null,

@@ -88,7 +88,8 @@ export interface ReviewedAgent {
   readonly refuseFlagged?: string;
   /** Set when the built-in trigger started this work as a reflection pass, as its inbox item says. */
   readonly reflectionPass?: boolean;
-  /** The trigger that started this work. A rule that the user kept for one trigger is only for that one. */
+  readonly startedBy: "user" | "trigger" | "agent";
+  /** The trigger behind this work. A rule that the user kept for one trigger is only for that one. */
   readonly trigger?: string;
   /**
    * The calls a turn made before a restart, when it goes on after one. A call it makes again is not
@@ -402,6 +403,8 @@ export function createActionReviews(options: ActionReviewOptions) {
     if (rule !== undefined) return byNoesis(rule);
     const triggerFile = await writtenTriggerFile(options.home, agent.project, action);
     const described = JSON.stringify({
+      // Beside the action, because a trigger's prompt may claim to be another trigger.
+      byTrigger: agent.trigger ?? null,
       tool: action.tool,
       project: agent.project,
       workingDirectory: workingDirectory(agent.project, action),
@@ -428,9 +431,11 @@ export function createActionReviews(options: ActionReviewOptions) {
           message(
             "turn",
             JSON.stringify(
-              createConditionalObject({ noesisHome: options.home })
+              createConditionalObject({
+                noesisHome: options.home,
+                startedBy: agent.startedBy,
+              })
                 .addOptional(agent.reflectionPass ? { kind: "reflection_pass" } : undefined)
-                .addOptional(agent.trigger === undefined ? undefined : { startedByTrigger: agent.trigger })
                 .addOptional(agent.callsBefore ? { continuedAfterRestart: true } : undefined)
                 .finish(),
             ),
@@ -440,6 +445,9 @@ export function createActionReviews(options: ActionReviewOptions) {
             asLines(
               instruction.map(({ from, text }) => ({
                 from,
+                ...(from === "trigger_file" && agent.trigger !== undefined
+                  ? { trigger: agent.trigger }
+                  : undefined),
                 text: cutMiddle(
                   text,
                   from === "user_earlier" ? EARLIER_INSTRUCTION_CHARACTERS : INSTRUCTION_CHARACTERS,
