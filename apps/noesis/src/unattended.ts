@@ -80,7 +80,7 @@ const SCHEDULED_ITEM = /^trigger:([^:@]+)@([^@]+)$/u;
 /** The name of a trigger has no `:` or `@`, and the id that a sender gave a delivery may have them. */
 const ITEM_ID = /^trigger:(now:)?([^:@]+)@/u;
 /** The trigger of an item. Undefined for one that was moved to another session. */
-const triggerOf = (intentId: string): string | undefined => ITEM_ID.exec(intentId)?.[2];
+export const triggerOf = (intentId: string): string | undefined => ITEM_ID.exec(intentId)?.[2];
 const isRunNow = (intentId: string): boolean => ITEM_ID.exec(intentId)?.[1] !== undefined;
 
 /** What a run left to read, whole unless it is very long. */
@@ -514,9 +514,11 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
   ): Promise<void> => {
     if (!changedAt || now.getTime() - changedAt.getTime() < MISTAKE_MS) return;
     const reason = `Its file has a mistake, so it does not run. ${error}`;
-    const { skipped, fired } = run ?? {};
-    if (skipped?.reason === reason && !(fired && fired.at > skipped.at)) return;
-    await recordFailedStart(name, "schedule", changedAt.toISOString(), run, reason);
+    const scheduledAt = changedAt.toISOString();
+    // The same mistake in a file that was written again since is a new one.
+    if (run?.skipped?.at === scheduledAt && run.skipped.reason === reason) return;
+    await records.recordSkip({ name, startedBy: "schedule", scheduledAt, reason });
+    await tell({ trigger: name, outcome: "failed", preview: oneLine(reason), finishedAt: timestamp() });
   };
 
   let checkedAt = options.now();

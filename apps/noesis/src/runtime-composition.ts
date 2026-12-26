@@ -215,6 +215,7 @@ import {
   homeOptionFor,
   SILENT,
   triggeredTurnPrompt,
+  triggerOf,
   type UnattendedWork,
 } from "./unattended.ts";
 import { prepareTriggersDirectory } from "./trigger-files.ts";
@@ -1686,10 +1687,14 @@ export async function createApplicationRuntimeComposition(
     const reflects = isPassTurn || isDryRun;
     const isPass = reflects && !plan.subAgentActor;
     const callsBefore = continuedTurns.get(plan.turnId);
+    // The item of the turn itself, because another trigger may wake the session while an agent still works.
+    const asked = prompt && metadataString(prompt, "sourceIntentId");
     const behind =
       startedBy === "user"
         ? undefined
-        : (unattended?.triggerBehind(origin.sessionId) ?? originTrail.trigger?.name);
+        : ((asked && triggerOf(asked)) ??
+          unattended?.triggerBehind(origin.sessionId) ??
+          originTrail.trigger?.name);
     /** The turn's frozen catalog, once it is built below. Every action is reviewed after that. */
     let reviewedTools: readonly ReviewedTool[] = [];
     const reviewAction = reviewActions(
