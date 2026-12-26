@@ -808,6 +808,15 @@ export async function startNoesisTui(
     }
     escapeRouting.observeInput(data);
     notifications.observeInput(data);
+    // A panel does not hide the line that names this key.
+    if (
+      matchesKey(data, "ctrl+r") &&
+      !interactions.ownsKeyboardFocus() &&
+      interactions.waitingActions().length > 0
+    ) {
+      interactions.reviewAction();
+      return { consume: true };
+    }
     if (
       interactions.ownsKeyboardFocus() ||
       mcp.ownsKeyboardFocus() ||
@@ -822,7 +831,7 @@ export async function startNoesisTui(
       return undefined;
     }
     if (matchesKey(data, "ctrl+r")) {
-      if (!interactions.reviewAction()) notify("No action waits for your approval.");
+      notify("No action waits for your approval.");
       return { consume: true };
     }
     // Navigation owns every byte; bypassing the editor preserves its draft and paste parser.

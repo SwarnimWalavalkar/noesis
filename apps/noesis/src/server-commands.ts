@@ -78,6 +78,8 @@ export function describeServer(
       `for ${durationInWords(now - Date.parse(since))}`,
     ].join(", "),
   );
+  const tasks = state?.agentTasks ?? 0;
+  if (tasks > 0) turns.push(counted(tasks, "subagent task"));
   const { secrets } = status;
   return [
     `Noesis ${version} is serving ${home}`,

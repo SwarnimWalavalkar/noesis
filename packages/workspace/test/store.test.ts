@@ -1922,6 +1922,15 @@ describe("WorkspaceStore", () => {
     database.close();
     store.close();
   });
+  test("does not open a workspace that a newer release has migrated", async () => {
+    const root = await temporary("newer-release");
+    (await createWorkspaceStore(root)).close();
+    const database = new DatabaseSync(join(root, "database", "noesis.sqlite"));
+    database.exec("INSERT INTO schema_migrations(version, name, applied_at) VALUES (9999, 'later.sql', '')");
+    database.close();
+    await expect(createWorkspaceStore(root)).rejects.toThrow("newer version of Noesis");
+  });
+
   test("hardens workflow definition dependency digests after migrations 31 and 32 were recorded", async () => {
     const root = await temporary("workflow-definition-dependency-digest-upgrade");
     const { databasePath, database } = await seedWorkspaceThroughMigration32(root);

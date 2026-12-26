@@ -30,6 +30,14 @@ export interface SessionPort {
   readonly checkpoints: (sessionId: string) => Promise<readonly ContextCheckpointRecord[]>;
 }
 
+/** The time on this computer with its offset, as a trigger's `at` takes it. */
+function localNow(now = new Date()): string {
+  const offset = -now.getTimezoneOffset();
+  const part = (value: number): string => String(Math.floor(Math.abs(value))).padStart(2, "0");
+  const shown = new Date(now.getTime() + offset * 60_000).toISOString().slice(0, 19);
+  return `${shown}${offset < 0 ? "-" : "+"}${part(offset / 60)}:${part(offset % 60)}`;
+}
+
 const ROUTE_KEYS = ["provider", "model", "thinkingLevel"] as const;
 const MAX_TITLE_CHARACTERS = 120;
 
@@ -47,6 +55,8 @@ const SessionInspectOutputSchema = z.strictObject({
     title: z.string(),
     project: z.strictObject({ projectId: z.string(), root: z.string() }).nullable(),
     createdAt: z.string().nullable(),
+    /** The time on this computer, to write a trigger's `at`. */
+    now: z.string(),
     completedTurns: z.number(),
     turnId: z.string(),
   }),
@@ -166,6 +176,7 @@ function createSessionInspectionTool(port: SessionPort, plan: FrozenTurnPlan): T
           title: port.settings(plan.sessionId).title,
           project: plan.project ? { projectId: plan.project.projectId, root: plan.project.root } : null,
           createdAt: session?.createdAt ?? null,
+          now: localNow(),
           completedTurns: port.completedTurns(plan.sessionId),
           turnId: plan.turnId,
         },

@@ -239,10 +239,9 @@ describe.skipIf(process.platform === "win32")("noesis serve", () => {
     expect(await noesis("server", "status")).toMatchObject({ code: 1 });
 
     const answers = await Promise.all([noesis("run", "First."), noesis("run", "Second.")]);
-    expect(answers.map(({ code }) => code)).toEqual([0, 0]);
-    expect(answers.map(({ output }) => output)).toEqual([
-      "Controlled Pi completion for: First.\n",
-      "Controlled Pi completion for: Second.\n",
+    expect(answers).toMatchObject([
+      { code: 0, output: "Controlled Pi completion for: First.\n" },
+      { code: 0, output: "Controlled Pi completion for: Second.\n" },
     ]);
     const running = await noesis("server", "status");
     expect(running).toMatchObject({ code: 0, output: expect.stringContaining(`is serving ${home}`) });

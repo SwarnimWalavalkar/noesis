@@ -79,6 +79,25 @@ describe("Pi request token budgeting", () => {
     expect(result.estimatedTokens).toBeLessThan(14_000);
   });
 
+  test("counts short messages as compaction does, so that a session of many can still compact", () => {
+    // What Pi keeps beside each answer, such as its usage, is not sent.
+    const messages: AgentMessage[] = Array.from({ length: 200 }, (_, index) => [
+      { role: "user" as const, content: "Check the build.", timestamp: index },
+      { ...fauxAssistantMessage("[silent]"), usage: usage(0) },
+    ]).flat();
+    const result = createPiRequestBudgetProjector().project({
+      messages,
+      systemPrompt: "System",
+      activeToolMaterial: "[]",
+      activeToolCount: 0,
+      tokenBudget: 20_000,
+      planId: "plan-short-messages",
+    });
+    expect(result.messageTokens).toBe(
+      200 * (estimateInputTokens("Check the build.") + estimateInputTokens("[silent]")),
+    );
+  });
+
   test("does not add fixed request material to authoritative provider usage twice", () => {
     const reported = {
       ...fauxAssistantMessage("The provider accepted the complete request."),

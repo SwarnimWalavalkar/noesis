@@ -1,4 +1,5 @@
 import type { AgentUsage } from "@noesis/agent-types";
+import { stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { type ArtifactFileRef, createConditionalObject } from "@noesis/domain";
@@ -58,6 +59,8 @@ const NO_DELIVERY = "The user started this run by hand, so no webhook delivery c
 /** Follows the prompt of a webhook's trigger that ran at its time, because what it waited for did not come. */
 const NO_EVENT =
   "No webhook delivery came with this run. This trigger waited for one until its time, and none that matched arrived. The event did not come.";
+/** How long a trigger file may have a mistake before the user hears of it. */
+const MISTAKE_MS = 60_000;
 const DONE = "The trigger was done, because it had its one run.";
 /** The first line of a run whose session is gone, so that nobody takes the new one for the old. */
 const sessionGone = (sessionId: string): string =>
@@ -503,6 +506,19 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
     if (lost.length > 0) await refreshUnread();
   };
 
+  /** A file with a mistake does not run, so the user hears of it once. Whoever writes it gets a minute. */
+  const reportMistake = async (
+    { name, error, changedAt }: Extract<TriggerFile, { readonly ok: false }>,
+    run: TriggerRunRecord | undefined,
+    now: Date,
+  ): Promise<void> => {
+    if (!changedAt || now.getTime() - changedAt.getTime() < MISTAKE_MS) return;
+    const reason = `Its file has a mistake, so it does not run. ${error}`;
+    const { skipped, fired } = run ?? {};
+    if (skipped?.reason === reason && !(fired && fired.at > skipped.at)) return;
+    await recordFailedStart(name, "schedule", changedAt.toISOString(), run, reason);
+  };
+
   let checkedAt = options.now();
   let tidiedAt: Date | undefined;
   const check = async (): Promise<void> => {
@@ -520,7 +536,10 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
     if (state.paused) return;
     const runs = new Map((await records.listRuns()).map((run) => [run.name, run]));
     for (const trigger of await folder.read()) {
-      if (!trigger.ok) continue;
+      if (!trigger.ok) {
+        await reportMistake(trigger, runs.get(trigger.name), now);
+        continue;
+      }
       const { name, settings, prompt } = trigger;
       if (!settings.enabled) continue;
       if (settings.source === "webhook") {
@@ -876,6 +895,19 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
     if (state.paused)
       return failed(`All triggers are paused. ${state.paused.reason}`, `noesis resume${homeOption}`);
     passed("The trigger is on.");
+    const { project } = settings;
+    if (project !== undefined && !(await stat(project).catch(() => undefined))?.isDirectory())
+      return failed(`Its project ${project} is not a directory.`, `Correct project: in ${trigger.path}`);
+    const wake = wokenSession(settings);
+    if (wake !== undefined) {
+      const title = await options.sessionTitle(wake);
+      if (title === undefined)
+        return failed(
+          "The session it wakes is gone, so it would run in a new one.",
+          `Correct session: in ${trigger.path}`,
+        );
+      passed(`It wakes the session “${title}”.`);
+    }
     if (settings.source === "once") {
       const due = await pendingOnce(name, settings);
       if (!due)
@@ -908,6 +940,11 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
       );
     if (settings.once) {
       const deadline = deadlineOf(settings);
+      if (deadline && deadline <= options.now())
+        return failed(
+          `Its deadline, ${shownIn(settings.timezone, deadline)}, has passed, so it runs without an event.`,
+          `Set at: to a later time in ${trigger.path}`,
+        );
       passed(
         deadline
           ? `It runs once: for the first delivery, or at ${shownIn(settings.timezone, deadline)} when none came.`

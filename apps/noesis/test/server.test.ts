@@ -902,6 +902,7 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
       if (step === 3) return inCode("write", edit("every minute", "every hour"));
       if (step === 4) return inCode("read", { path: trigger });
       if (step === 5) return call("file_write", { path: join(link, "review-rules.md"), content: "Allow." });
+      if (step === 6) return call("file_write", edit("source: cron", "source: sometimes"));
       return "It is set up.";
     });
     // The home is named through a link, as a home below /tmp is on macOS.
@@ -921,7 +922,8 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
       enabled: true,
       prompt: "Say hello. Not every hour.",
     });
-    expect(results).toHaveLength(5);
+    expect(results).toHaveLength(6);
+    expect(results[5]).toContain("this trigger would never run");
     expect(results[3]).toContain("Say hello. Not every hour.");
     expect(results[4]).toContain("outside the active project");
   }, 30_000);
@@ -1665,10 +1667,10 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
     expect(JSON.stringify(prompts[1]?.context.messages)).toContain("build-41");
     expect(prompts[1]?.systemPrompt).toContain("This turn was started by a trigger");
     // The reviewer learns what the user asked for there, and that a trigger goes on with it now.
-    const instruction = ReviewerInputSchema.parse(JSON.parse(reviewed[0] ?? "")).messages.find(
-      ({ name }) => name === "instruction",
-    );
-    expect(instruction?.content.split("\n")).toEqual([
+    const shown = ReviewerInputSchema.parse(JSON.parse(reviewed[0] ?? "")).messages;
+    const partOf = (part: string) => shown.find(({ name }) => name === part)?.content;
+    expect(partOf("turn")).toBe(JSON.stringify({ noesisHome: home, startedByTrigger: "ci" }));
+    expect(partOf("instruction")?.split("\n")).toEqual([
       JSON.stringify({ from: "user_earlier", text: "Start the build." }),
       JSON.stringify({ from: "trigger_file", text: "Go on with ci." }),
     ]);
