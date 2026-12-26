@@ -20,6 +20,9 @@ export const REVIEW_RULES_FILE = "review-rules.md";
 const REVIEW_TIMEOUT_MS = 30_000;
 const RULES_CHARACTERS = 16_000;
 const INSTRUCTION_CHARACTERS = 4_000;
+/** What the reviewer sees of what the user said in the session before a trigger woke it. */
+export const EARLIER_INSTRUCTIONS = 5;
+const EARLIER_INSTRUCTION_CHARACTERS = 2_000;
 const RECENT_ACTIONS = 10;
 const RECENT_ARGUMENT_CHARACTERS = 400;
 const DENIED_ACTIONS = 20;
@@ -97,9 +100,12 @@ export interface ReviewedTool {
   readonly mcpServer?: string;
 }
 
-/** A trigger's prompt is text of a file that the agent may have written, so it is not the user's word. */
+/**
+ * A trigger's prompt is text of a file that the agent may have written, so it is not the user's word.
+ * `user_earlier` is what the user said in the session before the trigger woke it.
+ */
 export interface Instruction {
-  readonly from: "user" | "trigger_file";
+  readonly from: "user" | "user_earlier" | "trigger_file";
   readonly text: string;
 }
 
@@ -396,7 +402,13 @@ export function createActionReviews(options: ActionReviewOptions) {
           message(
             "instruction",
             asLines(
-              instruction.map(({ from, text }) => ({ from, text: cutMiddle(text, INSTRUCTION_CHARACTERS) })),
+              instruction.map(({ from, text }) => ({
+                from,
+                text: cutMiddle(
+                  text,
+                  from === "user_earlier" ? EARLIER_INSTRUCTION_CHARACTERS : INSTRUCTION_CHARACTERS,
+                ),
+              })),
             ),
           ),
           message(

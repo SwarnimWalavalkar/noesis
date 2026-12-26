@@ -113,7 +113,7 @@ These actions always wait for you, whatever the reviewer thinks, because code ch
 
 Everything else rests on the reviewer. It is told to flag every other way to change Noesis's own controls, such as editing those files from the shell, `noesis server stop` or `restart`, or a program that connects to the server's socket. It is a model and can miss one. The agent runs as your user, so nothing on this computer keeps it from your files by force.
 
-The reviewer sees your rules, what you asked for, your recent denials in the session with their reasons, the last 10 actions, and the whole action. It never sees what tools returned, files you attached, or input you piped into `noesis run`.
+The reviewer sees your rules, what you asked for, your last messages in a session that a trigger woke, your recent denials in the session with their reasons, the last 10 actions, and the whole action. It never sees what tools returned, files you attached, or input you piped into `noesis run`.
 
 A program that the agent runs through `execute` is reviewed as a whole before it starts, and so is each tool call it makes. For a saved Program, the reviewer and you see the exact code of the revision that will run.
 

@@ -1600,14 +1600,25 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
     let checks = 0;
     let endFirstTurn = (): void => undefined;
     const prompts: ControlledPiPrompt[] = [];
+    const reviewed: string[] = [];
     const { home, host } = await startServer(
       async (prompt) => {
+        // A run that woke the session acts once, so that its action is reviewed.
+        if (
+          prompt.lastUserText.startsWith("Go on with ci.") &&
+          prompt.context.messages.at(-1)?.role !== "toolResult"
+        )
+          return controlledToolCallResponse("shell", { command: "pwd" }, "go-on");
         prompts.push(prompt);
         if (prompt.lastUserText !== "Start the build.") return "[silent]";
         await new Promise<void>((resolve) => (endFirstTurn = resolve));
         return "Its number is build-41.";
       },
       {
+        review: ({ lastUserText }) => {
+          reviewed.push(lastUserText);
+          return JSON.stringify({ verdict: "allow", reason: "Ordinary work." });
+        },
         triggers: {
           checkMs: 5,
           now: () => {
@@ -1653,6 +1664,14 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
     expect(prompts[1]?.lastUserText).toContain('"trigger":"ci"');
     expect(JSON.stringify(prompts[1]?.context.messages)).toContain("build-41");
     expect(prompts[1]?.systemPrompt).toContain("This turn was started by a trigger");
+    // The reviewer learns what the user asked for there, and that a trigger goes on with it now.
+    const instruction = ReviewerInputSchema.parse(JSON.parse(reviewed[0] ?? "")).messages.find(
+      ({ name }) => name === "instruction",
+    );
+    expect(instruction?.content.split("\n")).toEqual([
+      JSON.stringify({ from: "user_earlier", text: "Start the build." }),
+      JSON.stringify({ from: "trigger_file", text: "Go on with ci." }),
+    ]);
     await until(async () =>
       expect(await summary("ci")).toMatchObject({
         once: { done: true },
