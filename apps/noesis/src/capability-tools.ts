@@ -326,20 +326,17 @@ export interface CreateCapabilityToolsOptions {
   readonly isSubAgentExecution: (executionId: string) => boolean;
   /** Whether this turn has read another one, which has ended. It can cite no other. */
   readonly hasRead: (turnId: string) => Promise<boolean>;
-  /**
-   * Set for a turn that looks back at the turns since the last run of its trigger, once it does. Its
-   * decisions rest on those turns and not on itself.
-   */
-  readonly lookBack: () =>
-    | {
-        /** Who publishes. */
-        readonly actorId: string;
-        /** The one project that these sessions worked in, if it is one. */
-        readonly projectOf: (sessionIds: ReadonlySet<string>) => Promise<ProjectRef | undefined>;
-        /** Whether the digest gave it this turn, which leaves out the trigger's own. */
-        readonly wasGiven: (turnId: string) => boolean;
-      }
-    | undefined;
+  /** Set for work of a trigger, which never publishes as the user's own turn. */
+  readonly loop?: {
+    /** Who publishes. */
+    readonly actorId: string;
+    /** Whether it read on from its last run. Its decisions then rest on those turns and not on itself. */
+    readonly looksBack: () => boolean;
+    /** The one project that these sessions worked in, if it is one. */
+    readonly projectOf: (sessionIds: ReadonlySet<string>) => Promise<ProjectRef | undefined>;
+    /** Whether the digest showed it this turn, which leaves out the trigger's own. */
+    readonly wasShown: (turnId: string) => boolean;
+  };
   /** A decision gets every check and is not published. Capabilities made since then do not exist for it. */
   readonly dryRun?: { readonly madeBefore: string | undefined };
 }
@@ -715,7 +712,7 @@ export function createCapabilityTools(options: CreateCapabilityToolsOptions): re
     name: "capabilities.refine",
     label: "Refine Capability",
     description:
-      "Publish one complete foreground Capability decision exactly as authored. The host supplies authoritative turn evidence and performs immutable recording, stale-write checks, gating, and binding updates without another model call. evidenceTurns cites earlier turns the decision rests on. Each must have ended, and this turn must have read it, with history.digest or another history tool, or in this session. A turn may publish one decision that rests on itself, and any number that cite earlier turns. A turn that a trigger started and that read on from its last run with history.digest must cite turns from there for each decision.",
+      "Publish one complete foreground Capability decision exactly as authored. The host supplies authoritative turn evidence and performs immutable recording, stale-write checks, gating, and binding updates without another model call. evidenceTurns cites earlier turns the decision rests on. Each must have ended, and an earlier execute call of this turn must have returned it from history.digest, or it is in this session. A turn may publish one decision that rests on itself, and any number that cite earlier turns. A turn that a trigger started and that read on from its last run with history.digest must cite turns from there for each decision.",
     inputSchema: CapabilityRefineInputSchema,
     outputSchema: CapabilityPublicationResultSchema,
     effect: (decision) => ({
@@ -751,11 +748,12 @@ export function createCapabilityTools(options: CreateCapabilityToolsOptions): re
         );
       const { evidenceTurns = [], ...decision } =
         input.decision === "no_change" ? { ...input, evidenceTurns: undefined } : input;
-      const lookBack = options.lookBack();
+      const { loop } = options;
+      const lookBack = loop && (evidenceTurns.length > 0 || loop.looksBack()) ? loop : undefined;
       for (const turnId of evidenceTurns) {
-        if (lookBack && !lookBack.wasGiven(turnId))
+        if (lookBack && !lookBack.wasShown(turnId))
           throw new Error(
-            `Turn ${turnId} is not one that history.digest gave this turn, so it cannot cite it`,
+            `Turn ${turnId} is not one that history.digest showed this turn, so it cannot cite it`,
           );
         if (!(await options.hasRead(turnId)))
           throw new Error(
@@ -848,12 +846,14 @@ export function createCapabilityTools(options: CreateCapabilityToolsOptions): re
           sessionId: options.plan.sessionId,
           evidenceRefs: [...evidenceRefs, ...callRefs],
           actor: Object.freeze({
-            actorId: lookBack?.actorId ?? "foreground-capability-author",
+            actorId: loop?.actorId ?? "foreground-capability-author",
             kind: "noesis" as const,
           }),
           interpretation,
-          // A look back finds Programs in the project its decision is for, not in its own.
-          ...(lookBack ? undefined : { programResolver: options.programResolver }),
+          // What a look back decides for another project resolves there. This turn froze only its own.
+          ...(reflected && reflected.projectId !== options.project.projectId
+            ? undefined
+            : { programResolver: options.programResolver }),
           ...(options.dryRun && { checkOnly: true }),
         },
         context.signal,

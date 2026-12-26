@@ -91,7 +91,7 @@ export function createOutcomesTool(options: OutcomesToolOptions): ToolDefinition
     name: "capabilities.record_outcomes",
     label: "Record Capability outcomes",
     description:
-      "Record how Capabilities served past turns that had loaded them, many at once. Each names the turn, the Capability, and helped, hurt, or unclear with the reason. A revision keeps its first judgment for a turn. A revision that hurt twice and never helped is paused at once. Only turns that ended count, and that this turn read: with history.digest or another history tool, or earlier in this session.",
+      "Record how Capabilities served past turns that had loaded them, many at once. Each names the turn, the Capability, and helped, hurt, or unclear with the reason. A revision keeps its first judgment for a turn. A revision that hurt twice and never helped is paused at once. Only turns that ended count, and that this turn read: an earlier execute call returned it from history.digest, or it is in this session.",
     inputSchema: OutcomeInputSchema,
     outputSchema: OutcomeOutputSchema,
     effect: () => ({ effect: "write", resource: "capability:outcomes", estimatedCost: 0 }),

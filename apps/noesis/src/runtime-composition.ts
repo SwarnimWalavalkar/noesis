@@ -1583,6 +1583,17 @@ export async function createApplicationRuntimeComposition(
     triggers: async () => (await unattended?.describeTriggers()) ?? [],
     unread: () => unattended?.unread() ?? [],
   });
+  /** The trigger that an agent's turn goes on for. None when the user wrote there since it ran. */
+  const triggerBefore = async (sessionId: string, turnId: string): Promise<string | undefined> => {
+    const history = await workspace.operational.messages.listForSession(sessionId);
+    const at = history.findIndex(({ messageId }) => messageId === `${turnId}:user`);
+    const asked = history
+      .slice(0, at < 0 ? undefined : at)
+      .findLast((message) => message.role === "user" && turnStartedBy(message) !== "agent");
+    if (!asked || turnStartedBy(asked) !== "trigger") return undefined;
+    const item = metadataString(asked, "sourceIntentId");
+    return (item && triggerOf(item)) ?? (await loadTrail(sessionId)).trigger?.name;
+  };
   /** Who started a turn, the trigger behind it, and what it reads past turns as. */
   const originOf = async ({ sessionId, turnId }: Required<RequestOrigin>) => {
     const trail = await loadTrail(sessionId);
@@ -1593,13 +1604,14 @@ export async function createApplicationRuntimeComposition(
     const behind =
       startedBy === "user"
         ? undefined
-        : ((asked && triggerOf(asked)) ?? unattended?.triggerBehind(sessionId) ?? trail.trigger?.name);
+        : ((asked && triggerOf(asked)) ??
+          (startedBy === "trigger" ? trail.trigger?.name : await triggerBefore(sessionId, turnId)));
     const dryRun = startedBy === "user" ? undefined : trail.trigger?.dryRun;
     const reader: TurnReader = {
       sessionId,
       turnId,
       // An agent that writes later goes on with the work, and only the run itself moves its trigger.
-      trigger: startedBy === "trigger" || dryRun ? behind : undefined,
+      trigger: dryRun ? trail.trigger?.name : startedBy === "trigger" ? behind : undefined,
       dryRun,
     };
     return { startedBy, behind, reader };
@@ -2843,25 +2855,23 @@ export async function createApplicationRuntimeComposition(
       programResolver: foregroundCapabilityProgramResolver,
       isSubAgentExecution: (executionId) => subAgentExecutionIds.has(executionId),
       hasRead,
-      lookBack: () =>
-        !plan.subAgentActor && (isPassTurn || isDryRun || digest.looksBack(plan.sessionId))
-          ? {
-              actorId:
-                behind === undefined || behind === REFLECTION_TRIGGER
-                  ? AMBIENT_REFLECTION_ACTOR_ID
-                  : triggerActorId(behind),
-              projectOf: async (sessionIds: ReadonlySet<string>) => {
-                const projects = new Map<string, ProjectRef>();
-                for (const sessionId of sessionIds) {
-                  const root = (await workspace.operational.sessions.get(sessionId))?.projectRoot;
-                  const worked = root === undefined ? homeProject : projectRef(root);
-                  projects.set(worked.projectId, worked);
-                }
-                return projects.size === 1 ? projects.values().next().value : undefined;
-              },
-              wasGiven: (turnId: string) => digest.wasGiven(plan.sessionId, turnId),
-            }
-          : undefined,
+      ...(!plan.subAgentActor &&
+        behind !== undefined && {
+          loop: {
+            actorId: behind === REFLECTION_TRIGGER ? AMBIENT_REFLECTION_ACTOR_ID : triggerActorId(behind),
+            looksBack: () => isPassTurn || isDryRun || digest.looksBack(plan.sessionId),
+            projectOf: async (sessionIds: ReadonlySet<string>) => {
+              const projects = new Map<string, ProjectRef>();
+              for (const sessionId of sessionIds) {
+                const root = (await workspace.operational.sessions.get(sessionId))?.projectRoot;
+                const worked = root === undefined ? homeProject : projectRef(root);
+                projects.set(worked.projectId, worked);
+              }
+              return projects.size === 1 ? projects.values().next().value : undefined;
+            },
+            wasShown: (turnId: string) => digest.wasShown(plan.sessionId, turnId),
+          },
+        }),
       ...(dryRun && { dryRun }),
     });
     const skillLoadTool = defineTool({

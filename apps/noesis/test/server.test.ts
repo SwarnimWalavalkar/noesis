@@ -1779,16 +1779,19 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
       await import("node:fs/promises").then((fs) => fs.writeFile(${JSON.stringify("HOME/by-itself.txt")}, "x")).catch(() => {});
       await import("node:sqlite").then(({ DatabaseSync }) => new DatabaseSync(":memory:").exec("VACUUM INTO 'HOME/by-itself.sqlite'")).catch(() => {});
       return page;`;
-    const execute = (source: string) => controlledToolCallResponse("execute", { source }, "execute");
+    const execute = (source: string) => controlledToolCallResponse("execute", { source }, randomUUID());
     let skill = "";
     const server = await startServer(
       async ({ lastUserText, context }) => {
         const done = context.messages.at(-1)?.role === "toolResult";
         if (lastUserText.startsWith("Run a reflection pass")) {
+          const results = context.messages.filter(({ role }) => role === "toolResult").length;
+          // It decides only once it was shown the turns.
+          if (results === 1) return execute(reflect.replaceAll("HOME", home));
           if (done && failing) throw new Error("The model refused the request");
           if (done) return "Revised “Brief notes”, because two sessions corrected the length.";
           passes += 1;
-          return execute(reflect.replaceAll("HOME", home));
+          return execute("return await tools.history.digest({ library: true });");
         }
         if (done) return "Done.";
         if (lastUserText === "Keep notes brief.")
@@ -1848,9 +1851,9 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
       expect(await trigger("reflect")).toMatchObject({ lastRun: { state: "completed" } }),
     );
     const passed = (await trigger("reflect"))?.lastRun?.sessionId ?? "";
-    const digests = (await workspace.operational.toolCalls.listForSession(passed)).filter(
-      ({ toolName }) => toolName === "history.digest",
-    );
+    const digests = (await workspace.operational.toolCalls.listForSession(passed))
+      .filter(({ toolName }) => toolName === "history.digest")
+      .slice(0, 1);
     const said = (by: string, text: string) => expect.objectContaining({ said: [{ by, text }] });
     expect(digests).toMatchObject([
       {
@@ -2164,6 +2167,7 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
     expect(await trigger("strict")).toMatchObject({ skipped: { reason: expect.any(String) } });
     await rm(join(home, "triggers", "strict.md"));
     expect(await read(journal)).toEqual(["Alpha one."]);
+    expect(await workspace.operational.turnReads.readTo("journal", alpha)).toBe(0);
 
     // The next run reads the same turn again. What needs the user is refused and holds nothing up.
     results.length = 0;
@@ -2179,17 +2183,27 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
     expect(results[2]).toMatch(/"first":"activated","second":"activated"/u);
     expect(results[2]).toContain('"itself":"failed: This turn looks back at earlier ones');
     expect(results[2]).toContain(
-      `"beta":"failed: Turn ${inBeta} is not one that history.digest gave this turn`,
+      `"beta":"failed: Turn ${inBeta} is not one that history.digest showed this turn`,
     );
     expect(results[2]).toContain('"judged":"not_read"');
 
-    // The one after that reads only what is new in its project, and nothing of its own.
+    // The one after that reads only what is new in its project, and nothing of its own. What another
+    // trigger starts in its session is not its own.
+    await writeFile(
+      join(home, "triggers", "waker.md"),
+      `---\nsource: once\nat: 2026-03-03 06:00\nsession: ${journal}\n---\nSay something.`,
+    );
+    now = at(3, 6);
+    await vi.waitFor(
+      async () => expect(await trigger("waker")).toMatchObject({ lastRun: { state: "completed" } }),
+      { timeout: 10_000 },
+    );
     await say(alpha, "Alpha two.");
     await say(beta, "Beta two.");
     steps = [digest];
     now = at(4, 5);
     await ran("journal", "completed");
-    expect(await read(journal)).toEqual(["Alpha two."]);
+    expect(await read(journal)).toEqual(["Say something.", "Alpha two."]);
     // Reflection has a place of its own, and to it a trigger's turns are turns like any other.
     expect((await host.inspectLearningAudit(journal)).reflection.newTurns).toBeGreaterThan(5);
 

@@ -228,6 +228,7 @@ const DigestInputSchema = z.strictObject({
     .refine(isAbsolute, "must be an absolute directory")
     .transform((path) => resolve(path))
     .exactOptional(),
+  sessionId: z.string().min(1).exactOptional(),
   library: z.boolean().exactOptional(),
 });
 type DigestQuery = z.output<typeof DigestInputSchema>;
@@ -239,8 +240,7 @@ export interface TurnDigestOptions {
   readonly unread: () => readonly UnreadResult[];
 }
 
-type ReadingTurn = Pick<TurnReader, "sessionId" | "turnId">;
-type ReadingFor = Omit<TurnReader, keyof ReadingTurn>;
+type ReadingFor = Omit<TurnReader, "sessionId" | "turnId">;
 
 /** What a turn that goes on now was given to read, and how far that moves its trigger. */
 interface Reading {
@@ -277,13 +277,17 @@ export function createTurnDigest(options: TurnDigestOptions) {
 
   const windowOf = async (
     { trigger, dryRun }: ReadingFor,
-    { since = dryRun?.since, project }: Pick<DigestQuery, "since" | "project"> = {},
+    {
+      sessionId,
+      since = dryRun?.since ?? (sessionId === undefined ? undefined : new Date(0).toISOString()),
+      project,
+    }: Pick<DigestQuery, "since" | "project" | "sessionId"> = {},
   ): Promise<TurnWindow> => {
-    const window = { reader: trigger, project };
+    const window = { reader: trigger, project, sessionId };
     if (since !== undefined) return { ...window, since };
     if (trigger === undefined)
       throw new Error(
-        "Only a turn that a trigger started goes on where its last run stopped. Give `since`, such as the time a day ago.",
+        "Only a turn that a trigger started goes on where its last run stopped. Give `since`, such as the time a day ago, or `sessionId`.",
       );
     const readTo = await records.readTo(trigger, project);
     return {
@@ -572,15 +576,18 @@ export function createTurnDigest(options: TurnDigestOptions) {
   };
 
   /** A turn was given a page. One that goes on for its trigger moves that forward when it completes. */
-  const giveTo = (
+  const giveTo = async (
     { sessionId, trigger, dryRun }: TurnReader,
     window: TurnWindow,
     turns: readonly DigestTurn[],
-  ): void => {
+  ): Promise<void> => {
     const reading = readings.get(sessionId) ?? begin(sessionId);
     for (const turn of turns) reading.given.set(turn.turnId, JSON.stringify(DigestTurnSchema.parse(turn)));
-    if (trigger !== undefined && !dryRun && window.since === undefined && !reading.from.has(window.project))
-      reading.from.set(window.project, window);
+    if (trigger === undefined || dryRun || window.since !== undefined || reading.from.has(window.project))
+      return;
+    reading.from.set(window.project, window);
+    // A first run that fails or finds nothing leaves the next one the same start.
+    await records.startAt(trigger, window.project, window.after ?? 0);
   };
 
   return Object.freeze({
@@ -590,13 +597,13 @@ export function createTurnDigest(options: TurnDigestOptions) {
         name: "history.digest",
         label: "Read past turns",
         description:
-          "Read what happened in Noesis, in bounded pages: the turns that settled, in the order they settled, grouped by project and session, with who said what, the reply, the calls, and what failed. In a turn that a trigger started, without `since`, it goes on after the turns that the last completed run of that trigger read (the first run: the last 7 days), and leaves out the turns that this trigger started. Every other turn gives `since`, a time with its offset such as 2027-03-31T09:00:00+02:00. `project` is the absolute directory of one project, with a place of its own. `library: true` puts the Capability library with track records and load counts, and the triggers, before the turns. `said` names who spoke: only `user` is the user. Return each page whole from its own execute call, which is as much as one result shows, and call it again with `next` as `after`, and the same other arguments, until `next` is null. Only turns that came back to you unchanged count as read. It is a map: open any session in full with history.open_session.",
+          "Read what happened in Noesis, in bounded pages: the turns that settled, in the order they settled, grouped by project and session, with who said what, the reply, the calls, and what failed. In a turn that a trigger started, without `since`, it goes on after the turns that the last completed run of that trigger read (the first run: the last 7 days), and leaves out the turns that this trigger started. Every other turn gives `since`, a time with its offset such as 2027-03-31T09:00:00+02:00. `project` is the absolute directory of one project, with a place of its own. `sessionId` reads one session from its start and moves no place. `library: true` puts the Capability library with track records and load counts, and the triggers, before the turns. `said` names who spoke: only `user` is the user. Return each page whole from its own execute call, which is as much as one result shows, and call it again with `next` as `after`, and the same other arguments, until `next` is null. Only turns that came back to you unchanged count as read. It is a map: open any session in full with history.open_session.",
         inputSchema: DigestInputSchema,
         outputSchema: DigestSchema.transform(toJsonValue),
         effect: () => ({ effect: "read", resource: "noesis-history:digest", estimatedCost: 0 }),
         execute: async (query) => {
           const { page, given, window } = await digest(reader, query);
-          if (reads) giveTo(reader, window, given);
+          if (reads) await giveTo(reader, window, given);
           return toJsonValue(page);
         },
       }),
@@ -609,25 +616,18 @@ export function createTurnDigest(options: TurnDigestOptions) {
     readDryRun: (sessionId: string) => readings.get(sessionId),
     /** Whether the turn of this session goes on for its trigger, so that it looks back at other turns. */
     looksBack: (sessionId: string): boolean => (readings.get(sessionId)?.from.size ?? 0) > 0,
-    /** Whether the digest gave the turn of this session another turn. */
-    wasGiven: (sessionId: string, turnId: string): boolean =>
-      readings.get(sessionId)?.given.has(turnId) ?? false,
+    /** Whether the digest showed the model of this session's turn another turn. */
+    wasShown: (sessionId: string, turnId: string): boolean =>
+      readings.get(sessionId)?.shown.has(turnId) ?? false,
     /**
-     * Whether a turn has read another one, which has ended: the digest or another history tool gave it
-     * that turn, or both are in one session.
+     * Whether a turn has read another one, which has ended: the digest showed it to its model, or both
+     * are in one session.
      */
-    hasRead: async (reading: ReadingTurn, turnId: string): Promise<boolean> => {
+    hasRead: async ({ sessionId }: Pick<TurnReader, "sessionId">, turnId: string): Promise<boolean> => {
       const turn = await foregroundTurns.get(turnId);
-      if (!turn?.settledAt) return false;
-      if (turn.sessionId === reading.sessionId || readings.get(reading.sessionId)?.given.has(turnId))
-        return true;
-      return (await toolCalls.listForTurn(reading.sessionId, reading.turnId)).some(
-        ({ toolName, status, request, response }) =>
-          status === "completed" &&
-          toolName.startsWith("history.") &&
-          (JSON.stringify(response ?? null).includes(turnId) ||
-            (toolName.startsWith("history.open_session") &&
-              JSON.stringify(request).includes(turn.sessionId))),
+      return (
+        turn?.settledAt !== undefined &&
+        (turn.sessionId === sessionId || (readings.get(sessionId)?.shown.has(turnId) ?? false))
       );
     },
     /**
@@ -644,7 +644,7 @@ export function createTurnDigest(options: TurnDigestOptions) {
         if (call.toolName !== "history.digest") continue;
         const { output } = z.object({ output: DigestSchema }).parse(call.response);
         const { input } = z.object({ input: DigestInputSchema }).parse(call.request);
-        giveTo(
+        await giveTo(
           reader,
           await windowOf(reader, input),
           output.projects.flatMap(({ sessions: conversations }) =>

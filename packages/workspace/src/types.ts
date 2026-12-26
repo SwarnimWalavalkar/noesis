@@ -175,6 +175,7 @@ export interface TurnWindow {
   readonly since?: string | undefined;
   /** Those of sessions in this project. */
   readonly project?: string | undefined;
+  readonly sessionId?: string | undefined;
   /**
    * The trigger they are read for. Turns that it started itself are left out. For reflection without
    * `since`, those that reflection after each turn already learned from are left out too.
@@ -967,8 +968,10 @@ export interface OperationalRepositories {
       readonly tool: string;
       readonly after?: number;
     }) => Promise<readonly ToolCallRecord[]>;
-    /** How far completed runs of a trigger read. Nothing before the first one that read. */
+    /** Where the next run of a trigger reads on. Nothing before the first one that read. */
     readonly readTo: (trigger: string, project?: string) => Promise<number | undefined>;
+    /** Where the first run of a trigger starts. It stays until a run completes, also over failed ones. */
+    readonly startAt: (trigger: string, project: string | undefined, readTo: number) => Promise<void>;
     /** Moves that place forward. It never goes back. */
     readonly complete: (read: {
       readonly trigger: string;

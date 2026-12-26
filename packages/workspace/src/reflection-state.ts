@@ -28,23 +28,25 @@ const PER_TURN_JOB = `jobs.idempotency_key
 const NOT_LEARNED = `NOT EXISTS (SELECT 1 FROM jobs WHERE ${PER_TURN_JOB} AND jobs.status = 'completed')`;
 /**
  * A turn that the trigger itself started, in a session of its own or in one that it wakes. A run that
- * read those would find its own work new each time.
+ * read those would find its own work new each time. The recorded run says which trigger it was, because
+ * another one may wake the same session. The session says it only when that record is gone.
  */
-const STARTED_BY_TRIGGER = `(
-  (json_extract(sessions.metadata_json, '$.trigger.name') IS ? AND NOT EXISTS (
-    SELECT 1 FROM messages AS prompt
-    WHERE prompt.message_id = turns.turn_id || ':user' AND json_extract(prompt.metadata_json, '$.origin') IS NOT 'trigger'))
-  OR EXISTS (
-    SELECT 1 FROM messages AS prompt
+const STARTED_BY_TRIGGER = `COALESCE(
+  (SELECT runs.trigger_name FROM messages AS prompt
     JOIN trigger_runs AS runs ON runs.intent_id = json_extract(prompt.metadata_json, '$.sourceIntentId')
-    WHERE prompt.message_id = turns.turn_id || ':user' AND runs.trigger_name = ?))`;
+    WHERE prompt.message_id = turns.turn_id || ':user'),
+  CASE WHEN EXISTS (
+    SELECT 1 FROM messages AS prompt
+    WHERE prompt.message_id = turns.turn_id || ':user' AND json_extract(prompt.metadata_json, '$.origin') IS NOT 'trigger')
+  THEN NULL ELSE json_extract(sessions.metadata_json, '$.trigger.name') END) IS ?`;
 
 /** Settled turns after a place in their order, of sessions that still exist. An index finds them. */
-const windowQuery = ({ after = 0, since, project, reader }: TurnWindow) => {
+const windowQuery = ({ after = 0, since, project, sessionId, reader }: TurnWindow) => {
   const conditions: (readonly [string, ...string[]])[] = [
     ...(since === undefined ? [] : [["turns.settled_at >= ?", since] as const]),
     ...(project === undefined ? [] : [["sessions.project_root = ?", project] as const]),
-    ...(reader === undefined ? [] : [[`NOT ${STARTED_BY_TRIGGER}`, reader, reader] as const]),
+    ...(sessionId === undefined ? [] : [["turns.session_id = ?", sessionId] as const]),
+    ...(reader === undefined ? [] : [[`NOT (${STARTED_BY_TRIGGER})`, reader] as const]),
     ...(reader === REFLECTION_TRIGGER && since === undefined ? [[NOT_LEARNED] as const] : []),
   ];
   return {
@@ -116,6 +118,10 @@ export function createTurnReadStore(database: WorkspaceDatabase): OperationalRep
         .get(trigger, project);
       return row === undefined ? undefined : requiredNumber(row, "read_to");
     },
+    startAt: async (trigger, project, readTo) => {
+      db.prepare(`INSERT INTO turn_reads(trigger_name, project_root, read_to) VALUES (?, ?, ?)
+        ON CONFLICT(trigger_name, project_root) DO NOTHING`).run(trigger, project ?? "", readTo);
+    },
     // CROSS JOIN keeps this order, which starts with the few new turns and not with every call.
     listRunCalls: async ({ trigger, tool, after = 0 }) =>
       db
@@ -126,7 +132,7 @@ export function createTurnReadStore(database: WorkspaceDatabase): OperationalRep
             AND json_type(sessions.metadata_json, '$.trigger.dryRun') IS NULL
             AND calls.tool_name = ? AND calls.status = 'completed'
           ORDER BY turns.settled_sequence, calls.action_sequence`)
-        .all(after, trigger, trigger, tool)
+        .all(after, trigger, tool)
         .map(decodeToolCall),
     // Two runs of a webhook may end in another order than they read.
     complete: async ({ trigger, project = "", readTo, turnId, turns, finishedAt }) => {

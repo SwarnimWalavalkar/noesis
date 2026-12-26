@@ -3,7 +3,8 @@
 CREATE TABLE turn_reads (
   trigger_name TEXT NOT NULL,
   project_root TEXT NOT NULL,
-  -- The last settled turn that a completed run was shown. 0 is before every turn.
+  -- The last settled turn that a completed run was shown, or the one before the start of the first run.
+  -- 0 is before every turn.
   read_to INTEGER NOT NULL CHECK (read_to >= 0),
   -- The run that read last, how many turns it read, and when it ended. Missing before the first one.
   turn_id TEXT,
