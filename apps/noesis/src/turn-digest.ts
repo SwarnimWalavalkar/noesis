@@ -7,6 +7,7 @@ import {
   type MessageRecord,
   type NoesisWorkspaceStore,
   type SettledTurnRecord,
+  type ToolCallRecord,
   type TurnWindow,
   turnStartedBy,
 } from "@noesis/workspace";
@@ -49,7 +50,7 @@ const said = (message: MessageRecord, limit: number): string =>
 const jsonBytes = (value: Parameters<typeof toJsonValue>[0]): number =>
   Buffer.byteLength(JSON.stringify(value));
 /** The first items that fit into a number of bytes together. */
-function firstWithin<Item extends object>(items: readonly Item[], limit: number): readonly Item[] {
+export function firstWithin<Item extends object>(items: readonly Item[], limit: number): readonly Item[] {
   let used = 0;
   const end = items.findIndex((item) => (used += jsonBytes(item) + 1) > limit);
   return end < 0 ? items : items.slice(0, end);
@@ -100,6 +101,13 @@ const DigestTurnSchema = z.strictObject({
 const ExecuteResultSchema = z.looseObject({
   content: z.array(z.looseObject({ type: z.literal("text"), text: z.string() })),
 });
+/** What the `execute` calls among these gave to the model. */
+export const shownToModel = (calls: readonly ToolCallRecord[]): readonly string[] =>
+  calls.flatMap(({ toolName, status, response }) =>
+    toolName === WRAPPER_TOOL && status === "completed"
+      ? (ExecuteResultSchema.safeParse(response).data?.content ?? []).map(({ text }) => text)
+      : [],
+  );
 type DigestTurn = z.infer<typeof DigestTurnSchema>;
 
 const DigestSchema = z.strictObject({
@@ -667,11 +675,7 @@ export function createTurnDigest(options: TurnDigestOptions) {
         );
       }
       if (!readings.has(reader.sessionId)) return;
-      for (const call of calls) {
-        const shown = ExecuteResultSchema.safeParse(call.response);
-        if (call.toolName !== "execute" || !shown.success) continue;
-        for (const { text } of shown.data.content) markShown(reader.sessionId, text);
-      }
+      for (const text of shownToModel(calls)) markShown(reader.sessionId, text);
     },
     /**
      * Ends a turn. Only one that completed, with no agent of it still at work, moves its trigger, and

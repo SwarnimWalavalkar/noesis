@@ -660,7 +660,7 @@ export function createCapabilityPublisher(options: CreateCapabilityPublisherOpti
         ? Object.freeze({
             status: "library_changed" as const,
             message:
-              "Nothing was created. These Capabilities are new or changed since this turn began. Read them, and then, in a later execute call, revise the one that covers this, leave it, or create yours again.",
+              "Nothing was created. These Capabilities are new or changed since this turn began. Return `changed` from execute to read them, or they come back. Then, in a later execute call, revise the one that covers this, leave it, or create yours again.",
             changed: [...changed],
           })
         : await publishWithFolder(decision, context, signal, undefined);

@@ -2053,6 +2053,21 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
     const at = (day: number, hour: number) => new Date(2026, 2, day, hour, 0, 1);
     let now = at(2, 1);
     const execute = (source: string) => controlledToolCallResponse("execute", { source }, randomUUID());
+    const creation = (name: string) => ({
+      decision: "create",
+      proposal: {
+        name,
+        description: name,
+        applicability: `Writing ${name}`,
+        summary: name,
+        rationale: name,
+        anticipatedEffect: name,
+        effects: [{ kind: "instruction", content: name }],
+        scope: "global",
+        consequence: "ordinary",
+        consequenceDescription: "Only guidance changes.",
+      },
+    });
     /** What became of each attempt to publish or judge, by its name. */
     const attempts = (calls: Record<string, readonly string[] | undefined>, judged: string) => `
       const outcome = async (call) => await call().then(
@@ -2060,12 +2075,7 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
       const tried = {};
       for (const [name, evidenceTurns] of ${JSON.stringify(Object.entries(calls).map(([name, turns]) => [name, turns ?? null]))})
         tried[name] = await outcome(() => tools.capabilities.refine({
-          decision: "create",
-          proposal: {
-            name, description: name, applicability: "Writing " + name, summary: name, rationale: name,
-            anticipatedEffect: name, effects: [{ kind: "instruction", content: name }], scope: "global",
-            consequence: "ordinary", consequenceDescription: "Only guidance changes.",
-          },
+          ...JSON.parse(${JSON.stringify(JSON.stringify(creation("NAME")))}.replaceAll("NAME", name)),
           ...(evidenceTurns && { evidenceTurns }),
         }));
       tried.judged = await outcome(() => tools.capabilities.record_outcomes({ outcomes: [
@@ -2235,6 +2245,9 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
         await say(root, "Learn this.");
         return tryAll();
       },
+      // The program kept the answer to itself, so nothing was seen yet.
+      tryAll,
+      () => `return await tools.capabilities.refine(${JSON.stringify(creation("eighth"))});`,
       tryAll,
     ];
     await host.interact(mine, { type: "submit", text: "Look back yourself." });
@@ -2248,20 +2261,21 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
     expect(results[2]).toMatch(
       /"third":"library_changed","fourth":"library_changed","fifth":"library_changed"/u,
     );
+    expect(results[3]).toContain('"third":"library_changed"');
     expect(
       (await workspace.operational.toolCalls.listForSession(mine)).find(
         ({ toolName }) => toolName === "capabilities.refine",
       )?.response,
     ).toMatchObject({ output: { changed: [{ name: "meanwhile", guidance: "meanwhile" }] } });
-    expect(results[3]).toContain(
+    expect(results[5]).toContain(
       '"third":"activated","fourth":"failed: Only one Capability decision of a turn',
     );
-    expect(results[3]).toContain('"fifth":"activated"');
-    expect(results[3]).toContain(
+    expect(results[5]).toContain('"fifth":"activated"');
+    expect(results[5]).toContain(
       `"sixth":"failed: Turn ${inAlpha} has not ended, or this turn has not read it`,
     );
-    expect(results[3]).toContain('"seventh":"failed: evidenceTurns is for earlier turns.');
-    expect(results[3]).toContain('"judged":"not_loaded"');
+    expect(results[5]).toContain('"seventh":"failed: evidenceTurns is for earlier turns.');
+    expect(results[5]).toContain('"judged":"not_loaded"');
 
     // Whoever reads a turn later sees what was already learned from it.
     results.length = 0;

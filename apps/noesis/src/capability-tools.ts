@@ -31,7 +31,7 @@ import {
 } from "@noesis/learning";
 import { defineTool, type ToolDefinition } from "@noesis/tools";
 import { folderProgramFilesForExport } from "./program-library.ts";
-import { cut } from "./turn-digest.ts";
+import { cut, firstWithin, shownToModel } from "./turn-digest.ts";
 import type { CapabilityLifecyclePageCursor, NoesisWorkspaceStore } from "@noesis/workspace";
 import { z } from "zod";
 
@@ -40,8 +40,9 @@ const DEFAULT_INSPECTION_PAGE_SIZE = 10;
 const MAX_INSPECTION_PAGE_SIZE = 25;
 const DEFAULT_MATERIAL_CHARACTERS = 8_000;
 const MAX_MATERIAL_CHARACTERS = 16_000;
-/** What was published meanwhile fits into what one result shows. The next attempt gives the rest. */
+/** What was published meanwhile fits into what one result shows. A later attempt gives the rest. */
 const UNSEEN_CAPABILITIES = 5;
+const UNSEEN_BYTES = 24_000;
 const UNSEEN_GUIDANCE_CHARACTERS = 4_000;
 const PaginationInputFields = {
   cursor: z.number().int().nonnegative().optional(),
@@ -722,7 +723,7 @@ export function createCapabilityTools(options: CreateCapabilityToolsOptions): re
     name: "capabilities.refine",
     label: "Refine Capability",
     description:
-      "Publish one complete foreground Capability decision exactly as authored. The host supplies authoritative turn evidence and performs immutable recording, stale-write checks, gating, and binding updates without another model call. evidenceTurns cites earlier turns the decision rests on. Each must have ended, and an earlier execute call of this turn must have returned it from history.digest, or it is in this session. A turn may publish one decision that rests on itself, and any number that cite earlier turns. A turn that a trigger started and that read on from its last run with history.digest must cite turns from there for each decision. `library_changed` means that nothing was created, because somebody else published the Capabilities in `changed` while this turn worked. Return them, and decide again in a later execute call.",
+      "Publish one complete foreground Capability decision exactly as authored. The host supplies authoritative turn evidence and performs immutable recording, stale-write checks, gating, and binding updates without another model call. evidenceTurns cites earlier turns the decision rests on. Each must have ended, and an earlier execute call of this turn must have returned it from history.digest, or it is in this session. A turn may publish one decision that rests on itself, and any number that cite earlier turns. A turn that a trigger started and that read on from its last run with history.digest must cite turns from there for each decision. `library_changed` means that nothing was created, because somebody else published the Capabilities in `changed` while this turn worked. Return `changed` from execute, and decide again in a later execute call. They come back until you did.",
     inputSchema: CapabilityRefineInputSchema,
     outputSchema: CapabilityRefinementResultSchema,
     effect: (decision) => ({
@@ -849,15 +850,23 @@ export function createCapabilityTools(options: CreateCapabilityToolsOptions): re
         throw new Error(
           "Cite turns of one project only to publish for that project, and never for one session",
         );
-      /** Only what an earlier execute call returned can have been seen, and that is read from its record. */
+      /** What others published since this turn began, without what its model got from `execute` since. */
       const unseen = async (): Promise<readonly UnseenCapability[]> => {
         const seen = new Set<string>();
         const own = new Set<string>();
-        for (const { executionId, response } of refinementCalls) {
+        const texts = shownToModel(turnCalls);
+        const wasShown = ({ capabilityId, guidance }: UnseenCapability): boolean => {
+          const printed = JSON.stringify(guidance).slice(1, -1);
+          const forms = [guidance, printed, JSON.stringify(printed).slice(1, -1)];
+          return texts.some(
+            (text) => text.includes(capabilityId) && forms.some((form) => text.includes(form)),
+          );
+        };
+        for (const { response } of refinementCalls) {
           const output = publishedAs(response);
           if (output?.status === "library_changed") {
-            if (executionId !== context.executionId)
-              for (const { capabilityRevisionId } of output.changed) seen.add(capabilityRevisionId);
+            for (const capability of output.changed)
+              if (wasShown(capability)) seen.add(capability.capabilityRevisionId);
           } else if (output && "capabilityId" in output && output.status !== "stale")
             own.add(output.capabilityId);
         }
@@ -890,7 +899,7 @@ export function createCapabilityTools(options: CreateCapabilityToolsOptions): re
             ];
           }),
         );
-        return described.flat();
+        return firstWithin(described.flat(), UNSEEN_BYTES);
       };
       const interpretation =
         decision.decision === "create" || decision.decision === "revise"
