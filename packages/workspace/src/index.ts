@@ -34,6 +34,7 @@ export type {
   SubAgentTaskRecord,
   SubAgentTimelineRecord,
   ToolCallRecord,
+  ReceivedDeliveryRecord,
   TriggerRunRecord,
   UnreadResultRecord,
   UserIntentMode,

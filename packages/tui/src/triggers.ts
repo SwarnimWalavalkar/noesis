@@ -18,14 +18,23 @@ const oneLine = (text: string): string => safeTerminalText(text).replace(/\s+/gu
 const triggerStatus = ({ error, enabled }: TriggerSummary): string =>
   error !== undefined ? "error" : enabled ? "on" : "off";
 
+const triggerStart = ({ schedule, webhook }: TriggerSummary): string =>
+  schedule ? `${oneLine(schedule.words)} (${schedule.timezone})` : webhook ? `${webhook.scheme} webhook` : "";
+
 /** Everything there is to say about one trigger, as `noesis triggers` prints it. */
 export function describeTrigger(trigger: TriggerSummary): readonly string[] {
-  const { error, schedule, project, session, nextRun, lastRun, skipped } = trigger;
+  const { error, webhook, project, session, nextRun, lastRun, skipped } = trigger;
+  const start = triggerStart(trigger);
   const fact = (name: string, value: string | undefined): readonly string[] =>
     value === undefined ? [] : [`  ${name.padEnd(8)} ${oneLine(value)}`];
   return [
-    `${trigger.name} · ${triggerStatus(trigger)}${schedule ? ` · ${oneLine(schedule.words)} (${schedule.timezone})` : ""}`,
+    `${trigger.name} · ${triggerStatus(trigger)}${start ? ` · ${start}` : ""}`,
     ...fact("error", error),
+    ...fact(
+      "webhook",
+      webhook &&
+        `${webhook.path} · secret ${webhook.secret} ${webhook.secretIsSet ? "is set" : "is not set"}`,
+    ),
     ...fact("next", nextRun && localTime(nextRun)),
     ...fact(
       "last",
@@ -153,7 +162,7 @@ export function createTuiTriggersOrchestration(input: {
         const room = Math.max(1, Math.floor(input.height() * 0.9) - detail.length - 7);
         const first = Math.max(0, Math.min(index - Math.floor(room / 2), triggers.length - room));
         const rows = triggers.slice(first, first + room).map((trigger) => {
-          const words = trigger.schedule?.words ?? "";
+          const words = trigger.schedule?.words ?? triggerStart(trigger);
           const line = `${trigger === selected ? "›" : " "} ${trigger.name.padEnd(20)} ${triggerStatus(trigger).padEnd(6)} ${oneLine(words)}`;
           return trigger === selected ? styled(colorEnabled, ANSI.bold, line) : line;
         });
@@ -162,7 +171,9 @@ export function createTuiTriggersOrchestration(input: {
           ...(paused
             ? [styled(colorEnabled, ANSI.yellow, `All of them are paused. ${oneLine(paused.reason)}`)]
             : []),
-          ...(rows.length > 0 ? rows : ["There are no triggers. Ask Noesis to do something on a schedule."]),
+          ...(rows.length > 0
+            ? rows
+            : ["There are no triggers. Ask Noesis to do something on a schedule or when a webhook arrives."]),
           "",
           ...detail,
           ...(notice === undefined ? [] : [styled(colorEnabled, ANSI.yellow, notice)]),

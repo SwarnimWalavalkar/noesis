@@ -204,7 +204,7 @@ export async function compareDryRun(
     ?.content.trim();
   return [
     `Dry run of reflection. The pass read ${String(inWindow.size)} of ${String(dryRun.waiting)} turns${settled[0] ? `, ${settled[0].slice(0, 16)} to ${settled.at(-1)?.slice(0, 16) ?? ""} UTC` : ""}.`,
-    "None of its decisions was carried out, and its own code could write no files and start no programs. It could still use the network and signal other processes, and only the action review, when that is on, judged this.",
+    "None of its decisions was carried out, and its own code could write no files and start no programs. It could still change the times and permissions of files, use the network, and signal other processes, and only the action review, when that is on, judged this.",
     ...(ended === "completed" ? [] : ["The pass did not finish, so what it decided is not all of it."]),
     "",
     "THE PASS would have made these Capability decisions:",

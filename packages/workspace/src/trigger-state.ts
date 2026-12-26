@@ -7,7 +7,12 @@ import {
   requiredString,
   type WorkspaceDatabase,
 } from "./database.ts";
-import type { OperationalRepositories, TriggerRunRecord, UnreadResultRecord } from "./types.ts";
+import type {
+  OperationalRepositories,
+  ReceivedDeliveryRecord,
+  TriggerRunRecord,
+  UnreadResultRecord,
+} from "./types.ts";
 
 const ResultSchema = z.enum(["completed", "failed"]);
 
@@ -76,9 +81,38 @@ const decodeUnread = (row: DatabaseRow): UnreadResultRecord => {
 const RUNS = `SELECT runs.*, intents.status AS intent_status FROM trigger_runs AS runs
   LEFT JOIN user_intents AS intents ON intents.intent_id = runs.intent_id`;
 
+const decodeReceivedDelivery = (row: DatabaseRow): ReceivedDeliveryRecord =>
+  Object.freeze({
+    trigger: requiredString(row, "trigger_name"),
+    deliveryId: requiredString(row, "delivery_id"),
+    receivedAt: requiredString(row, "received_at"),
+    intentId: requiredString(row, "intent_id"),
+    body: Object.freeze({
+      kind: "artifact_file" as const,
+      artifactId: requiredString(row, "artifact_id"),
+      path: requiredString(row, "path"),
+      mediaType: requiredString(row, "media_type"),
+    }),
+  });
+
 /** What happened to triggers and to the work they started. None of it repeats what a trigger's file says. */
 export function createTriggerStateStore(database: WorkspaceDatabase): OperationalRepositories["triggers"] {
   const db = database.connection;
+  const refusesDelivery = (trigger: string, deliveryId: string, maxWaiting: number) => {
+    // One that was skipped never ran, so its sender may send it again.
+    const known = db
+      .prepare(`SELECT 1 FROM webhook_deliveries
+         WHERE trigger_name = ? AND delivery_id = ? AND state != 'skipped'`)
+      .get(trigger, deliveryId);
+    if (known !== undefined) return "repeated";
+    const waiting = db
+      .prepare(`SELECT COUNT(*) AS waiting FROM webhook_deliveries AS deliveries
+         LEFT JOIN user_intents AS intents ON intents.intent_id = deliveries.intent_id
+         WHERE deliveries.trigger_name = ?
+           AND (deliveries.state = 'received' OR (deliveries.state = 'admitted' AND intents.status = 'pending'))`)
+      .get(trigger);
+    return requiredNumber(waiting, "waiting") >= maxWaiting ? "full" : undefined;
+  };
   return Object.freeze({
     listRuns: async () => db.prepare(`${RUNS} ORDER BY runs.trigger_name`).all().map(decodeRun),
     recordFire: async ({ name, scheduledAt, intentId, sessionId, firedAt }) => {
@@ -133,6 +167,46 @@ export function createTriggerStateStore(database: WorkspaceDatabase): Operationa
            ORDER BY created_at DESC LIMIT 1`)
         .get(trigger, name, projectRoot ?? null);
       return row === undefined ? undefined : requiredString(row, "session_id");
+    },
+    checkDelivery: async ({ trigger, deliveryId, maxWaiting }) =>
+      refusesDelivery(trigger, deliveryId, maxWaiting),
+    recordDelivery: async ({ trigger, deliveryId, receivedAt, intentId, body, maxWaiting }) =>
+      database.transaction(() => {
+        const refusal = refusesDelivery(trigger, deliveryId, maxWaiting);
+        if (refusal !== undefined) return refusal;
+        db.prepare(`INSERT INTO webhook_deliveries(
+             trigger_name, delivery_id, received_at, state, intent_id, artifact_id
+           ) VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(trigger_name, delivery_id) DO UPDATE SET
+             received_at = excluded.received_at, state = excluded.state,
+             intent_id = excluded.intent_id, artifact_id = excluded.artifact_id`).run(
+          trigger,
+          deliveryId,
+          receivedAt,
+          body ? "received" : "skipped",
+          intentId,
+          body?.artifactId ?? null,
+        );
+        return undefined;
+      }),
+    listReceivedDeliveries: async () =>
+      database.transaction(() => {
+        // The process may have died right after it stored the item.
+        db.prepare(`UPDATE webhook_deliveries SET state = 'admitted'
+           WHERE state = 'received'
+             AND EXISTS (SELECT 1 FROM user_intents WHERE user_intents.intent_id = webhook_deliveries.intent_id)`).run();
+        return db
+          .prepare(`SELECT deliveries.*, artifacts.path, artifacts.media_type
+             FROM webhook_deliveries AS deliveries JOIN artifacts USING (artifact_id)
+             WHERE deliveries.state = 'received' ORDER BY deliveries.received_at, deliveries.rowid`)
+          .all()
+          .map(decodeReceivedDelivery);
+      }),
+    settleDelivery: async (intentId, state) => {
+      db.prepare("UPDATE webhook_deliveries SET state = ? WHERE intent_id = ?").run(state, intentId);
+    },
+    deleteDeliveries: async (before) => {
+      db.prepare("DELETE FROM webhook_deliveries WHERE state != 'received' AND received_at < ?").run(before);
     },
     listUnread: async () =>
       db

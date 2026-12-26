@@ -51,6 +51,7 @@ export interface TurnInteractionIntentStore {
     readonly sessionId: string;
     readonly targetTurnId: string;
     readonly claimedAt: string;
+    readonly onlyFromClients?: boolean;
   }) => Promise<UserIntentRecord | undefined>;
   readonly promoteNewestPendingToSteer: (request: {
     readonly sessionId: string;
@@ -171,6 +172,15 @@ export interface TurnInteractionControllerOptions {
   readonly interrupt: (sessionId: string) => Promise<void>;
   /** Receives every event of every session, in order. */
   readonly onEvent?: (event: TurnInteractionEvent) => void;
+  /**
+   * Asked before a turn takes an item that no client sent. False leaves the item in the queue, and
+   * `resume-queue` asks again. What was taken is given back when there was no item for it, and
+   * otherwise when the turn has settled.
+   */
+  readonly unattended?: {
+    readonly takePlace: (sessionId: string) => Promise<boolean>;
+    readonly leavePlace: (sessionId: string) => void;
+  };
   /** Source of collaboration reminders that may wake an idle, unpaused session. */
   readonly collaboration?: {
     readonly claim: (sessionId: string, turnId: string) => Promise<CollaborationTurnInput | undefined>;
@@ -185,8 +195,8 @@ export interface TurnInteractionController {
     options?: InteractionDispatchOptions,
     source?: UserIntentSource,
   ) => Promise<InteractionDispatchResult>;
-  /** Takes a message that has not started yet out of the queue for good. */
-  readonly withdraw: (sessionId: string, intentId: string) => Promise<void>;
+  /** Takes a message out of the queue for good. False means that it started already, or is gone. */
+  readonly withdraw: (sessionId: string, intentId: string) => Promise<boolean>;
   /**
    * Ask an idle session to drain pending collaboration reminders. A queue paused by interrupt,
    * failure, or recovery stays paused and returns false; its reminders join the next turn the user
@@ -298,16 +308,17 @@ export function createTurnInteractionController(
       .then(() => undefined);
     await state.recovery;
   };
-  const snapshot = async (
+  /** What the queue shows: everything that waits, oldest first. */
+  const listQueue = async (
     sessionId: string,
     state: SessionInteractionState,
-  ): Promise<InteractionSnapshot> => {
+  ): Promise<readonly UserIntentRecord[]> => {
     const [pending, held, dispatching] = await Promise.all([
       options.intents.listPending(sessionId),
       options.intents.listHeld(sessionId),
       options.intents.listDispatching(sessionId),
     ]);
-    const available = [
+    return [
       ...pending,
       ...held,
       ...dispatching.filter(
@@ -320,6 +331,12 @@ export function createTurnInteractionController(
       (left, right) =>
         left.queueSequence - right.queueSequence || left.intentId.localeCompare(right.intentId),
     );
+  };
+  const snapshot = async (
+    sessionId: string,
+    state: SessionInteractionState,
+  ): Promise<InteractionSnapshot> => {
+    const available = await listQueue(sessionId, state);
     // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
     return Object.freeze(
       createConditionalObject({
@@ -525,13 +542,15 @@ export function createTurnInteractionController(
       state.wakeRequested = false;
       const turnId = options.createTurnId();
       const cancellationGenerationAtClaim = state.cancellationGeneration;
-      const claimed = await options.intents.claimOldestPending({
-        sessionId,
-        targetTurnId: turnId,
-        claimedAt: now(),
-      });
+      const claim = { sessionId, targetTurnId: turnId, claimedAt: now() };
+      // What a person sent goes first and needs no place.
+      let claimed = await options.intents.claimOldestPending({ ...claim, onlyFromClients: true });
+      if (!claimed && (!options.unattended || (await options.unattended.takePlace(sessionId)))) {
+        claimed = await options.intents.claimOldestPending(claim);
+        if (!claimed) options.unattended?.leavePlace(sessionId);
+      }
       if (!claimed) {
-        // User intents always go first; pending collaboration reminders wake an otherwise idle session.
+        // Pending collaboration reminders wake an otherwise idle session.
         const collaboration = await options.collaboration?.claim(sessionId, turnId);
         if (!collaboration) return;
         if (closed || waits(state) || state.cancellationGeneration !== cancellationGenerationAtClaim) {
@@ -548,6 +567,7 @@ export function createTurnInteractionController(
           intentId: claimed.intentId,
           releasedAt: now(),
         });
+        options.unattended?.leavePlace(sessionId);
         if (!released) throw new Error(`Cancelled claim ${claimed.intentId} could not be released`);
         if (!closed) await notifyState(sessionId, state);
         return;
@@ -841,8 +861,8 @@ export function createTurnInteractionController(
         });
       }
       if (command.type === "restore-newest") {
-        const available = (await snapshot(sessionId, state)).pending;
-        const newest = available.at(-1);
+        // What a trigger brought is not the user's to edit.
+        const newest = (await listQueue(sessionId, state)).findLast(({ source: from }) => from === "client");
         let restored: UserIntentRecord | undefined;
         if (newest?.status === "held" && state.active) {
           const released = await options.intents.releaseHeldSteer({
@@ -1148,10 +1168,11 @@ export function createTurnInteractionController(
   };
   const withdraw: TurnInteractionController["withdraw"] = async (sessionId, intentId) => {
     const state = stateFor(sessionId);
-    await serialize(state, async () => {
+    return await serialize(state, async () => {
       await ensureRecovered(sessionId, state);
-      await options.intents.withdraw({ sessionId, intentId, withdrawnAt: now() });
+      const withdrawn = await options.intents.withdraw({ sessionId, intentId, withdrawnAt: now() });
       await notifyState(sessionId, state);
+      return withdrawn !== undefined;
     });
   };
   const close = (): Promise<void> => {

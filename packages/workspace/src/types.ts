@@ -125,6 +125,15 @@ export interface TriggerRunRecord {
   readonly skipped?: { readonly at: string; readonly reason: string };
 }
 
+/** A webhook delivery that was acknowledged and has no inbox item yet. */
+export interface ReceivedDeliveryRecord {
+  readonly trigger: string;
+  readonly deliveryId: string;
+  readonly receivedAt: string;
+  readonly intentId: string;
+  readonly body: ArtifactFileRef;
+}
+
 /** The name of the trigger that runs reflection. The turns it starts are never part of what it reads. */
 export const REFLECTION_TRIGGER = "reflect";
 /** Starts the idempotency key of the job that reflects on one turn, before its session and turn. */
@@ -620,10 +629,12 @@ export interface OperationalRepositories {
     readonly listHeld: (sessionId: string) => Promise<readonly UserIntentRecord[]>;
     readonly listDispatching: (sessionId: string) => Promise<readonly UserIntentRecord[]>;
     readonly listUnresolved: (sessionId: string) => Promise<readonly UserIntentRecord[]>;
+    /** What a client sent goes first, whenever it came. */
     readonly claimOldestPending: (request: {
       readonly sessionId: string;
       readonly targetTurnId: string;
       readonly claimedAt: string;
+      readonly onlyFromClients?: boolean;
     }) => Promise<UserIntentRecord | undefined>;
     readonly promoteNewestPendingToSteer: (request: {
       readonly sessionId: string;
@@ -736,6 +747,26 @@ export interface OperationalRepositories {
       readonly name: string;
       readonly projectRoot?: string;
     }) => Promise<string | undefined>;
+    /** Why a delivery of this trigger would not be recorded now, if that is so. */
+    readonly checkDelivery: (delivery: {
+      readonly trigger: string;
+      readonly deliveryId: string;
+      readonly maxWaiting: number;
+    }) => Promise<"repeated" | "full" | undefined>;
+    /** Records a delivery, or why not. Without a body it is recorded as skipped. */
+    readonly recordDelivery: (delivery: {
+      readonly trigger: string;
+      readonly deliveryId: string;
+      readonly receivedAt: string;
+      readonly intentId: string;
+      readonly body?: ArtifactFileRef;
+      readonly maxWaiting: number;
+    }) => Promise<"repeated" | "full" | undefined>;
+    /** The deliveries that still need an inbox item, oldest first. */
+    readonly listReceivedDeliveries: () => Promise<readonly ReceivedDeliveryRecord[]>;
+    readonly settleDelivery: (intentId: string, state: "admitted" | "skipped") => Promise<void>;
+    /** Forgets settled deliveries that came before a time. */
+    readonly deleteDeliveries: (before: string) => Promise<void>;
     readonly listUnread: () => Promise<readonly UnreadResultRecord[]>;
     readonly putUnread: (result: Omit<UnreadResultRecord, "sessionTitle">) => Promise<void>;
     /**

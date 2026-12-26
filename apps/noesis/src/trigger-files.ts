@@ -1,6 +1,7 @@
 import { mkdir, readdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
 import { basename, isAbsolute, join } from "node:path";
 import { frontmatterValue, readFrontmatter } from "@noesis/domain";
+import { REFLECTION_TRIGGER } from "@noesis/workspace";
 import { Cron } from "croner";
 import { z } from "zod";
 
@@ -23,7 +24,42 @@ const isTimezone = (timezone: string): boolean => {
   }
 };
 
-/** What the frontmatter may say. Every value is text, because that is what a line of a file holds. */
+/** How a sender signs what it sends. */
+export const WEBHOOK_SCHEMES = ["github", "slack", "standard"] as const;
+export type WebhookScheme = (typeof WEBHOOK_SCHEMES)[number];
+
+/** The name a trigger file gives its secret. The secret itself is never in the file. */
+export const WebhookSecretNameSchema = z
+  .string()
+  .regex(NAME, "may hold only lowercase letters, digits, - and _, up to 64 of them");
+
+/**
+ * Where to look in a delivery, and the values it may have there. A path goes into the JSON body, and one
+ * that starts with `header.` names a header, in any case. It compares one value, so a list or an object
+ * in the delivery never matches.
+ */
+const ConditionsSchema = z
+  .record(
+    z
+      .string()
+      .refine((path) => path.split(".").every(Boolean), "must be a path such as repository.full_name")
+      .transform((path) => (/^header\./iu.test(path) ? path.toLowerCase() : path)),
+    z.array(z.string(), "needs a value, or several as [opened, reopened]").min(1),
+  )
+  .refine((conditions) => Object.keys(conditions).length > 0, "needs an entry on its own line below it");
+export type WebhookConditions = z.output<typeof ConditionsSchema>;
+
+const common = {
+  /** `fresh` gives every run its own session. Any other name is one session that they share. */
+  session: z.string().trim().min(1).max(100).default("fresh"),
+  project: z.string().refine(isAbsolute, "must be an absolute directory").exactOptional(),
+  enabled: z
+    .enum(["true", "false"])
+    .default("true")
+    .transform((enabled) => enabled === "true"),
+};
+
+/** What the frontmatter may say. Single values are text, because that is what a line of a file holds. */
 const TriggerSettingsSchema = z.discriminatedUnion("source", [
   z.strictObject({
     source: z.literal("cron"),
@@ -32,16 +68,22 @@ const TriggerSettingsSchema = z.discriminatedUnion("source", [
       .string()
       .refine(isTimezone, "must be an IANA time zone such as Europe/Berlin")
       .default(() => Intl.DateTimeFormat().resolvedOptions().timeZone),
-    /** `fresh` gives every run its own session. Any other name is one session that they share. */
-    session: z.string().trim().min(1).max(100).default("fresh"),
-    project: z.string().refine(isAbsolute, "must be an absolute directory").exactOptional(),
-    enabled: z
-      .enum(["true", "false"])
-      .default("true")
-      .transform((enabled) => enabled === "true"),
+    ...common,
+  }),
+  z.strictObject({
+    source: z.literal("webhook"),
+    scheme: z.enum(WEBHOOK_SCHEMES),
+    secret: WebhookSecretNameSchema,
+    /** A delivery starts a run only when every one of these matches. */
+    filter: ConditionsSchema.exactOptional(),
+    /** A delivery that matches any of these is dropped. */
+    ignore: ConditionsSchema.exactOptional(),
+    ...common,
   }),
 ]);
 export type TriggerSettings = z.output<typeof TriggerSettingsSchema>;
+export type CronSettings = Extract<TriggerSettings, { readonly source: "cron" }>;
+export type WebhookSettings = Extract<TriggerSettings, { readonly source: "webhook" }>;
 
 export type TriggerFile = {
   readonly name: string;
@@ -90,7 +132,7 @@ function instantOf(timezone: string, shown: number): number | undefined {
  * The first due time after `after`. A five-field schedule is never due more than once a minute. When
  * the clocks go forward, the times they jump over are due once, at the end of the jump.
  */
-export function nextDue(settings: TriggerSettings, after: Date): Date | undefined {
+export function nextDue(settings: CronSettings, after: Date): Date | undefined {
   const { schedule, timezone } = settings;
   const next = (zone: string, from: Date) =>
     new Cron(schedule, { mode: "5-part", timezone: zone, paused: true }).nextRun(from) ?? undefined;
@@ -128,6 +170,45 @@ export function scheduleInWords(expression: string): string {
   return `${days} at ${hours.map((value) => `${value.padStart(2, "0")}:${minute.padStart(2, "0")}`).join(" and ")}`;
 }
 
+const LIST_ITEM = /\s*("(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^\s"',[\]][^,[\]]*)\s*(,|$)/uy;
+/** One value, or several as `[one, two]`. Undefined when the quotes or the commas do not fit. */
+function valuesOf(text: string): readonly (string | undefined)[] | undefined {
+  if (!text.startsWith("[")) return text ? [frontmatterValue(text)] : undefined;
+  if (!text.endsWith("]")) return undefined;
+  const items = text.slice(1, -1);
+  const values: (string | undefined)[] = [];
+  LIST_ITEM.lastIndex = 0;
+  while (LIST_ITEM.lastIndex < items.length) {
+    const match = LIST_ITEM.exec(items);
+    if (!match?.[1]) return undefined;
+    values.push(frontmatterValue(match[1].trim()));
+  }
+  return values;
+}
+
+/** These mean something else to JavaScript, so a condition on one would get lost. */
+const RESERVED = /(?:^|[."'])(__proto__|constructor|prototype)(?:$|[."'])/u;
+const GROUP = /^(filter|ignore)$/u;
+const CONDITION = /^(filter|ignore)\.(.+)$/u;
+/** Puts the indented lines below `filter` and `ignore` together, and takes the quotes off the rest. */
+function settingsOf(fields: ReadonlyMap<string, string>) {
+  const settings = new Map<string, string | undefined>();
+  const conditions = new Map<string, Map<string, ReturnType<typeof valuesOf>>>();
+  for (const [key, value] of fields) {
+    const [, group, path] = CONDITION.exec(key) ?? (value === "" ? (GROUP.exec(key) ?? []) : []);
+    if (group === undefined) settings.set(key, frontmatterValue(value));
+    else {
+      const entries = conditions.get(group) ?? new Map<string, ReturnType<typeof valuesOf>>();
+      conditions.set(group, entries);
+      if (path !== undefined) entries.set(frontmatterValue(path) ?? path, valuesOf(value));
+    }
+  }
+  return {
+    ...Object.fromEntries(settings),
+    ...Object.fromEntries(Array.from(conditions, ([group, entries]) => [group, Object.fromEntries(entries)])),
+  };
+}
+
 export function parseTriggerFile(path: string, text: string): TriggerFile {
   const name = basename(path, ".md");
   const invalid = (error: string): TriggerFile => Object.freeze({ name, path, ok: false, error });
@@ -135,8 +216,9 @@ export function parseTriggerFile(path: string, text: string): TriggerFile {
     return invalid("The file name may hold only lowercase letters, digits, - and _, up to 64 of them");
   const document = readFrontmatter(text);
   if (!document.ok) return invalid(document.error);
-  const fields = Array.from(document.fields, ([key, value]) => [key, frontmatterValue(value)]);
-  const parsed = TriggerSettingsSchema.safeParse(Object.fromEntries(fields));
+  for (const field of document.fields.keys())
+    if (RESERVED.test(field)) return invalid(`${field}: this name cannot be used`);
+  const parsed = TriggerSettingsSchema.safeParse(settingsOf(document.fields));
   if (!parsed.success)
     return invalid(
       parsed.error.issues
@@ -147,11 +229,14 @@ export function parseTriggerFile(path: string, text: string): TriggerFile {
   if (!prompt) return invalid("The prompt below the frontmatter is empty");
   if (prompt.length > PROMPT_CHARACTERS)
     return invalid(`The prompt is longer than ${PROMPT_CHARACTERS.toLocaleString("en")} characters`);
-  try {
-    if (!nextDue(parsed.data, new Date())) return invalid("schedule: no such time ever comes");
-  } catch (cause) {
-    return invalid(`schedule: ${cause instanceof Error ? cause.message : String(cause)}`);
-  }
+  if (parsed.data.source === "webhook") {
+    if (name === REFLECTION_TRIGGER) return invalid("source: reflection runs on a schedule");
+  } else
+    try {
+      if (!nextDue(parsed.data, new Date())) return invalid("schedule: no such time ever comes");
+    } catch (cause) {
+      return invalid(`schedule: ${cause instanceof Error ? cause.message : String(cause)}`);
+    }
   return Object.freeze({ name, path, ok: true, settings: parsed.data, prompt });
 }
 

@@ -105,7 +105,7 @@ These choices were made on 2026-12-19 and shape everything below.
 3. **Simplicity first.** When two designs both work, take the one with fewer parts. This plan adds no new principals, permission profiles, trust marks, or publishing rules.
 4. **Triggers are plain files** that the user can read and edit, like Capabilities and Programs, without revision or approval machinery around them.
 5. **Reflection moves from every turn to a regular interval.** One scheduled reflection pass reads many turns at once. The change is also the chance to fix known weaknesses in learning.
-6. **The server runs on the laptop** until webhooks need an inbound address.
+6. **The server runs on the laptop.** Webhooks reach it there through Tailscale Funnel.
 7. **One server for everything.** The server is not tied to a project or to any similar grouping. Every project, session, and client belongs to the one server for a home, and clients on other devices connect to that same server.
 8. **Tailscale for networking.** Devices reach the server over the user's own tailnet. The plan does not build its own tunnel, relay, or account system.
 
@@ -151,7 +151,7 @@ Clients on other devices use the same routes over TCP. `noesis serve --listen <a
 
 A client on another device has no access to the server's files. Projects are directories on the server's machine, so a remote client picks a project the server knows instead of using its own working directory. Attachments are sent as bytes.
 
-Webhooks arrive on a separate listener that has only ingest routes.
+Webhooks arrive on a separate `node:http` listener with the one route `POST /hooks/<trigger-name>`. It is off by default. `webhooks.listen` in the configuration or `noesis serve --webhooks HOST:PORT` gives its address. The documented way to reach it from the internet is Tailscale Funnel pointing at that local port. Noesis builds no tunnel and does not call Tailscale. Every request needs a valid signature, so the listener may bind any address, and the docs recommend loopback. An unknown name, a disabled trigger, a trigger of another kind, a missing secret, and a wrong method all get the same 404. A wrong signature gets a 401, which helps to find a mistake at the sender. It also lets anyone who reaches the address find out whether a name they guess is a webhook that is on. This was accepted.
 
 We do not adopt `@earendil-works/pi-server` as the server. It is experimental and has no compatibility guarantees. The dependency stays in `package.json`, because Pi's coding agent package imports it without declaring it.
 
@@ -166,7 +166,7 @@ We do not adopt `@earendil-works/pi-server` as the server. It is experimental an
 - the prompt text
 - a status and, once a turn has taken it, the turn id
 
-The server stores the item before it acknowledges. Each session runs one turn at a time, and sessions run in parallel. A turn the user is waiting on starts ahead of unattended turns.
+The server stores the item before it acknowledges. Each session runs one turn at a time, and sessions run in parallel. A turn the user is waiting on starts ahead of unattended turns: in each session, items from a client are taken first, whenever they came. An item that no client sent needs one of the two places for unattended work. The place is given back after each turn, and the item that waits longest in any session gets it next. `/steer` without text and taking a message back see only what a client sent.
 
 ### 5. Triggers
 
@@ -188,9 +188,13 @@ and fix it if the fix is small. Tell me about the rest.
 
 The settings are:
 
-- `source`: `cron`. Phase 6 adds `webhook`, with a route, a signature scheme, and perhaps a filter on structured fields
-- `schedule`: five cron fields
-- `timezone`: an IANA name, by default the server's
+- `source`: `cron` or `webhook`
+- `schedule`, for `cron`: five cron fields
+- `timezone`, for `cron`: an IANA name, by default the server's
+- `scheme`, for `webhook`: `github`, `slack`, or `standard`
+- `secret`, for `webhook`: the name of the signing secret. The value is in the protected credential store or in `NOESIS_WEBHOOK_SECRET_<NAME>`, and `noesis triggers secret <name>` asks for it
+- `filter` (optional, for `webhook`): places in the JSON body or `header.<name>`, each with one value or a list of allowed values. All must match exactly. A condition compares one scalar value and never matches a list or an object in the body. Header names count in any case
+- `ignore` (optional, for `webhook`): the same, and any match drops the event
 - `session`: `fresh` for a new session on each event, or the name of one session that this trigger keeps
 - `project` (optional): the absolute directory the turn works in, by default the home workspace
 - `enabled`: by default true
@@ -199,17 +203,19 @@ There are no settings for the model, the budget, permissions, or overlapping run
 
 The file is the whole trigger. The server reads the folder again when a file changes. There are no revisions and no `triggers.*` tools. The agent creates and changes triggers with its ordinary file write tool, and the built-in `noesis` skill teaches it the format. The user edits the same files in any editor. A file that does not parse is listed with its error and does not run.
 
-SQLite holds only what happened: the last due time of each trigger and how it ended, the results nobody has read, and later which webhook deliveries have been seen. The inbox item keeps the prompt text that was used, so the history of a run stays true after the file is edited.
+SQLite holds only what happened: the last due time of each trigger and how it ended, the results nobody has read, and which webhook deliveries came in the last 30 days. The inbox item keeps the prompt text that was used, so the history of a run stays true after the file is edited.
 
 Elo's numbers are the reason the agent writes most triggers: 15% adoption when users built triggers by hand, and 80% when the agent chose its own.
 
 Handling one event takes three steps.
 
-1. **Ingest.** Verify the signature, store the event under the sender's own delivery id, and acknowledge. Slack allows 3 seconds and GitHub allows 10, so no model call happens before the acknowledgement. A repeated delivery id is dropped.
-2. **Admit.** Create an inbox item from the trigger's prompt and the payload. The payload is shown to the model inside a labelled block that says it is data from outside.
+1. **Ingest.** Verify the signature, store the event under the sender's own delivery id, and acknowledge. Slack allows 3 seconds and GitHub allows 10, so no model call happens before the acknowledgement. A repeated delivery id is dropped, unless the delivery never ran: one that was skipped or could not start is replaced by the new one. The body is kept as an artifact file. When 100 deliveries of one trigger wait, the next one gets a 503. During a pause a delivery is acknowledged, recorded as skipped, and not run.
+2. **Admit.** Create an inbox item from the trigger's prompt and the payload. The payload is shown to the model inside a labelled block that says it is data from outside, up to 32,000 characters, with the path of the file that has all of it.
 3. **Run.** An ordinary turn takes the item. Its result stays in the session, attached clients are notified, and the agent uses its normal tools if it wants to reply in Slack or on GitHub.
 
-A cron fire is the same with no ingest step. Its item id is the trigger name plus the scheduled time, so one tick cannot run twice. Runs missed while the server was down, while the computer slept, or during a pause are skipped, except a missed reflection pass, which runs once afterwards, and so is one that is due while the last run of the same trigger still goes. Events caused by the agent's own actions are ignored, so that a trigger cannot wake itself in a loop.
+A cron fire is the same with no ingest step. Its item id is the trigger name plus the scheduled time, so one tick cannot run twice. Runs missed while the server was down, while the computer slept, or during a pause are skipped, except a missed reflection pass, which runs once afterwards, and so is one that is due while the last run of the same trigger still goes. Deliveries of a webhook wait for each other instead, and none is skipped for a run that still goes. When a trigger is turned off or deleted, its waiting items are taken back and its deliveries recorded as skipped. A run that somebody asked for stays, because it may run with the file off.
+
+Noesis cannot tell which events the agent's own actions caused. `ignore` and `filter` are the tool against a trigger that wakes itself, for example `ignore` on `sender.login`. The spend cap and the pause are the backstop. The skill and the docs say so.
 
 A filter on structured fields is validation and stays in code. Whether an event deserves action is a question of meaning, and the model decides it inside the turn. It is free to end the turn having done nothing.
 
@@ -248,8 +254,8 @@ Reflection keeps its name and changes its shape. One scheduled pass replaces bot
 - **Schedule.** Once a day by default, at a quiet hour. The user changes the schedule by editing the file, and `/reflect` runs a pass at once.
 - **Cursor.** One row records the last turn the previous pass covered. If no turn has settled since then, the pass ends without a model call. The order is a number that SQLite gives each turn when it settles, because a clock can be set back. The cursor moves only over turns that the model of the pass was shown in full: a page that `execute` cut, or of which the pass took only a part, does not count. Only the turns that a pass started itself are left out, so a correction that the user types into its session is read by the next one. Turns that per-turn reflection already learned from are left out, and turns it did not get to before the switch are read.
 - **Unfinished passes.** A pass that stops halfway leaves its changes in place and its turns unread. The first page for the next pass lists those changes from the recorded calls, so it does not publish them twice.
-- **Flagged actions.** Nobody is there at four in the morning, and a waiting pass would block every later one. So a flagged action in a pass is refused at once and recorded as undecided, the user gets a notice, and the pass goes on and lists it in its report. Other triggers keep waiting, because their one action is often their whole purpose and the user can still approve it. They only block themselves. The reviewer is told that a turn is a reflection pass, from the source of its inbox item. Otherwise it would flag ordinary Capability changes because nobody asked for them.
-- **Dry run.** Its decisions are checked like real ones and not carried out. Its own code runs under Node's permission flag, so it can write no files and start no programs. Node 22 cannot block the network or signals to other processes that way, and the output says so instead of promising that nothing can change.
+- **Flagged actions.** Nobody is there at four in the morning, and a waiting pass would block every later one. So a flagged action in a pass is refused at once and recorded as undecided, the user gets a notice, and the pass goes on and lists it in its report. Other triggers keep waiting, because their one action is often their whole purpose and the user can still approve it. They only block themselves. The reviewer is told that a turn is a reflection pass, from the source of its inbox item. Otherwise it would flag ordinary Capability changes because nobody asked for them. Only the turn of the reflect trigger's own item is a pass. A turn that a message woke in its session is an ordinary one, so its flagged action waits. A pass must wait for the agents it starts, because it ends with its turn.
+- **Dry run.** Its decisions are checked like real ones and not carried out. Its own code runs under Node's permission flag and without `node:sqlite`, which ignores that flag, so it can write no files and start no programs. A turn that a message woke in its session stays part of the dry run. Node 22 cannot block changes to the times and permissions of files, the network, or signals to other processes that way, and the output says so instead of promising that nothing can change.
 - **Input.** A digest of every turn since the cursor, grouped by session, in pages that one `execute` result shows whole: the request, how it ended, the user's corrections, which Capabilities were loaded, and which tool calls failed. The digest is a starting point. The agent opens any turn in full with the history tools, and for a large backlog it gives one session each to subagents and reads their summaries.
 - **Output.** The agent writes Capabilities through the foreground authoring path that already exists, with its publisher, evidence citations, and revert. It writes and edits trigger files with the file tool. It may also save a Program. No second publishing path is added, and the separate reflector and session reviewer code can be removed.
 - **Report.** Each pass is its own session and ends with a short message: what it changed and why, or that it changed nothing. The user opens that session to ask about a change or to undo one. Changing nothing stays the normal result.
@@ -310,7 +316,7 @@ A review after this phase changed what counts as read, what a pass does with a f
 
 Still to do: run `noesis reflect --dry-run --since DATE` with a real model over real history that per-turn reflection covered. When the pass finds at least as much, remove the per-turn job, the session review job, and the switch.
 
-**Phase 6. Webhooks.** Add the ingest listener, signature checks, and the generic, GitHub, and Slack sources. Choose here between a tunnel, outbound-only sources such as Slack Socket Mode, and an always-on host.
+**Phase 6. Webhooks (built 2026-12-20).** `apps/noesis/src/webhooks.ts` holds the listener, the three signature checks, `filter` and `ignore`, and the block the model sees. `apps/noesis/src/unattended.ts` stores and admits deliveries, and `webhook_deliveries` records them. `apps/noesis/src/webhook-secrets.ts` keeps the secrets. The way in from the internet was decided on 2026-12-20: Tailscale Funnel to the local port. Slack Socket Mode and an always-on host were not chosen.
 
 **Later, when there is a need.** Peer agents, A2A and ACP adapters, service install for launchd and systemd, and mid-turn resume.
 
@@ -330,10 +336,11 @@ Everything else stays: SQLite as the one authority, the four provider-facing too
 
 ## Decisions needed
 
-None are open. The last two were settled on 2026-12-19:
+None are open. These were settled last, the first two on 2026-12-19 and the third on 2026-12-20:
 
 - Scheduled reflection runs once a day by default, with `/reflect` for a pass on demand. The user changes the interval in the trigger file.
 - Per-turn reflection is removed once the comparison in Phase 5 shows the scheduled pass finds at least what per-turn reflection found. The two loops do not run side by side after that.
+- Webhooks reach the laptop through Tailscale Funnel, which points at a listener of their own. Noesis builds no tunnel.
 
 ## Risks
 

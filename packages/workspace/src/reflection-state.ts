@@ -16,10 +16,10 @@ import {
 } from "./types.ts";
 
 const PASS_SESSION = `json_extract(sessions.metadata_json, '$.trigger.name') IS '${REFLECTION_TRIGGER}'`;
-/** A turn that a pass started itself. One that the user started in the session of a pass is not. */
+/** A turn that the reflection trigger started. Any other turn in the session of a pass is not one. */
 export const PASS_TURN = `(${PASS_SESSION} AND NOT EXISTS (
   SELECT 1 FROM messages AS prompt
-  WHERE prompt.message_id = turns.turn_id || ':user' AND json_extract(prompt.metadata_json, '$.origin') IS NULL))`;
+  WHERE prompt.message_id = turns.turn_id || ':user' AND json_extract(prompt.metadata_json, '$.origin') IS NOT 'trigger'))`;
 /** Settled turns after a cursor, of sessions that still exist. The index on the sequence finds them. */
 const REFLECTED_TURNS = `foreground_turns AS turns JOIN sessions ON sessions.session_id = turns.session_id
   WHERE turns.settled_sequence > ?

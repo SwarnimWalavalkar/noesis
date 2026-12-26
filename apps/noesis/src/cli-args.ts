@@ -18,6 +18,11 @@ export interface CliInput {
    */
   readonly listen?: string;
   readonly allowAnyAddress: boolean;
+  /** `serve --webhooks HOST:PORT` takes webhooks there. `config set --webhooks` keeps it, or `off`. */
+  readonly webhooks?: string;
+  /** The name of the secret that `triggers secret NAME` asks for, or with `--remove` forgets. */
+  readonly secretName?: string;
+  readonly remove: boolean;
   /** `server token --new` replaces the token. */
   readonly newToken: boolean;
   /** `--server URL`, or the server `server login` is for. */
@@ -79,6 +84,7 @@ const VALUE_OPTIONS = [
   "--days",
   "--since",
   "--listen",
+  "--webhooks",
   "--server",
   "--session",
   ...AGENT_OPTIONS,
@@ -92,6 +98,7 @@ const FLAG_OPTIONS = [
   "--standalone",
   "--allow-any-address",
   "--new",
+  "--remove",
   "--dry-run",
 ] as const;
 function parseSessionStartup(
@@ -190,6 +197,7 @@ export function parseArgs(argv: readonly string[]): CliInput {
   let authProvider: string | undefined;
   let skillSource: string | undefined;
   let prompt: string | undefined;
+  let secretName: string | undefined;
   let server = optionValues.get("--server");
   if (command === "config") {
     subcommand = operands[0] ?? "show";
@@ -225,6 +233,13 @@ export function parseArgs(argv: readonly string[]): CliInput {
       if (!server) throw new Error("server login requires the server's address, such as http://HOST:PORT");
     } else if (operands[1]) throw new Error(`Unexpected server argument ${operands[1]}`);
     if (operands[2]) throw new Error("server login takes only an address. It asks for the token.");
+  } else if (command === "triggers" && operands[0] !== undefined) {
+    [subcommand, secretName] = operands;
+    if (subcommand !== "secret")
+      throw new Error("Unknown triggers command. Use triggers or triggers secret.");
+    if (secretName === undefined)
+      throw new Error("triggers secret requires the name that the trigger file gives its secret");
+    if (operands[2]) throw new Error("triggers secret takes only a name. It asks for the secret.");
   } else if (command === "run") {
     prompt = operands[0];
     if (operands[1]) throw new Error("run takes one prompt. Put quotes around it.");
@@ -237,16 +252,20 @@ export function parseArgs(argv: readonly string[]): CliInput {
     for (const name of AGENT_OPTIONS) allowedOptions.add(name);
   if (command === "config" && (subcommand === "show" || subcommand === "set"))
     for (const name of AGENT_OPTIONS) allowedOptions.add(name);
-  if (command === "config" && subcommand === "set") allowedOptions.add("--listen");
+  if (command === "config" && subcommand === "set")
+    for (const name of ["--listen", "--webhooks"]) allowedOptions.add(name);
+  if (command === "triggers" && subcommand === "secret") allowedOptions.add("--remove");
   if (command === "server" && subcommand === "token") allowedOptions.add("--new");
   if (command === "tui" || command === "run")
     for (const name of ["--continue", "--trust-workspace", "--server", "--standalone"])
       allowedOptions.add(name);
-  if (["triggers", "reflect", "pause", "resume"].includes(command)) allowedOptions.add("--server");
+  if (["triggers", "reflect", "pause", "resume"].includes(command) && subcommand === undefined)
+    allowedOptions.add("--server");
   if (command === "reflect") for (const name of ["--dry-run", "--since"]) allowedOptions.add(name);
   if (command === "tui") allowedOptions.add("--resume");
   if (command === "run") allowedOptions.add("--session");
-  if (command === "serve") for (const name of ["--listen", "--allow-any-address"]) allowedOptions.add(name);
+  if (command === "serve")
+    for (const name of ["--listen", "--allow-any-address", "--webhooks"]) allowedOptions.add(name);
   if (command === "learning") allowedOptions.add("--days");
   if (command === "skills") {
     allowedOptions.add("--workspace");
@@ -276,6 +295,7 @@ export function parseArgs(argv: readonly string[]): CliInput {
   const session: SessionStartup =
     sessionId === undefined ? startup.session : { mode: "resume", trailId: sessionId };
   const listen = optionValues.get("--listen");
+  const webhooks = optionValues.get("--webhooks");
   const home = resolve(
     optionValues.get("--home") ?? process.env["NOESIS_HOME"] ?? join(homedir(), ".noesis"),
   );
@@ -307,6 +327,8 @@ export function parseArgs(argv: readonly string[]): CliInput {
         : undefined,
     )
     .addOptional(listen === undefined ? undefined : { listen })
+    .addOptional(webhooks === undefined ? undefined : { webhooks })
+    .addOptional(secretName === undefined ? undefined : { secretName })
     .addOptional(server === undefined ? undefined : { server })
     .addOptional(prompt === undefined ? undefined : { prompt })
     .add({
@@ -314,6 +336,7 @@ export function parseArgs(argv: readonly string[]): CliInput {
       allowAnyAddress: flags.has("--allow-any-address"),
       standalone: flags.has("--standalone"),
       newToken: flags.has("--new"),
+      remove: flags.has("--remove"),
       dryRun: flags.has("--dry-run"),
       home,
       session,

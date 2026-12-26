@@ -4,11 +4,24 @@ export interface TriggerSummary {
   readonly name: string;
   /** Where the file is on the runtime's machine. */
   readonly path: string;
-  /** What is wrong with the file. Such a trigger does not run, and the settings below are missing. */
+  /**
+   * What keeps it from running, such as a mistake in the file or a secret that is not set. The settings
+   * below are missing when the file cannot be read.
+   */
   readonly error?: string;
   readonly enabled: boolean;
-  /** When it fires, as the file says it and in words. */
+  /** When it fires, as the file says it and in words. Missing when something else than time starts it. */
   readonly schedule?: { readonly expression: string; readonly timezone: string; readonly words: string };
+  /** What starts it, when that is a webhook. */
+  readonly webhook?: {
+    /** Where deliveries go on the webhook listener. */
+    readonly path: string;
+    /** How the sender signs them: `github`, `slack`, or `standard`. */
+    readonly scheme: string;
+    /** The name of the secret, and whether this home has it. */
+    readonly secret: string;
+    readonly secretIsSet: boolean;
+  };
   /** The name of the session it keeps. Without one every run has a session of its own. */
   readonly session?: string;
   /** The directory its turns work in. Without one it is the home's own workspace. */
@@ -22,7 +35,7 @@ export interface TriggerSummary {
     /** What it said, or why it failed. */
     readonly detail?: string;
   };
-  /** The last due time it did not run at, when that is later than its last run. */
+  /** The last due time or delivery it did not run for, when that is later than its last run. */
   readonly skipped?: { readonly at: string; readonly reason: string };
 }
 

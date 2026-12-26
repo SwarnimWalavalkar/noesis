@@ -55,6 +55,9 @@ export const UnattendedConfigSchema = z.strictObject({
 /** `listen` is the `HOST:PORT` every server of this home also serves other devices on. */
 export const ServerConfigSchema = z.strictObject({ listen: z.string().min(1).optional() });
 export type ServerConfig = Readonly<z.infer<typeof ServerConfigSchema>>;
+/** `listen` is the `HOST:PORT` on which every server of this home takes webhooks, and nothing else. */
+export const WebhooksConfigSchema = z.strictObject({ listen: z.string().min(1).optional() });
+export type WebhooksConfig = Readonly<z.infer<typeof WebhooksConfigSchema>>;
 export const NoesisConfigSchema = z.strictObject({
   schemaVersion: z.literal(NOESIS_CONFIG_SCHEMA_VERSION),
   agent: AgentConfigSchema,
@@ -66,6 +69,7 @@ export const NoesisConfigSchema = z.strictObject({
   review: ReviewConfigSchema.optional(),
   unattended: UnattendedConfigSchema.optional(),
   server: ServerConfigSchema.optional(),
+  webhooks: WebhooksConfigSchema.optional(),
 });
 /** Earlier builds accepted these sections but never applied them. Files containing them still load. */
 const StoredNoesisConfigSchema = NoesisConfigSchema.extend({
@@ -127,6 +131,7 @@ export const NoesisConfigPatchSchema = z.strictObject({
     })
     .optional(),
   server: z.strictObject({ listen: z.string().min(1).nullable().optional() }).optional(),
+  webhooks: z.strictObject({ listen: z.string().min(1).nullable().optional() }).optional(),
 });
 export type NoesisConfigPatch = Readonly<z.infer<typeof NoesisConfigPatchSchema>>;
 export type NoesisConfig = Readonly<z.infer<typeof NoesisConfigSchema>>;
@@ -177,6 +182,7 @@ export interface ResolvedNoesisConfig {
   readonly review: ResolvedReviewConfig;
   readonly unattended: ResolvedUnattendedConfig;
   readonly server: ServerConfig;
+  readonly webhooks: WebhooksConfig;
   readonly sources: Readonly<Record<keyof ResolvedAgentConfig, ConfigSource>>;
 }
 export interface ConfigOverrides {
@@ -419,6 +425,7 @@ export async function resolveNoesisConfig(input: ResolveConfigInput): Promise<Re
       maxTokensPerHour: unattended.maxTokensPerHour ?? BUILT_IN_UNATTENDED_DEFAULTS.maxTokensPerHour,
     },
     server: loaded.value.config?.server ?? {},
+    webhooks: loaded.value.config?.webhooks ?? {},
     sources: {
       provider: providerSource,
       model: modelSource,
@@ -575,7 +582,7 @@ export async function updateNoesisConfig(home: string, patch: unknown): Promise<
   )
     throw new NoesisConfigError(
       path,
-      "config update requires at least one agent, agents, context, titles, reflection, review, unattended, or server field",
+      "config update requires at least one agent, agents, context, titles, reflection, review, unattended, server, or webhooks field",
     );
   return await withConfigWriter(home, async () => {
     const loaded = await readNoesisConfig(home);
@@ -621,6 +628,7 @@ export async function updateNoesisConfig(home: string, patch: unknown): Promise<
       maxTokensPerHour: patched(current.unattended?.maxTokensPerHour, changes.unattended?.maxTokensPerHour),
     });
     const server = nonEmpty({ listen: patched(current.server?.listen, changes.server?.listen) });
+    const webhooks = nonEmpty({ listen: patched(current.webhooks?.listen, changes.webhooks?.listen) });
     // JSON rendering drops fields left undefined by the patch.
     const decoded = decodeConfig(
       path,
@@ -639,6 +647,7 @@ export async function updateNoesisConfig(home: string, patch: unknown): Promise<
         .addOptional(review ? { review } : undefined)
         .addOptional(unattended ? { unattended } : undefined)
         .addOptional(server ? { server } : undefined)
+        .addOptional(webhooks ? { webhooks } : undefined)
         .finish(),
     );
     if (!decoded.ok) throw decoded.error;

@@ -25,6 +25,8 @@ export interface ServerStatus {
   readonly startedAt: string;
   /** Where clients on other devices reach it, when it listens for them. */
   readonly url?: string;
+  /** Where webhooks arrive, when it listens for them. */
+  readonly webhooksUrl?: string;
 }
 
 /**

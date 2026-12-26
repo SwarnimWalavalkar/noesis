@@ -1,14 +1,52 @@
 import { expect, test } from "vitest";
 import { nextDue, parseTriggerFile, scheduleInWords } from "../src/trigger-files.ts";
+import { isSignedBy } from "../src/webhooks.ts";
+
+test("signatures match the examples that GitHub, Slack, and Standard Webhooks publish", () => {
+  const check = (
+    scheme: Parameters<typeof isSignedBy>[0],
+    secret: string,
+    at: number,
+    text: string,
+    headers: Record<string, string>,
+  ) =>
+    [text, `${text} `].map((body) =>
+      isSignedBy(scheme, { headers, body: Buffer.from(body) }, secret, new Date(at * 1_000)),
+    );
+  expect(
+    check("github", "It's a Secret to Everybody", 0, "Hello, World!", {
+      "x-hub-signature-256": "sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17",
+    }),
+  ).toEqual([true, false]);
+  const command =
+    "token=xyzz0WbapA4vBCDEFasx0q6G&team_id=T1DC2JH3J&team_domain=testteamnow&channel_id=G8PSS9T3V&channel_name=foobar&user_id=U2CERLKJA&user_name=roadrunner&command=%2Fwebhook-collect&text=&response_url=https%3A%2F%2Fhooks.slack.com%2Fcommands%2FT1DC2JH3J%2F397700885554%2F96rGlfmibIGlgcZRskXaIFfN&trigger_id=398738663015.47445629121.803a0bc887a14d10d2c447fce8b6703c";
+  const slack = (at: number) =>
+    check("slack", "8f742231b10e8888abcd99yyyzzz85a5", at, command, {
+      "x-slack-request-timestamp": "1531420618",
+      "x-slack-signature": "v0=a2114d57b48eac39b9ad189dd8316235a7b4a8d21a10bd27519666489c69b503",
+    });
+  expect(slack(1531420618 + 300)).toEqual([true, false]);
+  expect(slack(1531420618 + 301)).toEqual([false, false]);
+  const standard = (secret: string) =>
+    check("standard", secret, 1614265330, '{"test": 2432232314}', {
+      "webhook-id": "msg_p5jXN8AQM9LWM0D4loKWxJek",
+      "webhook-timestamp": "1614265330",
+      "webhook-signature": "v1,b2xk v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE=",
+    });
+  expect(standard("whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw")).toEqual([true, false]);
+  expect(standard("MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw")).toEqual([true, false]);
+  expect(standard("whsec_")).toEqual([false, false]);
+});
 
 test("a schedule keeps its local time across a change to summer time, and never comes twice", () => {
   const due = (schedule: string, after: string, count: number): readonly (string | undefined)[] => {
     const file = `---\nsource: cron\nschedule: "${schedule}"\ntimezone: America/New_York\n---\nGo.`;
     const trigger = parseTriggerFile("/triggers/daily.md", file);
-    if (!trigger.ok) throw new Error(trigger.error);
+    if (!trigger.ok || trigger.settings.source !== "cron") throw new Error("Expected a schedule");
+    const { settings } = trigger;
     let from: Date | undefined = new Date(after);
     return Array.from({ length: count }, () => {
-      from = from && nextDue(trigger.settings, from);
+      from = from && nextDue(settings, from);
       return from?.toISOString();
     });
   };

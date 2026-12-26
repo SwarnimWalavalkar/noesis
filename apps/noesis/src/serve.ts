@@ -11,6 +11,7 @@ import { createApplicationHost } from "./host.ts";
 import { resolveListenAddress } from "./server-address.ts";
 import { createServerTokens } from "./server-tokens.ts";
 import { type ClientServer, listenForClients, listenForDevices, serverSocketPath } from "./server.ts";
+import { listenForWebhooks } from "./webhooks.ts";
 import { NOESIS_VERSION } from "./update.ts";
 
 /** `noesis serve` ends with this code when another process already has the home. */
@@ -142,6 +143,8 @@ export interface ServeOptions {
   /** `HOST:PORT` to serve clients on other devices too. Defaults to the `server.listen` setting. */
   readonly listen?: string;
   readonly allowAnyAddress: boolean;
+  /** `HOST:PORT` to take webhooks on. Defaults to the `webhooks.listen` setting. */
+  readonly webhooks?: string;
 }
 
 /** Runs the host without a TUI until it is told to stop. A second signal ends the process at once. */
@@ -151,6 +154,9 @@ export async function serve(config: ResolvedNoesisConfig, options: ServeOptions)
   const listen = options.listen ?? config.server.listen;
   const network =
     listen === undefined ? undefined : await resolveListenAddress(listen, options.allowAnyAddress);
+  const webhooksAt = options.webhooks ?? config.webhooks.listen;
+  // Any address will do, because every request has to be signed.
+  const webhookAddress = webhooksAt === undefined ? undefined : await resolveListenAddress(webhooksAt, true);
   if (await serverStatus(home)) {
     process.exitCode = HOME_IN_USE_EXIT_CODE;
     console.error(
@@ -165,9 +171,10 @@ export async function serve(config: ResolvedNoesisConfig, options: ServeOptions)
   // It outlives the terminal it was started from, so it must not keep that terminal's directory busy.
   process.chdir(home);
   let host: Awaited<ReturnType<typeof createApplicationHost>>;
+  let webhooksUrl: string | undefined;
   try {
     // The host takes ownership of the home first, so from here on no other server can be live.
-    host = await createApplicationHost(config);
+    host = await createApplicationHost(config, { webhooksUrl: () => webhooksUrl });
   } catch (cause) {
     if (!(cause instanceof Error && "code" in cause && cause.code === "home-in-use")) throw cause;
     process.exitCode = HOME_IN_USE_EXIT_CODE;
@@ -181,9 +188,13 @@ export async function serve(config: ResolvedNoesisConfig, options: ServeOptions)
       network &&
       (await listenForDevices(host, { ...network, token: await createServerTokens(home).own() }, log));
     if (devices) servers.push(devices);
+    const webhooks = webhookAddress && (await listenForWebhooks(host.webhooks, webhookAddress, log));
+    if (webhooks) servers.push(webhooks);
+    webhooksUrl = webhooks?.url;
     const status = (): ServerStatus =>
       createConditionalObject({ pid: process.pid, version: NOESIS_VERSION, startedAt })
         .addOptional(devices ? { url: devices.url } : undefined)
+        .addOptional(webhooksUrl === undefined ? undefined : { webhooksUrl })
         .finish();
     const socketPath = serverSocketPath(home);
     // Last, because terminals take the server as started once its socket answers.
@@ -198,6 +209,7 @@ export async function serve(config: ResolvedNoesisConfig, options: ServeOptions)
         ...(devices
           ? [`Other devices: ${devices.url}`, "`noesis server token` prints the token they need."]
           : []),
+        ...(webhooks ? [`Webhooks: ${webhooks.url}/hooks/NAME`] : []),
         `Log: ${serverLogPath(home)}`,
         "Press Ctrl+C to stop.",
       ].join("\n"),
