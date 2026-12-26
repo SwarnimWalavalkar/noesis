@@ -282,15 +282,15 @@ When the sender's events do not arrive, look at the trigger in `/triggers` or `n
 
 The listener takes `POST /hooks/NAME` and nothing else. It is not the address for your other devices, and nothing of Noesis can be read or controlled through it. Every request needs a valid signature, so it may listen on any address. Use `127.0.0.1` all the same: Funnel reaches it there and nothing else has to.
 
-| Answer | When                                                                                                                                       |
-| ------ | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `202`  | The event is stored and gets a run.                                                                                                        |
-| `200`  | Nothing to do: a ping or test of the address, an event that `filter` or `ignore` dropped, one that came before, or triggers are paused.    |
-| `400`  | The signature is right and the body is not JSON, or has no id.                                                                             |
-| `401`  | The signature is wrong. For `slack` and `standard`, also when it is more than 5 minutes old. Nothing of it is stored.                      |
-| `404`  | No such trigger, it is turned off, its file has a mistake, or its secret is not set or cannot be read. `noesis triggers check` says which. |
-| `413`  | The body is larger than 5 MiB.                                                                                                             |
-| `503`  | 100 events of this trigger already wait.                                                                                                   |
+| Answer | When                                                                                                                                    |
+| ------ | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `202`  | The event is stored and gets a run.                                                                                                     |
+| `200`  | Nothing to do: a ping or test of the address, an event that `filter` or `ignore` dropped, one that came before, or triggers are paused. |
+| `400`  | The signature is right and the body is not JSON, or has no id.                                                                          |
+| `401`  | The signature is wrong. For `slack` and `standard`, also when it is more than 5 minutes old. Nothing of it is stored.                   |
+| `404`  | No such trigger, it is turned off, its file has a mistake, or its secret is not set. `noesis triggers check` says which.                |
+| `413`  | The body is larger than 5 MiB.                                                                                                          |
+| `503`  | 100 events of this trigger already wait, or the server cannot read its secrets now.                                                     |
 
 The different answers for a wrong signature and a wrong name help you find a mistake at the sender. They also tell anyone who can reach the address whether a name they guess is a webhook that is turned on. They learn nothing else and can start nothing.
 

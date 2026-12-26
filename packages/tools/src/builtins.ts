@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { createReadStream, createWriteStream, lstatSync, realpathSync, type WriteStream } from "node:fs";
 import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, matchesGlob, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, matchesGlob, relative, resolve, sep } from "node:path";
 import { createConditionalObject, type JsonValue, sha256 } from "@noesis/domain";
 import { createEffectExecutionFailure } from "@noesis/policy";
 import { z } from "zod";
@@ -834,19 +834,24 @@ async function searchWithoutRipgrep(input: {
  */
 async function isRefusedFile(path: string, refused: readonly string[]): Promise<boolean> {
   if (refused.length === 0) return false;
-  const real = await realpath(path).catch(() => path);
+  // A file that is not there yet is named by where its folder really is.
+  const located = async (given: string): Promise<string> =>
+    await realpath(given).catch(async () =>
+      join(await realpath(dirname(given)).catch(() => dirname(given)), basename(given)),
+    );
+  const real = await located(path);
   const file = await stat(real, { bigint: true }).catch(() => undefined);
   for (const candidate of refused) {
-    const candidateReal = await realpath(candidate).catch(() => candidate);
+    const candidateReal = await located(candidate);
     if (candidateReal === real) return true;
     const other = file && (await stat(candidateReal, { bigint: true }).catch(() => undefined));
     if (file && other && other.dev === file.dev && other.ino === file.ino) return true;
   }
   return false;
 }
-const refusedRead = (path: string): Error =>
+const refusedFile = (path: string): Error =>
   new Error(
-    `${path} holds Noesis's own credentials, so the file tools do not read it. secrets.list names the secrets that are set, and the user manages them with \`noesis secrets\`.`,
+    `${path} holds Noesis's own credentials, so the file tools do not read or write it. secrets.list names the secrets that are set, and the user manages them with \`noesis secrets\`.`,
   );
 
 export interface CreateLocalWorkToolsOptions {
@@ -959,7 +964,7 @@ export function createLocalWorkTools(options: CreateLocalWorkToolsOptions): read
     }),
     execute: async ({ path, startLine = 1, endLine }) => {
       const absolute = resolvedPath(cwd, path);
-      if (await isRefusedFile(absolute, await refusedFiles())) throw refusedRead(absolute);
+      if (await isRefusedFile(absolute, await refusedFiles())) throw refusedFile(absolute);
       const result = await readBoundedFile(absolute, startLine, endLine);
       return {
         path: absolute,
@@ -1042,7 +1047,7 @@ export function createLocalWorkTools(options: CreateLocalWorkToolsOptions): read
     execute: async ({ query, path = ".", glob, maxMatches = 200 }, context) => {
       const absolute = workPath(path);
       const reportedPath = resolvedPath(cwd, path);
-      if (await isRefusedFile(absolute, await refusedFiles())) throw refusedRead(reportedPath);
+      if (await isRefusedFile(absolute, await refusedFiles())) throw refusedFile(reportedPath);
       const args = [
         "--line-number",
         "--color",
@@ -1114,6 +1119,7 @@ export function createLocalWorkTools(options: CreateLocalWorkToolsOptions): read
     execute: async (input, context) => {
       const absolute = workPath(input.path);
       const reportedPath = resolvedPath(cwd, input.path);
+      if (await isRefusedFile(absolute, await refusedFiles())) throw refusedFile(reportedPath);
       if (input.mode === "replace") {
         const result = await replaceExactText({
           absolute,

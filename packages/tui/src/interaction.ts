@@ -15,7 +15,7 @@ import {
   validateNumberField,
   validateTextField,
 } from "@noesis/protocol";
-import { retryWhile } from "./retry.ts";
+import { ignoreFinalFailure, retryWhile } from "./retry.ts";
 import { Input, matchesKey, type Component, type OverlayHandle, type TUI } from "@earendil-works/pi-tui";
 import { createConditionalObject } from "@noesis/domain";
 import { createActionApprovalOverlay } from "./action-approval.ts";
@@ -196,35 +196,37 @@ export function presentClientRequests(
     const presented = presentRequest(presenter, request, problems.get(requestId), port.proposeReviewRule);
     const current = { requestId, close: presented.cancel };
     shown = current;
-    void presented.result.then(async (response) => {
-      if (shown !== current) return;
-      shown = undefined;
-      if (!response && request.kind === "action") {
-        showNext();
-        return;
-      }
-      if (!response) {
-        setAside.add(requestId);
-        setTimeout(() => {
-          setAside.delete(requestId);
+    void presented.result
+      .then(async (response) => {
+        if (shown !== current) return;
+        shown = undefined;
+        if (!response && request.kind === "action") {
           showNext();
-        }, SIGN_IN_RECHECK_MS).unref();
+          return;
+        }
+        if (!response) {
+          setAside.add(requestId);
+          setTimeout(() => {
+            setAside.delete(requestId);
+            showNext();
+          }, SIGN_IN_RECHECK_MS).unref();
+          showNext();
+          return;
+        }
+        finish(requestId);
+        announceActions();
         showNext();
-        return;
-      }
-      finish(requestId);
-      announceActions();
-      showNext();
-      const outcome = await retryWhile(
-        () => isWaiting(requestId),
-        async () => await port.answerRequest(requestId, response, clientId),
-      );
-      if (outcome?.status !== "invalid") return;
-      finished.delete(requestId);
-      problems.set(requestId, outcome.message);
-      announceActions();
-      showNext();
-    });
+        const outcome = await retryWhile(
+          () => isWaiting(requestId),
+          async () => await port.answerRequest(requestId, response, clientId),
+        );
+        if (outcome?.status !== "invalid") return;
+        finished.delete(requestId);
+        problems.set(requestId, outcome.message);
+        announceActions();
+        showNext();
+      })
+      .catch(ignoreFinalFailure);
   };
 
   const openPages = (open: NonNullable<TuiInteractionPresenter["openUrl"]>): void => {
@@ -240,7 +242,7 @@ export function presentClientRequests(
         async () => await port.answerRequest(requestId, claim, clientId),
       ).then(async (outcome) => {
         if (outcome?.status === "accepted") await open(request.openUrl.url).catch(() => undefined);
-      });
+      }, ignoreFinalFailure);
     }
   };
 

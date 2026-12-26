@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
@@ -95,10 +95,16 @@ describe("sealed credential files", () => {
   });
 
   test("refuses a file sealed with another key and never writes over it", async () => {
+    // The file comes from another home, which has another key.
+    const from = await newHome();
     const home = await newHome();
     const path = join(home, "auth.json");
-    await createSecureCredentialStore(path, SecretsSchema, fixedKey(home, 1)).write("openrouter", "key-one");
-    const before = await readFile(path, "utf8");
+    await createSecureCredentialStore(join(from, "auth.json"), SecretsSchema, fixedKey(from, 1)).write(
+      "openrouter",
+      "key-one",
+    );
+    const before = await readFile(join(from, "auth.json"), "utf8");
+    await writeFile(path, before, { mode: 0o600 });
     const other = createSecureCredentialStore(path, SecretsSchema, fixedKey(home, 2));
 
     await expect(other.read("openrouter")).rejects.toThrow("sealed with another key");
@@ -111,6 +117,44 @@ describe("sealed credential files", () => {
     await expect(
       createSecureCredentialStore(renamed, SecretsSchema, fixedKey(home, 1)).read("openrouter"),
     ).rejects.toThrow("damaged");
+  });
+});
+
+describe("a key that exists is never replaced", () => {
+  test("a home that lost its key record takes up the key file again, and a stale variable is refused", async () => {
+    const home = await newHome();
+    const environment = () => ({ NOESIS_SECRETS_PROVIDER: "file" });
+    const path = join(home, "secrets.json");
+    await createSecureCredentialStore(path, SecretsSchema, createHomeKey(home, { environment })).write(
+      "first",
+      "kept",
+    );
+    const key = await readFile(join(home, "secrets.key"), "utf8");
+    await rm(join(home, "secrets-key.json"));
+
+    // A write to a file that is not there yet asks for a key that may be made.
+    const later = createHomeKey(home, { environment });
+    await createSecureCredentialStore(join(home, "mcp-secrets.json"), SecretsSchema, later).write("a", "b");
+    expect(await readFile(join(home, "secrets.key"), "utf8")).toBe(key);
+    expect(await createSecureCredentialStore(path, SecretsSchema, later).read("first")).toBe("kept");
+
+    const stale = fixedKey(home, 9);
+    await expect(
+      createSecureCredentialStore(join(home, "auth.json"), SecretsSchema, stale).write("a", "b"),
+    ).rejects.toThrow("holds another key");
+    await expect(stat(join(home, "auth.json"))).rejects.toThrow();
+  });
+
+  test("a sealed file that lost a part is damaged, not plain credentials to seal over", async () => {
+    const home = await newHome();
+    const path = join(home, "secrets.json");
+    const store = createSecureCredentialStore(path, z.record(z.string(), z.unknown()), fixedKey(home, 1));
+    await store.write("first", "kept");
+    const broken = JSON.stringify({ ...JSON.parse(await readFile(path, "utf8")), nonce: undefined });
+    await writeFile(path, broken);
+    await expect(store.seal()).rejects.toThrow("damaged");
+    await expect(store.write("second", "value")).rejects.toThrow("damaged");
+    expect(await readFile(path, "utf8")).toBe(broken);
   });
 });
 

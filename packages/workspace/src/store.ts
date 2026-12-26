@@ -4151,6 +4151,36 @@ function createOperationalRepositories(
              GROUP BY project_root ORDER BY MAX(updated_at) DESC, project_root`)
           .all()
           .map((row) => requiredString(row, "project_root")),
+      fillMissingProjects: async (homeRoot: string) =>
+        database.transaction(() => {
+          // What the latest turn of a session was planned for is where the session works.
+          const planned = db
+            .prepare(`WITH latest(session_id, root) AS (
+                 SELECT session_id, (
+                   SELECT json_extract(plan.plan_json, '$.project.root') FROM frozen_turn_plans AS plan
+                   WHERE plan.session_id = sessions.session_id
+                   ORDER BY plan.created_at DESC, plan.plan_id DESC LIMIT 1)
+                 FROM sessions WHERE project_root IS NULL
+               )
+               UPDATE sessions SET project_root = latest.root FROM latest
+               WHERE latest.session_id = sessions.session_id AND sessions.project_root IS NULL
+                 AND latest.root <> '' AND latest.root <> ?`)
+            .run(homeRoot);
+          // A session that never ran a turn of its own works where the one it came from does.
+          const inherited = db
+            .prepare(`WITH RECURSIVE inherited(session_id, project_root) AS (
+                 SELECT session_id, project_root FROM sessions WHERE project_root IS NOT NULL
+                 UNION
+                 SELECT child.session_id, inherited.project_root
+                 FROM sessions AS child JOIN inherited ON child.parent_session_id = inherited.session_id
+                 WHERE child.project_root IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM frozen_turn_plans WHERE session_id = child.session_id)
+               )
+               UPDATE sessions SET project_root = inherited.project_root FROM inherited
+               WHERE inherited.session_id = sessions.session_id AND sessions.project_root IS NULL`)
+            .run();
+          return Number(planned.changes) + Number(inherited.changes);
+        }),
       delete: deleteSession,
       deleteIfEmpty: deleteEmptySession,
       deleteEmpty: deleteEmptySessions,

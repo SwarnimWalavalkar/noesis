@@ -45,7 +45,10 @@ export function readContent(text: string): FileContent {
     return { form: "damaged" };
   }
   const envelope = EnvelopeSchema.safeParse(json);
-  return envelope.success ? { form: "sealed", envelope: envelope.data } : { form: "plain", json };
+  if (envelope.success) return { form: "sealed", envelope: envelope.data };
+  // A sealed file that lost a part is not plain credentials, so nothing may seal over it.
+  const marked = typeof json === "object" && json !== null && "noesis" in json && json.noesis === "sealed";
+  return marked ? { form: "damaged" } : { form: "plain", json };
 }
 
 /**

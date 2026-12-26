@@ -272,7 +272,7 @@ describe("local work tools", () => {
       const tools = createLocalWorkTools({
         cwd,
         searchCommand,
-        refusedFiles: async () => [secrets],
+        refusedFiles: async () => [secrets, join(cwd, "auth.json")],
         writeArtifact: async () => ({ path: "", bytes: 0, contentDigest: "" }),
         importArtifact: async ({ path }) => ({ path }),
       });
@@ -289,6 +289,18 @@ describe("local work tools", () => {
           "holds Noesis's own credentials",
         );
       }
+      // A write is refused too, also of a credential file that is not there yet.
+      for (const path of ["linked.json", "auth.json"])
+        await expect(
+          tool(tools, "files.write").execute({ mode: "write", path, content: "{}" }, context()),
+        ).rejects.toThrow("holds Noesis's own credentials");
+      await expect(
+        tool(tools, "files.write").execute(
+          { mode: "replace", path: "secrets.json", edits: [{ oldText: "findable", newText: "known" }] },
+          context(),
+        ),
+      ).rejects.toThrow("holds Noesis's own credentials");
+      await expect(readFile(secrets, "utf8")).resolves.toContain("findable-credential");
       await expect(
         tool(tools, "files.search").execute({ path: "secrets.json", query: "findable" }, context()),
       ).rejects.toThrow("holds Noesis's own credentials");

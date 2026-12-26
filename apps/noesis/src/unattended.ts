@@ -103,8 +103,11 @@ export interface UnattendedWorkOptions {
   readonly checkMs?: number | undefined;
   readonly records: NoesisWorkspaceStore["operational"]["triggers"];
   readonly limits: () => { readonly maxDollarsPerHour: number; readonly maxTokensPerHour: number };
-  /** The named secret that a webhook trigger names, when it is set. */
-  readonly secret: (name: string) => Promise<string | undefined>;
+  /**
+   * The named secret that a webhook trigger names, when it is set. For a request whose sender is not
+   * known yet, a key that could not be read is not asked for again.
+   */
+  readonly secret: (name: string, fromStranger: boolean) => Promise<string | undefined>;
   /** Keeps the body of a delivery as a file. */
   readonly keepDelivery: (delivery: WebhookDelivery) => Promise<ArtifactFileRef>;
   /** Opens the session a run goes to: the one the trigger keeps under `session`, or a new one. */
@@ -560,9 +563,10 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
   /** One that cannot be read counts as none. Only who looks at the triggers learns why. */
   const readSecret = async (
     name: string,
+    fromStranger = false,
   ): Promise<{ readonly secret: string } | { readonly error: string; readonly unreadable: boolean }> => {
     try {
-      const secret = await options.secret(name);
+      const secret = await options.secret(name, fromStranger);
       return secret === undefined
         ? {
             error: `Its secret is not set. \`noesis secrets set ${name}${homeOption}\` asks for it.`,
@@ -872,7 +876,7 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
       if (!trigger?.ok || !trigger.settings.enabled || trigger.settings.source !== "webhook")
         return undefined;
       const { settings } = trigger;
-      const read = await readSecret(settings.secret);
+      const read = await readSecret(settings.secret, true);
       if ("secret" in read) return { settings, secret: read.secret };
       // The sender should try again later, and the user learns why from the trigger's error.
       return read.unreadable ? { settings, unreadable: read.error } : undefined;

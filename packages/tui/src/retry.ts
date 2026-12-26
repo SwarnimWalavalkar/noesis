@@ -14,6 +14,12 @@ const isFinal = (cause: unknown): boolean =>
   hasErrorCode(cause, "not-found") || hasErrorCode(cause, "version-mismatch");
 
 /**
+ * For an answer that is sent without anyone waiting for it. A final failure there must not end the
+ * process as an unhandled rejection: the stream that follows the server reports it to the person.
+ */
+export const ignoreFinalFailure = (): undefined => undefined;
+
+/**
  * Repeats an operation that is safe to repeat until it succeeds, waiting longer after each failure.
  * Returns undefined when the result stopped being wanted before that, and throws a final failure.
  */

@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { createConditionalObject, JsonValueSchema } from "@noesis/domain";
-import { createSecureCredentialStore } from "@noesis/credentials";
+import { createSecureCredentialStore, homeKey } from "@noesis/credentials";
 import type { FormElicitationRequest, RequestOrigin } from "@noesis/protocol";
 import type { FormElicitationOutcome } from "@noesis/runtime";
 import { defineTool, type ToolDefinition } from "@noesis/tools";
@@ -30,9 +30,18 @@ export const isOverridden = (name: string): boolean => Boolean(process.env[secre
 export function createSecrets(home: string) {
   const store = createSecureCredentialStore(join(home, SECRETS_FILE), SecretsSchema);
   return Object.freeze({
-    /** The value that counts: the environment's, else the kept one. */
-    read: async (name: string): Promise<string | undefined> =>
-      process.env[secretVariable(name)]?.trim() || (await store.read(name)),
+    /**
+     * The value that counts: the environment's, else the kept one. With `fromStranger`, a key that
+     * could not be read is not asked for again, because a locked keychain may raise a dialog each
+     * time and anyone can send a request. Every other read of a credential asks again.
+     */
+    read: async (name: string, fromStranger = false): Promise<string | undefined> => {
+      const given = process.env[secretVariable(name)]?.trim();
+      if (given) return given;
+      const problem = fromStranger ? homeKey(home).known().problem : undefined;
+      if (problem !== undefined) throw new Error(problem);
+      return await store.read(name);
+    },
     /** The names that have a kept value. */
     names: store.keys,
     save: async (name: string, secret: string): Promise<void> => await store.write(name, secret),

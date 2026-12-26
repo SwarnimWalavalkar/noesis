@@ -348,6 +348,12 @@ const ContextCheckpointActivationSchema = z.strictObject({
   activeCheckpointId: z.string().min(1).optional(),
 });
 const ProgramScopeSchema = z.enum(["project", "global", "folder"]);
+/** What the Broker recorded of a completed `skills.load`. Its output is null when there was no such skill. */
+const LoadedSkillSchema = z.object({
+  output: z
+    .object({ name: z.string(), programs: z.array(z.object({ definitionRevisionId: z.string() })) })
+    .nullable(),
+});
 const ProgramSaveResultSchema = z.strictObject({
   manifest: ProgramManifestSchema,
   scope: ProgramScopeSchema,
@@ -1738,8 +1744,16 @@ export async function createApplicationRuntimeComposition(
     // What the turn loaded before a restart stays loaded.
     for (const call of callsBefore?.values() ?? []) {
       if (call.toolName !== "skills.load" || call.status !== "completed") continue;
-      const loaded = z.object({ input: z.object({ name: z.string() }) }).safeParse(call.request);
-      if (loaded.success) await loadSkillFolder(loaded.data.input.name).catch(() => undefined);
+      // The skill that a message named with `/` is recorded in another form, and its folder is not loaded.
+      const output = LoadedSkillSchema.safeParse(call.response).data?.output;
+      if (!output) continue;
+      const { name, programs } = output;
+      const loaded = await loadSkillFolder(name).catch(() => undefined);
+      const revisions = [...(loaded?.scripts ?? []), ...(loaded?.workflows ?? [])].map(
+        ({ definitionRevision }) => definitionRevision.revisionId,
+      );
+      if (programs.some(({ definitionRevisionId }) => !revisions.includes(definitionRevisionId)))
+        throw agentRunNotResumable(`the Programs of the skill ${name} changed`);
     }
     /** Finds one exact revision among the Programs this turn can reach, including loaded folders. */
     const visibleRevision = <Program extends StoredScriptProgram | StoredWorkflowProgram>(
@@ -2788,7 +2802,7 @@ export async function createApplicationRuntimeComposition(
         (resources?.skills ?? []).map((skill) => ({
           name: skill.name,
           contentDigest: skill.contentDigest,
-          revisionId: skill.admittedRevision?.revisionId ?? skill.capabilityRevision?.revisionId ?? null,
+          revisionId: skill.capabilityRevision?.revisionId ?? null,
         })),
       ),
       inputSchema: z.strictObject({ name: z.string().trim().min(1).max(256) }),
@@ -5131,6 +5145,7 @@ export async function createApplicationRuntimeComposition(
   });
   if (!reflectsPerTurn) await reflection.seed(triggersRoot);
   const homeProject = await prepareHomeProject(options.config.home);
+  await workspace.operational.sessions.fillMissingProjects(homeProject.root);
   const trustedProjects = new Set<string>();
   const projectContexts = new Map<string, ProjectContext>();
   const contextOf = (project: ProjectRef): ProjectContext => {

@@ -380,19 +380,26 @@ describe.skipIf(process.platform === "win32")("noesis serve", () => {
     const home = await mkdtemp(join(tmpdir(), "noesis-serve-"));
     homes.push(home);
     const calls: string[] = [];
+    let stuck = false;
     const service = createServerService(home, {
       platform: "darwin",
       directory: join(home, "agents"),
       userId: 501,
+      stopCheckMs: 0,
       run: async (command, args) => {
         calls.push([command, ...args.slice(0, 2)].join(" "));
-        return { ok: true, output: "" };
+        return { ok: !(stuck && args[0] === "bootout"), output: "Boot-out failed" };
       },
     });
     expect(await service.isInstalled()).toBe(false);
     await service.install();
     expect(await service.isCurrent()).toBe(true);
     expect(calls).toContain("launchctl bootstrap gui/501");
+    // A server that the system still keeps stays installed, so that the user can see and stop it.
+    stuck = true;
+    await expect(service.uninstall()).rejects.toThrow("still installed. Boot-out failed");
+    expect(await service.isInstalled()).toBe(true);
+    stuck = false;
     expect(await service.uninstall()).toBe(true);
     expect(await service.isInstalled()).toBe(false);
     expect(await service.uninstall()).toBe(false);

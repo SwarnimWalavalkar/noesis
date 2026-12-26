@@ -151,8 +151,12 @@ export function createCredentialRedaction(home: string): (text: string) => Promi
       const content = (await openCredentialFile(join(home, file)).catch(() => undefined)) ?? "null";
       // BOUNDARY: A reviver sees every value, whatever the file's own format is.
       JSON.parse(content, (_key, value: unknown) => {
-        if (typeof value === "string" && value.length >= MIN_SECRET_CHARACTERS && !URL.canParse(value))
+        if (typeof value === "string" && value.length >= MIN_SECRET_CHARACTERS && !URL.canParse(value)) {
           redactor.remember(value);
+          // The text that is recorded is JSON, where a quote or a backslash in a value is escaped.
+          const escaped = JSON.stringify(value).slice(1, -1);
+          if (escaped !== value) redactor.remember(escaped);
+        }
         return value;
       });
     }
@@ -510,7 +514,9 @@ export function createActionReviews(options: ActionReviewOptions) {
   return (agent: ReviewedAgent): ToolActionReview => {
     const recentActions: RecentAction[] = [];
     return async (action) => {
-      if (!options.enabled()) return { allowed: true };
+      // The fixed rule holds with the review turned off too, or the agent could change it unseen.
+      if (!options.enabled() && (await fixedRule(options.home, agent.project, action)) === undefined)
+        return { allowed: true };
       const recent = [...recentActions];
       const entry: RecentAction = {
         tool: action.tool,

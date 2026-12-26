@@ -1962,7 +1962,7 @@ describe("WorkspaceStore", () => {
     const inspection = new DatabaseSync(databasePath, { readOnly: true });
     expect(
       inspection.prepare("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get(),
-    ).toEqual({ version: 72 });
+    ).toEqual({ version: 73 });
     inspection.close();
   });
   test("aborts migration 33 when an older workspace contains a malformed workflow dependency digest", async () => {
@@ -2592,7 +2592,7 @@ describe("WorkspaceStore", () => {
     store.close();
     const upgraded = new DatabaseSync(join(root, "database", "noesis.sqlite"), { readOnly: true });
     expect(upgraded.prepare("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
-      version: 72,
+      version: 73,
     });
     expect(upgraded.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(
@@ -2717,6 +2717,40 @@ describe("WorkspaceStore", () => {
     const reopened = await createWorkspaceStore(single);
     expect((await reopened.operational.sessions.get("unplanned"))?.projectRoot).toBe("/work/only");
     reopened.close();
+
+    // An older Noesis that uses the home afterwards records no project with its sessions.
+    const older = new DatabaseSync(join(single, "database", "noesis.sqlite"));
+    const later = older.prepare(`INSERT INTO sessions(
+        session_id, parent_session_id, title, status, provider, model, runtime, created_at, updated_at, metadata_json
+      ) VALUES (?, ?, 'Session', 'idle', 'controlled', 'controlled', 'pi', ?, ?, '{}')`);
+    for (const [id, parent] of [
+      ["later", null],
+      ["later-child", "later"],
+      ["at-home", null],
+    ] as const)
+      later.run(id, parent, at, at);
+    const laterPlan = older.prepare(`INSERT INTO frozen_turn_plans(
+        plan_id, session_id, turn_id, schema_version, plan_json, canonical_digest, created_at
+      ) VALUES (?, ?, ?, 1, ?, ?, ?)`);
+    laterPlan.run("later-plan", "later", "later-turn", '{"project":{"root":"/work/later"}}', digest("f"), at);
+    laterPlan.run(
+      "home-plan",
+      "at-home",
+      "home-turn",
+      '{"project":{"root":"/home/workspace"}}',
+      digest("a"),
+      at,
+    );
+    older.close();
+    const filled = await createWorkspaceStore(single);
+    const { sessions } = filled.operational;
+    expect(await sessions.fillMissingProjects("/home/workspace")).toBe(2);
+    expect(await sessions.fillMissingProjects("/home/workspace")).toBe(0);
+    expect((await sessions.get("later"))?.projectRoot).toBe("/work/later");
+    expect((await sessions.get("later-child"))?.projectRoot).toBe("/work/later");
+    expect((await sessions.get("at-home"))?.projectRoot).toBeUndefined();
+    expect((await sessions.get("planned"))?.projectRoot).toBe("/work/only");
+    filled.close();
   });
   test("migrations 67 and 68 keep unread results, past Capability loads, and turns nothing was learned from yet", async () => {
     const root = await temporary("reflection-state");
@@ -2904,7 +2938,7 @@ describe("WorkspaceStore", () => {
     store.close();
     const upgraded = new DatabaseSync(join(root, "database", "noesis.sqlite"), { readOnly: true });
     expect(upgraded.prepare("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
-      version: 72,
+      version: 73,
     });
     expect(upgraded.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(
@@ -3055,7 +3089,7 @@ describe("WorkspaceStore", () => {
     store.close();
     const upgraded = new DatabaseSync(join(root, "database", "noesis.sqlite"));
     expect(upgraded.prepare("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
-      version: 72,
+      version: 73,
     });
     expect(upgraded.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     for (const table of [
@@ -3127,7 +3161,7 @@ describe("WorkspaceStore", () => {
     store.close();
     const upgraded = new DatabaseSync(join(root, "database", "noesis.sqlite"), { readOnly: true });
     expect(upgraded.prepare("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
-      version: 72,
+      version: 73,
     });
     expect(upgraded.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(
@@ -3296,7 +3330,7 @@ describe("WorkspaceStore", () => {
         ),
     ).toThrow(/action sequence is required/iu);
     database.close();
-    expect(versions.at(-1)).toBe(72);
+    expect(versions.at(-1)).toBe(73);
     expect(ownerTable).toBeDefined();
     expect(lineageTrigger).toMatchObject({
       name: "codemode_execution_lineage_immutable",
