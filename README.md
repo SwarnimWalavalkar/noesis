@@ -136,7 +136,7 @@ Press `?` in the terminal for the full command and keyboard reference.
 
 The `0.0.x` releases are a public beta. Noesis is intended for macOS and Linux terminals; Windows is not yet part of the release test matrix. Commands, configuration, and durable schemas may change before `1.0`, with migrations supplied for persisted state.
 
-Noesis runs with the file-system and terminal access of its process. Workspace-selected skills and MCP servers require `--trust-workspace`, but direct file and shell work can still affect anything the process can access. Generated code uses the permissions granted for the current turn.
+Noesis runs with the file-system and terminal access of its process. Workspace-selected skills and MCP servers require `--trust-workspace`, but direct file and shell work can still affect anything the process can access. Generated code uses the permissions granted for the current turn. A second model reviews what the agent is about to do and [asks you about dangerous actions](docs/configuration.md#review-the-agents-actions). It can miss one, so it does not replace your own care.
 
 Noesis asks before credential export, recovery or audit control, and irreversible external actions that you did not request in the current turn.
 

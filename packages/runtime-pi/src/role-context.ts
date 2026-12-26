@@ -10,6 +10,7 @@ const DEFAULT_EVIDENCE_REFS = 64;
 const isolatedRoleMessageNames = {
   session_compactor: ["compaction_input"],
   session_titler: ["first_message"],
+  action_reviewer: ["review_rules", "instruction", "recent_actions", "action"],
   reflector: [
     "settled_turn",
     "current_capabilities",
@@ -36,14 +37,16 @@ const isolatedRoleMessageNames = {
 export function createDefaultRoleContextPolicy(role: AgentRole): RoleContextPolicy {
   const foreground = role === "foreground";
   const compactor = role === "session_compactor";
+  // A review has to see the whole command or source it judges.
+  const reviewer = role === "action_reviewer";
   // Structured inference appends output_contract after the single compaction_input message.
   // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
   return Object.freeze(
     createConditionalObject({
       policyId: foreground ? "foreground-bounded-v1" : `${role}-isolated-v1`,
       maxMessages: compactor ? 2 : DEFAULT_MAX_MESSAGES,
-      maxCharactersPerMessage: compactor ? 4000000 : DEFAULT_MESSAGE_CHARACTERS,
-      maxTotalCharacters: compactor ? 4000000 : DEFAULT_TOTAL_CHARACTERS,
+      maxCharactersPerMessage: compactor ? 4000000 : reviewer ? 48000 : DEFAULT_MESSAGE_CHARACTERS,
+      maxTotalCharacters: compactor ? 4000000 : reviewer ? 96000 : DEFAULT_TOTAL_CHARACTERS,
       maxEvidenceRefs: DEFAULT_EVIDENCE_REFS,
       maxTools: foreground ? 32 : 0,
     } as const)

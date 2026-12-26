@@ -10,6 +10,7 @@ import {
 import { z } from "zod";
 import { optionalString, parseJson, requiredNumber, requiredString } from "./database.ts";
 import type {
+  ActionReviewRecord,
   AgentMailboxMessageRecord,
   CanonicalSearchSource,
   CodeExecutionRecord,
@@ -218,6 +219,46 @@ export function decodeToolCall(row: DatabaseRow | undefined): ToolCallRecord {
     } as const)
     .addOptional(!(completedAt === undefined) ? { completedAt } : undefined)
     .finish();
+}
+const ActionReviewVerdictSchema = z.enum(["allow", "flag"]);
+const ActionReviewerSchema = z.enum(["reviewer", "noesis"]);
+const ActionReviewDecisionSchema = z.enum(["approved", "denied", "cancelled"]);
+export function decodeActionReview(row: DatabaseRow): ActionReviewRecord {
+  const subAgentId = optionalString(row, "subagent_id");
+  const reviewerModel = optionalString(row, "reviewer_model");
+  const decision = optionalString(row, "user_decision");
+  const reason = optionalString(row, "user_reason");
+  return Object.freeze(
+    createConditionalObject({
+      reviewId: requiredString(row, "review_id"),
+      callId: requiredString(row, "call_id"),
+      sessionId: requiredString(row, "session_id"),
+      turnId: requiredString(row, "turn_id"),
+      tool: requiredString(row, "tool"),
+      arguments: requiredString(row, "arguments"),
+      workingDirectory: requiredString(row, "working_directory"),
+      verdict: ActionReviewVerdictSchema.parse(row["verdict"]),
+      decidedBy: ActionReviewerSchema.parse(row["decided_by"]),
+      reason: requiredString(row, "reason"),
+      latencyMs: z.number().int().parse(row["latency_ms"]),
+      reviewedAt: requiredString(row, "reviewed_at"),
+    })
+      .addOptional(subAgentId === undefined ? undefined : { subAgentId })
+      .addOptional(reviewerModel === undefined ? undefined : { reviewerModel })
+      .addOptional(
+        decision === undefined
+          ? undefined
+          : {
+              userDecision: createConditionalObject({
+                decision: ActionReviewDecisionSchema.parse(decision),
+                decidedAt: requiredString(row, "user_decided_at"),
+              })
+                .addOptional(reason === undefined ? undefined : { reason })
+                .finish(),
+            },
+      )
+      .finish(),
+  );
 }
 export function decodeCodeExecution(row: DatabaseRow | undefined): CodeExecutionRecord {
   const parentExecutionId = optionalString(row, "parent_execution_id");

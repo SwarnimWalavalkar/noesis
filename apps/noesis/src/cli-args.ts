@@ -12,9 +12,14 @@ export interface CliInput {
   readonly skillScope?: "personal" | "workspace";
   readonly workspaceTrusted: boolean;
   readonly home: string;
-  /** `serve --listen HOST:PORT` also serves clients on other devices. */
+  /**
+   * `serve --listen HOST:PORT` also serves clients on other devices. `config set --listen` keeps the
+   * address for every server of the home, and `off` there forgets it.
+   */
   readonly listen?: string;
   readonly allowAnyAddress: boolean;
+  /** `server token --new` replaces the token. */
+  readonly newToken: boolean;
   /** `--server URL`, or the server `server login` is for. */
   readonly server?: string;
   /** Runs everything in this process, without a server. */
@@ -71,6 +76,7 @@ const FLAG_OPTIONS = [
   "--trust-workspace",
   "--standalone",
   "--allow-any-address",
+  "--new",
 ] as const;
 function parseSessionStartup(
   args: readonly string[],
@@ -207,6 +213,8 @@ export function parseArgs(argv: readonly string[]): CliInput {
     for (const name of AGENT_OPTIONS) allowedOptions.add(name);
   if (command === "config" && (subcommand === "show" || subcommand === "set"))
     for (const name of AGENT_OPTIONS) allowedOptions.add(name);
+  if (command === "config" && subcommand === "set") allowedOptions.add("--listen");
+  if (command === "server" && subcommand === "token") allowedOptions.add("--new");
   if (command === "tui" || command === "run")
     for (const name of ["--continue", "--trust-workspace", "--server", "--standalone"])
       allowedOptions.add(name);
@@ -275,6 +283,7 @@ export function parseArgs(argv: readonly string[]): CliInput {
       workspaceTrusted: flags.has("--trust-workspace"),
       allowAnyAddress: flags.has("--allow-any-address"),
       standalone: flags.has("--standalone"),
+      newToken: flags.has("--new"),
       home,
       session,
       overrides: createConditionalObject({} as const)

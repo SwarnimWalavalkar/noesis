@@ -36,7 +36,13 @@ export function createScriptedAgentRoleRunner(
   // SAFETY: This test fixture intentionally supplies a controlled representation at this boundary.
   return createAgentRoleRunner(
     createConditionalObject({
-      backend: createScriptedRoleModelBackend({ respond: options.respond }),
+      backend: createScriptedRoleModelBackend({
+        // Actions are let through, so a test is about its own subject.
+        respond: (request) =>
+          request.systemPrompt.includes("role: action_reviewer")
+            ? { text: '{"verdict":"allow","reason":"Ordinary work."}' }
+            : options.respond(request),
+      }),
       variants: options.variants,
     } as const)
       .addOptional(options.now ? { now: options.now } : undefined)

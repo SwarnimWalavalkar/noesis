@@ -3,20 +3,25 @@ import { join } from "node:path";
 import { createSecureCredentialStore } from "@noesis/mcp";
 import { z } from "zod";
 
-/** The entry of this home's own server. Every other entry is the URL of a server elsewhere. */
-const OWN_SERVER = "this-server";
+const TokensSchema = z.record(z.string().min(1), z.string().min(1));
+const newToken = (): string => randomBytes(32).toString("base64url");
 
 /** The tokens of a home: the one its own server asks for, and those it was given for other servers. */
 export function createServerTokens(home: string) {
-  const store = createSecureCredentialStore(
-    join(home, "server-tokens.json"),
-    z.record(z.string().min(1), z.string().min(1)),
-  );
+  const ownStore = createSecureCredentialStore(join(home, "server-token.json"), TokensSchema);
+  /** By the URL of the server. */
+  const store = createSecureCredentialStore(join(home, "server-tokens.json"), TokensSchema);
   return Object.freeze({
     /** What clients on other devices need to reach this home's server. Created on first use. */
     async own(): Promise<string> {
-      await store.update(OWN_SERVER, (current) => current ?? randomBytes(32).toString("base64url"));
-      return (await store.read(OWN_SERVER)) ?? "";
+      await ownStore.update("token", (current) => current ?? newToken());
+      return (await ownStore.read("token")) ?? "";
+    },
+    /** Replaces this home's own token. A running server takes it when it starts again. */
+    async renew(): Promise<string> {
+      const token = newToken();
+      await ownStore.write("token", token);
+      return token;
     },
     read: async (url: string): Promise<string | undefined> => await store.read(url),
     save: async (url: string, token: string): Promise<void> => await store.write(url, token),

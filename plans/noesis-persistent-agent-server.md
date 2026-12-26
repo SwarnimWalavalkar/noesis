@@ -290,9 +290,9 @@ Each phase ships by itself and leaves the product working.
 
 `noesis` and `noesis run` start a detached server when none runs, and `--standalone` keeps everything in one process. First-run setup happens in the terminal's own process before the server starts. `noesis serve --listen` adds the TCP listener for the tailnet: a bearer token on every request, no `Origin`, a matching `Host`, and only Tailscale or loopback addresses unless told otherwise. `apps/noesis/src/remote-port.ts` lists what it refuses: trusting a project, attachments by path, MCP servers that run a command, and MCP sign-in, whose browser has to return to the server's machine.
 
-Left open: a server started in the background does not listen for other devices, so remote use needs `noesis serve --listen` kept running by hand until there is a service install.
+`server.listen` in the configuration gives every server start, also one in the background, the address for other devices.
 
-**Phase 3. Action review.** Add the reviewer hook at the Broker, the rules file, the stored request for a flagged action, and the fixed approval screen in the TUI. Measure the reviewer's delay and its rate of wrong flags on real sessions. This phase is useful in the TUI before any trigger exists, and it must be in place before unattended turns are.
+**Phase 3. Action review (built 2026-12-19).** `apps/noesis/src/action-review.ts` holds the rules, the fixed rule, and the reviewer call. The Broker calls it before each effect. The direct `execute` tool does not pass the Broker, so its source is reviewed at the same hook function before it runs. Verdicts are in `action_reviews`. Still to do on real sessions: measure the delay and the rate of wrong flags. The original scope was: add the reviewer hook at the Broker, the rules file, the stored request for a flagged action, and the fixed approval screen in the TUI. Measure the reviewer's delay and its rate of wrong flags on real sessions. This phase is useful in the TUI before any trigger exists, and it must be in place before unattended turns are.
 
 **Phase 4. Triggers and cron.** Generalize `user_intents`. Add trigger files, the cron source, the trigger list in the TUI, the stop command, and the spend cap. Teach the format in the `noesis` skill.
 

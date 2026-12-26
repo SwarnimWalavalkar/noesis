@@ -58,7 +58,10 @@ export interface InteractionActiveTurn {
 export interface InteractionSnapshot {
   readonly sessionId: string;
   readonly phase: "idle" | "running" | "interrupting";
+  /** Nothing in the queue starts. */
   readonly queuePaused: boolean;
+  /** Set when only a running operation holds the queue, so it goes on by itself. */
+  readonly queueHeld?: boolean;
   readonly active?: InteractionActiveTurn;
   readonly pending: readonly InteractionPendingIntent[];
 }

@@ -11,7 +11,7 @@ PRIVATE.addAddress("::1", "ipv6");
 PRIVATE.addSubnet("100.64.0.0", 10);
 PRIVATE.addSubnet("fd7a:115c:a1e0::", 48, "ipv6");
 
-/** Reads `--listen HOST:PORT` and finds the address it stands for. */
+/** Reads the `HOST:PORT` of `--listen` or the `server.listen` setting and finds the address it stands for. */
 export async function resolveListenAddress(
   value: string,
   allowAnyAddress: boolean,
@@ -20,13 +20,13 @@ export async function resolveListenAddress(
   const host = match?.[1] ?? match?.[2];
   const port = Number(match?.[3]);
   if (!host || port > 65_535)
-    throw new Error("--listen takes an address and a port, such as 100.101.102.103:4710");
+    throw new Error("The address to listen on is an address and a port, such as 100.101.102.103:4710");
   const { address, family } = await lookup(host).catch(() => {
-    throw new Error(`--listen: ${host} is not an address of this computer.`);
+    throw new Error(`${host} is not an address of this computer.`);
   });
   if (!allowAnyAddress && !PRIVATE.check(address, family === 6 ? "ipv6" : "ipv4"))
     throw new Error(
-      `${address} can be reached from outside your tailnet, where the token and everything you send could be read. Listen on this computer's Tailscale address instead (\`tailscale ip -4\` prints it), or add --allow-any-address if you protect the connection yourself.`,
+      `${address} can be reached from outside your tailnet, where the token and everything you send could be read. Listen on this computer's Tailscale address instead (\`tailscale ip -4\` prints it), or start \`noesis serve\` with --listen and --allow-any-address if you protect the connection yourself.`,
     );
   return { host, address, port };
 }

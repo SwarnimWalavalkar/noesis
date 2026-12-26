@@ -1,4 +1,6 @@
 import {
+  type ActionApprovalRequest,
+  type ActionApprovalResult,
   type ClientRequest,
   type ElicitationValue,
   type FormElicitationRequest,
@@ -23,6 +25,7 @@ import {
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import { createConditionalObject } from "@noesis/domain";
+import { createActionApprovalOverlay, requestSession } from "./action-approval.ts";
 import { ANSI, elideText, safeTerminalText, styled } from "./theme.ts";
 
 const safeInteractionScalar = (text: string): string =>
@@ -56,14 +59,26 @@ export interface TuiInteractionPresenter {
     request: ProviderAuthenticationRequest,
     requestId: string,
   ) => PresentedInteraction<{ readonly action: "cancel" } | undefined>;
+  /** Asks whether an action may run. Without it, actions are left for another client. */
+  readonly presentAction?: (
+    request: ActionApprovalRequest,
+    sessionId: string | undefined,
+  ) => PresentedInteraction<ActionApprovalResult | undefined>;
   /** Opens a page on this machine. Without it, page requests are left for another client. */
   readonly openUrl?: (url: string) => Promise<void>;
 }
 
-type PresentableRequest = Extract<ClientRequest, { readonly kind: "form" | "url" | "provider-sign-in" }>;
+type PresentableRequest = Extract<
+  ClientRequest,
+  { readonly kind: "form" | "url" | "provider-sign-in" | "action" }
+>;
 
 /** A provider sign-in that a client is already running is left to that client. */
-const isPresentable = (request: ClientRequest): request is PresentableRequest =>
+const isPresentable = (
+  presenter: TuiInteractionPresenter,
+  request: ClientRequest,
+): request is PresentableRequest =>
+  (request.kind === "action" && presenter.presentAction !== undefined) ||
   request.kind === "form" ||
   request.kind === "url" ||
   (request.kind === "provider-sign-in" && request.signInId === undefined);
@@ -89,6 +104,11 @@ function presentRequest(
     if (request.kind === "url") {
       const { result, cancel } = presenter.presentUrl(request.url);
       return { result: result.then((value) => ({ kind: "url", result: value }), failed), cancel };
+    }
+    if (request.kind === "action") {
+      if (!presenter.presentAction) throw new Error("Actions can't be approved here.");
+      const { result, cancel } = presenter.presentAction(request.action, request.sessionId);
+      return { result: result.then((value) => value && { kind: "action", result: value }, failed), cancel };
     }
     const { result, cancel } = presenter.presentProviderAuthentication(request.signIn, request.requestId);
     return {
@@ -142,7 +162,7 @@ export function presentClientRequests(
   const showNext = (): void => {
     if (stopped || shown) return;
     const request = waiting
-      .filter(isPresentable)
+      .filter((candidate) => isPresentable(presenter, candidate))
       .find(({ requestId }) => !finished.has(requestId) && !setAside.has(requestId));
     if (!request) return;
     const { requestId } = request;
@@ -523,6 +543,7 @@ export function createTuiInteractionPresenter(options: {
   readonly tui: TUI;
   readonly colorEnabled: boolean;
   readonly height: () => number;
+  readonly currentSessionId?: () => string | undefined;
   readonly openUrl?: (url: string) => Promise<void>;
   readonly onActiveChange?: (active: boolean) => void;
   /** Presents provider sign-in through the `/provider` authentication overlay. */
@@ -581,6 +602,16 @@ export function createTuiInteractionPresenter(options: {
               void options.openUrl(request.url).catch(() => undefined);
             settle(result);
           },
+        }),
+      ),
+    presentAction: (request: ActionApprovalRequest, sessionId: string | undefined) =>
+      present<ActionApprovalResult | undefined>((settle) =>
+        createActionApprovalOverlay(request, {
+          session: requestSession(sessionId, options.currentSessionId?.()),
+          colorEnabled: options.colorEnabled,
+          height: options.height,
+          requestRender: () => options.tui.requestRender(),
+          settle,
         }),
       ),
     presentProviderAuthentication: (request: ProviderAuthenticationRequest, requestId: string) => {

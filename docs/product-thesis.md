@@ -86,7 +86,7 @@ The built-in `noesis` skill explains this system progressively when the task cal
 7. Make changes understandable and reversible. The user can see what changed, why it changed, where it applies, and how to undo it.
 8. Add only what strengthens the main promise. New models, tools, interfaces, and research methods should help the user and agent develop together.
 9. Let real use change the product. Evidence may revise the primary user, interaction patterns, learning reach, continuity choices, and defaults.
-10. Prefer recovery over ceremony. Ordinary Capability revisions activate immediately. The model can publish Programs through `execute`, while the provider-facing tool set remains fixed and every other operation is progressively disclosed through the same Broker. Because every revision is exact and reversible, a mistake costs little. Only credential export, recovery or audit control, and irreversible external actions without foreground user intent interrupt for approval.
+10. Prefer recovery over ceremony. Ordinary Capability revisions activate immediately. The model can publish Programs through `execute`, while the provider-facing tool set remains fixed and every other operation is progressively disclosed through the same Broker. Because every revision is exact and reversible, a mistake costs little. Only credential export, recovery or audit control, and irreversible external actions without foreground user intent interrupt learning for approval. An action that a reviewing model finds dangerous also waits for the user.
 
 ## Non-goals
 
@@ -97,5 +97,5 @@ The built-in `noesis` skill explains this system progressively when the task cal
 - It is not a productivity system that removes the user from important decisions. Execution that weakens judgment or learning conflicts with the product promise.
 - It does not force every session through four modes. A session may use one orientation, blend several, or simply finish a task.
 - It is not defined by the TUI. The TUI is the first direct interface, not the product thesis.
-- It should not turn ordinary turns into approval dialogs. Reflection and ordinary Capability activation stay quiet. Only credential export, recovery or audit control, or an irreversible external action without foreground intent interrupts for approval.
+- It should not turn ordinary turns into approval dialogs. Reflection and ordinary Capability activation stay quiet. Only credential export, recovery or audit control, or an irreversible external action without foreground intent interrupts for approval there. A second model reviews actions, so the user is asked about the dangerous ones and not about the rest.
 - Trust should not make the system rigid. Durable records and exact revisions coexist with prompts, Capabilities, tools, and model roles that remain easy to change.

@@ -77,6 +77,31 @@ export interface MessageRecord {
   readonly timelineSequence?: number;
 }
 
+/** One reviewed action. Only a flagged one has a decision, once the user made it or its turn ended. */
+export interface ActionReviewRecord {
+  readonly reviewId: string;
+  readonly callId: string;
+  readonly sessionId: string;
+  readonly turnId: string;
+  readonly subAgentId?: string;
+  readonly tool: string;
+  readonly arguments: string;
+  readonly workingDirectory: string;
+  readonly verdict: "allow" | "flag";
+  readonly decidedBy: "reviewer" | "noesis";
+  readonly reason: string;
+  readonly reviewerModel?: string;
+  readonly latencyMs: number;
+  readonly reviewedAt: string;
+  readonly userDecision?: ActionReviewDecision;
+}
+
+export interface ActionReviewDecision {
+  readonly decision: "approved" | "denied" | "cancelled";
+  readonly reason?: string;
+  readonly decidedAt: string;
+}
+
 export interface ContextCheckpointSource {
   readonly messageId: string;
   readonly contentDigest: string;
@@ -596,6 +621,14 @@ export interface OperationalRepositories {
     readonly listForTurn: (sessionId: string, turnId: string) => Promise<readonly ToolCallRecord[]>;
     readonly listForExecution: (executionId: string) => Promise<readonly ToolCallRecord[]>;
     readonly interruptRunningForTurn: (turnId: string, interruptedAt: string) => Promise<number>;
+  };
+  readonly actionReviews: {
+    readonly record: (record: Omit<ActionReviewRecord, "userDecision">) => Promise<void>;
+    /** Records what became of a flagged action. The first decision stays. */
+    readonly decide: (reviewId: string, decision: ActionReviewDecision) => Promise<void>;
+    readonly listForSession: (sessionId: string) => Promise<readonly ActionReviewRecord[]>;
+    /** Cancels every flagged action that still waits. Its turn ended with the process that ran it. */
+    readonly cancelWaiting: (cancelledAt: string) => Promise<void>;
   };
   readonly codeExecutions: {
     readonly get: (executionId: string) => Promise<CodeExecutionRecord | undefined>;

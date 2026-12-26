@@ -45,6 +45,7 @@ export function createMcpToolDefinitions(
     modelRoute?: McpInvocationContext["route"];
     /** Where the calling session works. */
     projectDirectory?: string;
+    origin?: NonNullable<McpInvocationContext["origin"]>;
   }> = {},
 ): readonly ToolDefinition[] {
   const frozenServers = new Map(host.listServers().map((server) => [server.name, server]));
@@ -75,6 +76,7 @@ export function createMcpToolDefinitions(
                 ? undefined
                 : { projectDirectory: options.projectDirectory },
             )
+            .addOptional(options.origin ? { origin: options.origin } : undefined)
             .add({
               executionId: context.executionId,
               logicalExecutionId: context.logicalExecutionId,

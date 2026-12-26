@@ -1,4 +1,6 @@
 import type {
+  ActionApprovalRequest,
+  ActionApprovalResult,
   ClientRequest,
   ClientRequestQuestion,
   FormElicitationRequest,
@@ -10,6 +12,7 @@ import type {
   ProviderAuthenticationResult,
   RequestAnswer,
   RequestAnswerResult,
+  RequestOrigin,
   SignInPromptRequest,
   SignInPromptResult,
   SignInResult,
@@ -33,26 +36,42 @@ export type ClientRequestPort = Pick<NoesisClientPort, "listRequests" | "followR
  * answers can hold secrets that must not reach SQLite or a file.
  */
 export interface ClientRequestStore extends ClientRequestPort {
-  /** Each settles as cancelled when its signal aborts or the store shuts down. */
+  /**
+   * Each settles as cancelled when its signal aborts or the store shuts down. `origin` is the session
+   * that raised it, where there is one.
+   */
   readonly ask: {
     readonly elicitForm: (
       request: FormElicitationRequest,
       signal?: AbortSignal,
+      origin?: RequestOrigin,
     ) => Promise<FormElicitationResult>;
     readonly elicitUrl: (
       request: UrlElicitationRequest,
       signal?: AbortSignal,
+      origin?: RequestOrigin,
     ) => Promise<UrlElicitationResult>;
     readonly authenticateProvider: (
       request: ProviderAuthenticationRequest,
       signal?: AbortSignal,
+      origin?: RequestOrigin,
     ) => Promise<ProviderAuthenticationResult>;
     readonly signInPrompt: (
       request: SignInPromptRequest,
       signal?: AbortSignal,
     ) => Promise<SignInPromptResult>;
     /** Resolves undefined when no client opened the page before the signal aborted. */
-    readonly openUrl: (request: OpenUrlRequest, signal?: AbortSignal) => Promise<OpenUrlResult | undefined>;
+    readonly openUrl: (
+      request: OpenUrlRequest,
+      signal?: AbortSignal,
+      origin?: RequestOrigin,
+    ) => Promise<OpenUrlResult | undefined>;
+    /** Waits for as long as it takes. Resolves undefined when it was cancelled before anyone decided. */
+    readonly approveAction: (
+      request: ActionApprovalRequest,
+      signal: AbortSignal,
+      origin: RequestOrigin,
+    ) => Promise<ActionApprovalResult | undefined>;
   };
   /** Settles the exact URL request named by a completion notification from its source. */
   readonly completeUrl: (source: string, elicitationId: string) => boolean;
@@ -151,6 +170,7 @@ export function createClientRequestStore(
     question: ClientRequestQuestion,
     outcomes: Outcomes<Result>,
     signal?: AbortSignal,
+    origin?: RequestOrigin,
   ): Promise<Result> => {
     if (closed || signal?.aborted) return Promise.resolve(outcomes.cancelled);
     return new Promise<Result>((resolve) => {
@@ -170,7 +190,7 @@ export function createClientRequestStore(
       };
       const cancel = (): void => settle(outcomes.cancelled, "cancelled");
       const entry: PendingRequest = {
-        request: Object.freeze({ requestId, createdAt: now(), ...question }),
+        request: Object.freeze({ requestId, createdAt: now(), ...origin, ...question }),
         unable: new Set(),
         accept(answer, clientId) {
           const result = outcomes.answered(answer);
@@ -256,7 +276,7 @@ export function createClientRequestStore(
 
   return Object.freeze({
     ask: Object.freeze({
-      elicitForm: (form: FormElicitationRequest, signal?: AbortSignal) =>
+      elicitForm: (form: FormElicitationRequest, signal?: AbortSignal, origin?: RequestOrigin) =>
         ask<FormElicitationResult>(
           { kind: "form", form },
           {
@@ -264,8 +284,9 @@ export function createClientRequestStore(
             cancelled: { action: "cancel" },
           },
           signal,
+          origin,
         ),
-      elicitUrl: (url: UrlElicitationRequest, signal?: AbortSignal) =>
+      elicitUrl: (url: UrlElicitationRequest, signal?: AbortSignal, origin?: RequestOrigin) =>
         ask<UrlElicitationResult>(
           { kind: "url", url },
           {
@@ -273,8 +294,13 @@ export function createClientRequestStore(
             cancelled: { action: "cancel" },
           },
           signal,
+          origin,
         ),
-      authenticateProvider: (signIn: ProviderAuthenticationRequest, signal?: AbortSignal) =>
+      authenticateProvider: (
+        signIn: ProviderAuthenticationRequest,
+        signal?: AbortSignal,
+        origin?: RequestOrigin,
+      ) =>
         ask<ProviderAuthenticationResult>(
           { kind: "provider-sign-in", signIn },
           {
@@ -292,6 +318,7 @@ export function createClientRequestStore(
                   : { action: "cancel" },
           },
           signal,
+          origin,
         ),
       signInPrompt: (signInPrompt: SignInPromptRequest, signal?: AbortSignal) =>
         ask<SignInPromptResult>(
@@ -302,7 +329,7 @@ export function createClientRequestStore(
           },
           signal,
         ),
-      openUrl: (openUrl: OpenUrlRequest, signal?: AbortSignal) =>
+      openUrl: (openUrl: OpenUrlRequest, signal?: AbortSignal, origin?: RequestOrigin) =>
         ask<OpenUrlResult | undefined>(
           { kind: "open-url", openUrl },
           {
@@ -310,6 +337,17 @@ export function createClientRequestStore(
             cancelled: undefined,
           },
           signal,
+          origin,
+        ),
+      approveAction: (action: ActionApprovalRequest, signal: AbortSignal, origin: RequestOrigin) =>
+        ask<ActionApprovalResult | undefined>(
+          { kind: "action", action },
+          {
+            answered: (response) => (response.kind === "action" ? response.result : undefined),
+            cancelled: undefined,
+          },
+          signal,
+          origin,
         ),
     }),
     listRequests: async () => list(),

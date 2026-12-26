@@ -3,8 +3,11 @@ import { createConditionalObject } from "@noesis/domain";
 import { createWorkspaceStore } from "@noesis/workspace";
 // Imported first so the filter is installed before any module can emit a load-time warning.
 import "./process-warnings.ts";
+import { once } from "node:events";
+import { fstatSync } from "node:fs";
 import { join } from "node:path";
 import { text } from "node:stream/consumers";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   initializeNoesisConfig,
   readNoesisConfig,
@@ -34,8 +37,9 @@ import { createSurfaceAuthCallbacks, promptsFromSurface } from "./prompt-surface
 import { type Choose, chooseProject, clientAgent, openSession } from "./client-session.ts";
 import { createApplicationHost } from "./host.ts";
 import { runPrompt } from "./run-prompt.ts";
+import { readTrailState } from "./runtime-composition.ts";
 import { findServer, serve, serversAreSupported, serverStatus, startServer, stopServer } from "./serve.ts";
-import { serverUrl } from "./server-address.ts";
+import { resolveListenAddress, serverUrl } from "./server-address.ts";
 import { createServerTokens } from "./server-tokens.ts";
 import { prepareNoesisBuiltInSkills } from "./noesis-skill.ts";
 import { checkForUpdate, NOESIS_VERSION, updateNoesis } from "./update.ts";
@@ -49,12 +53,14 @@ Usage:
   noesis [tui] --resume [SESSION_ID] [--home PATH] [agent options]
   noesis run ["PROMPT"] [--continue | --session SESSION_ID] [--home PATH] [agent options]
   noesis serve [--listen HOST:PORT [--allow-any-address]] [--home PATH] [agent options]
-  noesis server status|stop|token [--home PATH]
+  noesis server status|stop [--home PATH]
+  noesis server token [--new] [--home PATH]
   noesis server login URL [--home PATH]
   noesis onboard [--home PATH]
   noesis inspect|rebuild [--home PATH] [agent options]
   noesis config init [--home PATH]
   noesis config show|set [--home PATH] [agent options]
+  noesis config set --listen HOST:PORT|off [--home PATH]
   noesis auth status|login|logout [PROVIDER] [--home PATH]
   noesis skills list [--workspace] [--trust-workspace] [--home PATH]
   noesis skills install|remove SOURCE [--workspace] [--trust-workspace] [--home PATH]
@@ -77,6 +83,7 @@ Session startup:
 One prompt without the terminal interface:
   noesis run "PROMPT"          Print the answer to one prompt in this directory, then exit
   git diff | noesis run        Read the prompt from standard input
+  git diff | noesis run "PROMPT"   Send the input after the prompt
   It exits with 0 when the turn completed, 1 when it failed and 130 when it was interrupted.
 
 Server:
@@ -88,9 +95,11 @@ Server:
   --standalone                 Run everything in this process, without a server
 
 Other devices:
-  noesis serve --listen HOST:PORT   Also serve your other devices. Use this computer's Tailscale
-                                    address, which \`tailscale ip -4\` prints
-  noesis server token               Print the token those devices need
+  noesis config set --listen HOST:PORT   Also serve your other devices, from the next server start on.
+                                    Use this computer's Tailscale address, which
+                                    \`tailscale ip -4\` prints. \`off\` forgets it
+  noesis serve --listen HOST:PORT   The same for one server in this terminal
+  noesis server token               Print the token those devices need. --new replaces it
   noesis server login URL           On the other device, once: ask for that token and keep it
   --server URL                      On the other device: use that server, with noesis or noesis run.
                                     NOESIS_SERVER_TOKEN replaces the kept token
@@ -238,7 +247,12 @@ async function runConfig(input: CliInput): Promise<void> {
       const services = await createPiModelServices(input.home);
       preparePiModelSelection(services.catalog, selection);
     }
-    console.log(JSON.stringify(await updateNoesisConfig(input.home, { agent: input.overrides }), null, 2));
+    const listen = input.listen === "off" ? null : input.listen;
+    if (listen) await resolveListenAddress(listen, false);
+    const server = listen === undefined ? {} : { server: { listen } };
+    console.log(
+      JSON.stringify(await updateNoesisConfig(input.home, { agent: input.overrides, ...server }), null, 2),
+    );
     return;
   }
   throw new Error("Unknown config command. Use config show, config init, or config set.");
@@ -338,10 +352,7 @@ async function openPort(input: CliInput, notes: ClientNotes): Promise<OpenedPort
     }
     const config = await resolveNoesisConfig({ home: input.home, cli: input.overrides });
     if (standalone) {
-      const host = await createApplicationHost(config, {
-        recoverInterruptedOperations: true,
-        enableMcp: true,
-      });
+      const host = await createApplicationHost(config);
       return { port: host, close: host.shutdown, attached: false };
     }
     const { provider, model, thinkingLevel } = config.agent;
@@ -368,12 +379,35 @@ async function serverNotice(
     ? `The running server was started without the ${provider} key of this terminal. Run noesis server stop, then noesis, to use it`
     : undefined;
 }
+/** The prompt argument, then whatever is piped in. */
 async function readPrompt(given: string | undefined): Promise<string> {
   if (given === undefined && process.stdin.isTTY)
     throw new Error('noesis run needs a prompt: noesis run "PROMPT", or pipe one in.');
-  const prompt = given ?? (await text(process.stdin));
-  if (!prompt.trim()) throw new Error("The prompt is empty.");
+  const input = given === undefined ? await text(process.stdin) : await readPipedInput();
+  const prompt = [given, input].filter((part) => part?.trim()).join("\n\n");
+  if (!prompt) throw new Error("The prompt is empty.");
   return prompt;
+}
+const SILENT_INPUT_MS = 3_000;
+/** Reads what comes in next to a prompt argument, without hanging on an input nobody writes to. */
+async function readPipedInput(): Promise<string> {
+  const { stdin } = process;
+  if (stdin.isTTY) return "";
+  const kind = fstatSync(stdin.fd);
+  if (kind.isFile()) return await text(stdin);
+  if (kind.isFIFO()) {
+    const notice = setTimeout(() => console.error("Waiting for the piped input to end."), SILENT_INPUT_MS);
+    return await text(stdin).finally(() => clearTimeout(notice));
+  }
+  if (!kind.isSocket()) return "";
+  // Programs that start others often give them a socket and never write to it.
+  const started = await Promise.race([
+    once(stdin, "readable").then(() => true),
+    delay(SILENT_INPUT_MS, false),
+  ]);
+  if (started) return await text(stdin);
+  stdin.destroy();
+  return "";
 }
 /** Runs `noesis` and `noesis run`, which are two clients of the same port. */
 async function runClient(input: CliInput, notes: ClientNotes): Promise<void> {
@@ -444,6 +478,9 @@ async function runClient(input: CliInput, notes: ClientNotes): Promise<void> {
     await close();
   }
 }
+/** The exit code a shell gives a program that lost the reader of its output. */
+const BROKEN_PIPE_EXIT_CODE = 141;
+const INTERRUPTING_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 async function runPromptInSession(
   port: NoesisClientPort,
   { session }: CliInput,
@@ -463,27 +500,35 @@ async function runPromptInSession(
   const interrupt = new AbortController();
   // The first signal stops the turn. A second one ends this program at once, as if unhandled.
   const stop = (): void => interrupt.abort();
-  process.once("SIGINT", stop);
-  process.once("SIGTERM", stop);
+  // Nobody reads the output any more, such as after `| head`. This ends like a signal, but silently.
+  let outputClosed = false;
+  const closeOutput = (): void => {
+    outputClosed = true;
+    stop();
+  };
+  for (const stream of [process.stdout, process.stderr]) stream.on("error", closeOutput);
+  for (const signal of INTERRUPTING_SIGNALS) process.once(signal, stop);
   let answered = false;
   try {
-    return await runPrompt(
+    const exitCode = await runPrompt(
       port,
       trailId,
       prompt,
       {
         write: (part) => {
           answered = true;
-          process.stdout.write(part);
+          if (!outputClosed) process.stdout.write(part);
         },
-        writeError: (line) => console.error(line),
+        writeError: (line) => {
+          if (!outputClosed) console.error(line);
+        },
       },
       interrupt.signal,
     );
+    return outputClosed ? BROKEN_PIPE_EXIT_CODE : exitCode;
   } finally {
-    if (answered) process.stdout.write("\n");
-    process.off("SIGINT", stop);
-    process.off("SIGTERM", stop);
+    if (answered && !outputClosed) process.stdout.write("\n");
+    for (const signal of INTERRUPTING_SIGNALS) process.off(signal, stop);
   }
 }
 async function runServerCommand(input: CliInput): Promise<void> {
@@ -495,7 +540,10 @@ async function runServerCommand(input: CliInput): Promise<void> {
     return;
   }
   if (input.subcommand === "token") {
-    console.log(await createServerTokens(home).own());
+    const tokens = createServerTokens(home);
+    console.log(await (input.newToken ? tokens.renew() : tokens.own()));
+    if (input.newToken && (await serverStatus(home))?.url !== undefined)
+      console.error("The running server takes it when it starts again: `noesis server stop`.");
     return;
   }
   if (input.subcommand === "login") {
@@ -618,27 +666,27 @@ async function main(): Promise<void> {
     );
     return;
   }
-  const runtime = await createApplicationHost(config, {
-    recoverInterruptedOperations: false,
-    enableMcp: false,
-  });
+  const services = await createPiModelServices(input.home);
+  preparePiModelSelection(services.catalog, config.agent);
+  // A server may have this home, so these open only the database and never a second runtime.
+  const workspace = await createWorkspaceStore(input.home);
   try {
     if (input.command === "rebuild") {
-      const documents = await runtime.debug.workspace.search.rebuildDocuments();
+      const documents = await workspace.search.rebuildDocuments();
       console.log(`Rebuilt ${documents.length} SQLite search documents`);
-    } else
-      console.log(
-        JSON.stringify(
-          {
-            trails: await runtime.listTrails(),
-            capabilityBindings: await runtime.debug.workspace.capabilities.listBindings(),
-          },
-          null,
-          2,
-        ),
-      );
+      return;
+    }
+    const recent = await workspace.operational.sessions.listRecent({ limit: Number.MAX_SAFE_INTEGER });
+    const trails = await Promise.all(
+      recent.map(
+        async ({ session }) =>
+          (await readTrailState(workspace, session.sessionId, config.agent.thinkingLevel)).trail,
+      ),
+    );
+    const capabilityBindings = await workspace.capabilities.listBindings();
+    console.log(JSON.stringify({ trails, capabilityBindings }, null, 2));
   } finally {
-    await runtime.shutdown();
+    workspace.close();
   }
 }
 await main().catch((cause: unknown) => {

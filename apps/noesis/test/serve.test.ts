@@ -24,7 +24,7 @@ afterEach(async () => {
   }
 });
 
-function runNoesis(args: readonly string[], home: string, cwd = repositoryRoot) {
+function runNoesis(args: readonly string[], home: string, cwd = repositoryRoot, input?: string) {
   const child = spawn(
     process.execPath,
     [
@@ -46,9 +46,10 @@ function runNoesis(args: readonly string[], home: string, cwd = repositoryRoot) 
         NOESIS_PROVIDER: "openrouter",
         NOESIS_MODEL: "anthropic/claude-sonnet-4.5",
       },
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["pipe", "pipe", "pipe"],
     },
   );
+  child.stdin.end(input);
   children.add(child);
   let output = "";
   child.stdout.on("data", (chunk: Buffer) => (output += chunk.toString("utf8")));
@@ -153,6 +154,51 @@ describe.skipIf(process.platform === "win32")("noesis serve", () => {
     expect(await noesis("server", "stop")).toMatchObject({ code: 0 });
     expect(await noesis("server", "status")).toMatchObject({ code: 1 });
     expect(existsSync(serverSocketPath(home))).toBe(false);
+  }, 90_000);
+
+  test("a run that can no longer finish says so, and reading the home leaves a running turn alone", async () => {
+    const home = await realpath(await mkdtemp(join(tmpdir(), "noesis-serve-")));
+    homes.push(home);
+    const run = (args: readonly string[], input?: string) => runNoesis(args, home, home, input);
+    const piped = await run(["run", "Review this."], "the piped diff\n").ended();
+    expect(piped).toMatchObject({
+      code: 0,
+      output: expect.stringMatching(/Review this\.[^]*the piped diff/u),
+    });
+
+    const connection = await connectToServer(serverSocketPath(home));
+    if (!connection) throw new Error("Expected the server that the first run started");
+    const trailId = (await connection.port.listTrailSummaries())[0]?.trailId ?? "";
+    const interaction = async () => await connection.port.inspectInteraction(trailId);
+    const held = run(["run", "Hold on.", "--session", trailId]);
+    await vi.waitFor(async () => expect((await interaction()).phase).toBe("running"), { timeout: 25_000 });
+    const queued = run(["run", "After it.", "--session", trailId]);
+    const reads = [run(["inspect"]).ended(), run(["rebuild"]).ended()];
+    expect((await Promise.all(reads)).map(({ code }) => code)).toEqual([0, 0]);
+    await vi.waitFor(async () => expect((await interaction()).pending).toHaveLength(1), { timeout: 25_000 });
+    expect((await interaction()).phase).toBe("running");
+
+    held.child.kill("SIGTERM");
+    await expect(held.ended()).resolves.toMatchObject({ code: 130 });
+    await expect(queued.ended()).resolves.toMatchObject({
+      code: 1,
+      output: expect.stringContaining("The queue of this session was paused"),
+    });
+    const cut = run(["run", "Hold again."]);
+    await vi.waitFor(
+      async () =>
+        expect((await connection.port.listTrailSummaries()).some(({ status }) => status === "running")).toBe(
+          true,
+        ),
+      { timeout: 25_000 },
+    );
+    connection.close();
+    const status = await run(["server", "status"]).ended();
+    process.kill(Number(/Process: (\d+)/u.exec(status.output)?.[1]), "SIGKILL");
+    await expect(cut.ended()).resolves.toMatchObject({
+      code: 1,
+      output: expect.stringContaining("Lost the Noesis server."),
+    });
   }, 90_000);
 
   test("a server that takes the connection but never answers is reported", async () => {

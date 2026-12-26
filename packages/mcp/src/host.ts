@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createServer } from "node:http";
 import { pathToFileURL } from "node:url";
 import { UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js";
@@ -112,6 +113,8 @@ export interface McpInvocationContext {
   };
   readonly sessionId: string;
   readonly turnId?: string;
+  /** The session and turn of the user this call works for. They differ from its own in a subagent. */
+  readonly origin?: { readonly sessionId: string; readonly turnId?: string };
   /** Where the calling session works. A server shared by several projects sees it as its root. */
   readonly projectDirectory?: string;
   readonly executionId: string;
@@ -195,9 +198,12 @@ interface Connection {
   discoveryCatalog: JsonValue;
   dirty: boolean;
   taskStore: InMemoryTaskStore | undefined;
-  activeInvocation: McpInvocationContext | undefined;
+  /** The call each session has running. A session's calls to one server take turns. */
+  readonly activeCalls: Map<string, McpInvocationContext | undefined>;
   readonly taskInvocations: Map<string, McpInvocationContext>;
-  requestQueue: Promise<void>;
+  readonly requestQueues: Map<string, Promise<void>>;
+  /** The server asked for something that depends on the calling session, without naming the call. */
+  takesTurns: boolean;
   reconnectAttempts: number;
   reconnectTimer: NodeJS.Timeout | undefined;
   intentionalClose: boolean;
@@ -543,8 +549,35 @@ export function createMcpHostManager(input: CreateMcpHostManagerInput): McpHostM
         config: server.config,
       }),
     );
+  const runningCall = new AsyncLocalStorage<McpInvocationContext | undefined>();
+  /**
+   * The call a request from the server belongs to, or nothing when that is unknown. MCP does not name
+   * the call. Over streamable HTTP the request arrives on the stream of its call, so it is read in
+   * that call's context. Over stdio it is known only while one session is calling.
+   */
+  const callerOf = (connection: Connection): McpInvocationContext | undefined => {
+    const caller = runningCall.getStore();
+    if (caller) return caller;
+    const [first, ...others] = connection.activeCalls.values();
+    return others.length === 0 ? first : undefined;
+  };
+  /**
+   * The call behind a request whose answer depends on the session. Guessing could give one session's
+   * request the project or the authority of another, so from the first one on, all calls to this
+   * server take turns. Requests that met several calls before that are refused.
+   */
+  const callerThatMatters = (connection: Connection): McpInvocationContext | undefined => {
+    if (runningCall.getStore() === undefined && connection.activeCalls.size > 0) connection.takesTurns = true;
+    const caller = callerOf(connection);
+    if (!caller && connection.activeCalls.size > 1)
+      throw new Error(
+        "Several sessions were calling this MCP server, and its request did not say which call it belongs to. Try the call again.",
+      );
+    return caller;
+  };
   const emit = async (serverName: string, type: McpHostEvent["type"], payload: JsonValue): Promise<void> => {
-    const invocation = connections.get(serverName)?.activeInvocation;
+    const connection = connections.get(serverName);
+    const invocation = connection && callerOf(connection);
     // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
     await input.handlers.onEvent?.(
       createConditionalObject({
@@ -571,6 +604,10 @@ export function createMcpHostManager(input: CreateMcpHostManagerInput): McpHostM
     });
     await previous?.transport.close().catch(() => undefined);
   };
+  /**
+   * Runs one call. Calls of one session take turns, so a server's question can be matched to its turn.
+   * Calls of different sessions wait on each other only at a server that takes turns.
+   */
   const withInvocation = async <Result>(
     connection: Connection,
     invocation: McpInvocationContext | undefined,
@@ -581,8 +618,15 @@ export function createMcpHostManager(input: CreateMcpHostManagerInput): McpHostM
     const gate = new Promise<void>((resolve) => {
       release = resolve;
     });
-    const previous = connection.requestQueue;
-    connection.requestQueue = previous.then(() => gate);
+    const session = invocation?.sessionId ?? "";
+    const previous = connection.takesTurns
+      ? Promise.all(connection.requestQueues.values()).then(() => undefined)
+      : (connection.requestQueues.get(session) ?? Promise.resolve());
+    const queue = previous.then(() => gate);
+    connection.requestQueues.set(session, queue);
+    void queue.then(() => {
+      if (connection.requestQueues.get(session) === queue) connection.requestQueues.delete(session);
+    });
     let abort: (() => void) | undefined;
     try {
       await Promise.race([
@@ -601,11 +645,11 @@ export function createMcpHostManager(input: CreateMcpHostManagerInput): McpHostM
     } finally {
       if (abort) signal?.removeEventListener("abort", abort);
     }
-    connection.activeInvocation = invocation;
+    connection.activeCalls.set(session, invocation);
     try {
-      return await operation();
+      return await runningCall.run(invocation, operation);
     } finally {
-      connection.activeInvocation = undefined;
+      connection.activeCalls.delete(session);
       release?.();
     }
   };
@@ -886,7 +930,7 @@ export function createMcpHostManager(input: CreateMcpHostManagerInput): McpHostM
       transitionAfterUnexpectedClose(connection, client, lastTransportError);
     };
     client.setRequestHandler(ListRootsRequestSchema, async () => {
-      const root = connection.activeInvocation?.projectDirectory ?? input.projectDirectory;
+      const root = callerThatMatters(connection)?.projectDirectory ?? input.projectDirectory;
       return { roots: [{ uri: pathToFileURL(root).href, name: root }] };
     });
     client.setRequestHandler(CreateMessageRequestSchema, async (request, extra) => {
@@ -901,7 +945,7 @@ export function createMcpHostManager(input: CreateMcpHostManagerInput): McpHostM
       // task invocation; falling back to an unrelated foreground call would widen authority.
       const invocation = extra.taskId
         ? connection.taskInvocations.get(extra.taskId)
-        : connection.activeInvocation;
+        : callerThatMatters(connection);
       if (extra.taskId && !invocation) {
         throw new Error(`MCP task ${extra.taskId} cannot sample without an originating Noesis invocation`);
       }
@@ -922,9 +966,7 @@ export function createMcpHostManager(input: CreateMcpHostManagerInput): McpHostM
         connection.client !== client
       )
         throw new Error(`MCP server ${connection.server.name} connection is no longer active`);
-      const invocation = extra.taskId
-        ? connection.taskInvocations.get(extra.taskId)
-        : connection.activeInvocation;
+      const invocation = extra.taskId ? connection.taskInvocations.get(extra.taskId) : callerOf(connection);
       if (extra.taskId && !invocation) {
         throw new Error(`MCP task ${extra.taskId} cannot elicit without an originating Noesis invocation`);
       }
@@ -1063,9 +1105,10 @@ export function createMcpHostManager(input: CreateMcpHostManagerInput): McpHostM
       discoveryCatalog: canonicalDiscoveryCatalog(EMPTY_CATALOG),
       dirty: false,
       taskStore: undefined,
-      activeInvocation: undefined,
+      activeCalls: new Map(),
       taskInvocations: new Map(),
-      requestQueue: Promise.resolve(),
+      requestQueues: new Map(),
+      takesTurns: false,
       reconnectAttempts: 0,
       reconnectTimer: undefined,
       intentionalClose: false,

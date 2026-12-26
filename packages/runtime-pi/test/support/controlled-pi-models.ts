@@ -21,6 +21,8 @@ export interface CreateControlledPiModelsOptions {
   readonly respond?: (
     prompt: ControlledPiPrompt,
   ) => string | AssistantMessage | Promise<string | AssistantMessage>;
+  /** Answers the action reviewer, which lets every action through by default. */
+  readonly review?: (prompt: ControlledPiPrompt) => string | Promise<string>;
   readonly responseBudget?: number;
   readonly tokensPerSecond?: number;
 }
@@ -69,13 +71,16 @@ export function createControlledPiModels(options: CreateControlledPiModelsOption
   );
   const respond =
     options.respond ?? ((prompt: ControlledPiPrompt) => `Controlled completion for: ${prompt.lastUserText}`);
+  const review = options.review ?? (() => JSON.stringify({ verdict: "allow", reason: "Ordinary work." }));
   const responseFactory = async (context: Context) => {
     const lastUser = [...context.messages].reverse().find((message) => message.role === "user");
-    const response = await respond({
+    const prompt = {
       systemPrompt: context.systemPrompt ?? "",
       lastUserText: lastUser ? contentText(lastUser.content) : "",
       context,
-    });
+    };
+    const answer = prompt.systemPrompt.includes("role: action_reviewer") ? review : respond;
+    const response = await answer(prompt);
     return typeof response === "string" ? fauxAssistantMessage(response) : response;
   };
   provider.setResponses(Array.from({ length: options.responseBudget ?? 100 }, () => responseFactory));

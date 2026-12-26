@@ -1,3 +1,4 @@
+import type { JsonValue } from "@noesis/domain";
 import type { SignInPrompt } from "./sign-in.ts";
 
 export type ElicitationValue = string | number | boolean | readonly string[];
@@ -91,6 +92,22 @@ export interface OpenUrlRequest {
   readonly url: string;
 }
 
+/**
+ * An action of the agent that waits for a person. A client draws it from these fields only. Nothing
+ * here is a description the agent wrote: `arguments` are what will run, exactly and in full.
+ */
+export interface ActionApprovalRequest {
+  readonly tool: string;
+  readonly arguments: JsonValue;
+  readonly workingDirectory: string;
+  readonly project: string;
+  /** The subagent that wants it, when it is not the session's own agent. */
+  readonly subAgentId?: string;
+  /** `reviewer` is a model's opinion. `noesis` is a fixed rule, or a review that failed. */
+  readonly flaggedBy: "reviewer" | "noesis";
+  readonly reason: string;
+}
+
 export type FormElicitationResult =
   | {
       readonly action: "accept";
@@ -117,14 +134,27 @@ export type SignInPromptResult =
  */
 export type OpenUrlResult = { readonly action: "accept" };
 
+/** The agent is told the reason of a denial. */
+export type ActionApprovalResult =
+  | { readonly action: "approve" }
+  | { readonly action: "deny"; readonly reason?: string };
+
+/** The session a request came up in, and its turn. A subagent's request has those of its user. */
+export interface RequestOrigin {
+  readonly sessionId: string;
+  readonly turnId?: string;
+}
+
 /**
- * A question a person has to answer. Every kind shares the identity and time; `kind` names the rest,
- * so a new kind adds a member here and to `RequestAnswer` and changes nothing else.
+ * A question a person has to answer. Every kind shares the identity, the time, and the origin, which
+ * is missing when no one session raised it; `kind` names the rest, so a new kind adds a member here
+ * and to `RequestAnswer` and changes nothing else.
  */
 export type ClientRequest = {
   readonly requestId: string;
   readonly createdAt: string;
-} & ClientRequestQuestion;
+} & Partial<RequestOrigin> &
+  ClientRequestQuestion;
 
 export type ClientRequestQuestion =
   | { readonly kind: "form"; readonly form: FormElicitationRequest }
@@ -136,7 +166,8 @@ export type ClientRequestQuestion =
       readonly signInId?: string;
     }
   | { readonly kind: "sign-in-prompt"; readonly signInPrompt: SignInPromptRequest }
-  | { readonly kind: "open-url"; readonly openUrl: OpenUrlRequest };
+  | { readonly kind: "open-url"; readonly openUrl: OpenUrlRequest }
+  | { readonly kind: "action"; readonly action: ActionApprovalRequest };
 
 export type RequestAnswer =
   | { readonly kind: "form"; readonly result: FormElicitationResult }
@@ -145,6 +176,7 @@ export type RequestAnswer =
   | { readonly kind: "provider-sign-in"; readonly result: { readonly action: "cancel" } }
   | { readonly kind: "sign-in-prompt"; readonly result: SignInPromptResult }
   | { readonly kind: "open-url"; readonly result: OpenUrlResult }
+  | { readonly kind: "action"; readonly result: ActionApprovalResult }
   /**
    * This client has no way to show the request. It keeps waiting for the other clients, and is given
    * up only when every client that follows requests with a client id has said this.

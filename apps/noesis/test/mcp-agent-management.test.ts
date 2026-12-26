@@ -186,7 +186,9 @@ test("cancelled credential collection cannot report readiness or persist values"
       },
       signal(),
     );
-    await expect(integration.authenticateMcp("global", "controlled", signal())).rejects.toThrow("cancelled");
+    await expect(
+      integration.authenticateMcp("global", "controlled", signal(), { sessionId: "session" }),
+    ).rejects.toThrow("cancelled");
     expect(integration.host.inspectServer("controlled")?.status).not.toBe("connected");
   } finally {
     await integration.close();
@@ -273,7 +275,9 @@ test("editing a server while its credential form is open rejects the old credent
       environment: { CONTROLLED_SECRET: "NOESIS_CHANGED_CREDENTIAL" },
     };
     await integration.configureMcp("global", "controlled", config, signal());
-    const authenticating = integration.authenticateMcp("global", "controlled", signal());
+    const authenticating = integration.authenticateMcp("global", "controlled", signal(), {
+      sessionId: "session",
+    });
     await formOpened;
     await integration.configureMcp(
       "global",
@@ -396,9 +400,11 @@ test.each([false, true])(
       expect(browserOpens).toBe(0);
       expect(integration.host.inspectServer("remote")?.status).toBe("auth_required");
       let completed = false;
-      const authentication = integration.authenticateMcp("global", "remote", signal()).then(() => {
-        completed = true;
-      });
+      const authentication = integration
+        .authenticateMcp("global", "remote", signal(), { sessionId: "session" })
+        .then(() => {
+          completed = true;
+        });
       void authentication.catch(() => undefined);
       const authorizationUrl = new URL(await browserOpened);
       expect(completed).toBe(false);
@@ -478,7 +484,7 @@ test("stdio credentials survive restart, remain scoped, and are forgotten on log
     await integration.start();
     for (const name of ["alpha", "beta"]) {
       await integration.configureMcp("global", name, config, signal());
-      await integration.authenticateMcp("global", name, signal());
+      await integration.authenticateMcp("global", name, signal(), { sessionId: "session" });
     }
     expect((await stat(join(home, "mcp-secrets.json"))).mode & 0o777).toBe(0o600);
     expect(await readFile(join(home, "mcp.json"), "utf8")).not.toContain("alpha-secret");
@@ -579,7 +585,7 @@ test("saved HTTP-header credentials reconnect after restart and never follow a c
   try {
     await integration.start();
     await integration.configureMcp("global", "headers", config, signal());
-    await integration.authenticateMcp("global", "headers", signal());
+    await integration.authenticateMcp("global", "headers", signal(), { sessionId: "session" });
     await integration.close();
     const beforeRestart = accepted;
     restored = reopenedIntegration(home, root);

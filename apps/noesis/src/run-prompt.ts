@@ -1,4 +1,4 @@
-import type { NoesisClientPort, TurnInteractionEvent } from "@noesis/protocol";
+import type { InteractionSnapshot, NoesisClientPort, TurnInteractionEvent } from "@noesis/protocol";
 
 /** The exit code a shell gives a program that Ctrl+C ended. */
 const INTERRUPTED_EXIT_CODE = 130;
@@ -12,8 +12,9 @@ export interface PromptOutput {
  * Sends one prompt to a session, writes what the assistant says as it says it, and resolves to the
  * exit code once the turn ended. Aborting `interrupt` stops the turn.
  *
- * Nobody is here to answer a question. One that comes up is left to another client when there is
- * one, and is otherwise answered as unavailable, so the turn goes on without it.
+ * Nobody is here to answer a question. One this session raises is left to another client when there
+ * is one, and is otherwise answered as unavailable, so the turn goes on without it. An action that
+ * waits for approval waits until some client decides.
  */
 export async function runPrompt(
   port: NoesisClientPort,
@@ -53,10 +54,42 @@ export async function runPrompt(
       finish(INTERRUPTED_EXIT_CODE);
     });
 
+  /** The queue held the prompt at some point, so from then on it can also be lost. */
+  let queued = false;
+  /** Ends when the prompt will not run: it was taken out of the queue, or the queue stopped. */
+  const checkQueue = async (seen: InteractionSnapshot): Promise<void> => {
+    const isMine = (entry: { readonly intentId: string } | undefined) => entry?.intentId === intentId;
+    if (intentId === undefined || turnId !== undefined || interrupt.aborted) return;
+    if (isMine(seen.active)) return;
+    if (seen.pending.some(isMine)) {
+      queued = true;
+      if (!seen.queuePaused || seen.queueHeld) return;
+      const newest = isMine(seen.pending.at(-1));
+      if (newest) await port.interact(trailId, { type: "restore-newest" }).catch(() => undefined);
+      output.writeError(
+        `The queue of this session was paused before your prompt ran, for example because its running turn was interrupted. ${
+          newest ? "The prompt was taken back." : "The prompt is still in the queue."
+        }`,
+      );
+      finish(1);
+      return;
+    }
+    if (!queued) return;
+    // A prompt that just left the queue may be starting, so this asks again before it gives up.
+    const now = await port.inspectInteraction(trailId);
+    if (turnId !== undefined || isMine(now.active) || now.pending.some(isMine)) return;
+    output.writeError("Another client took your prompt out of the queue before it ran.");
+    finish(1);
+  };
+
   const receive = (event: TurnInteractionEvent): void => {
-    if (event.type === "turn-started" && event.intentId === intentId) {
+    if (event.type === "state") void checkQueue(event.snapshot).catch(() => undefined);
+    else if (event.type === "turn-started" && event.intentId === intentId) {
       turnId = event.turnId;
       if (interrupt.aborted) stop();
+    } else if (event.type === "steer-delivered" && event.intentId === intentId) {
+      // Another client sent the waiting prompt into the running turn, which answers it now.
+      turnId = event.turnId;
     } else if (event.type === "agent" && event.turnId === turnId) {
       if (event.event.type === "delta") write(event.event.text);
       else if (event.event.type === "assistant-message") {
@@ -70,7 +103,10 @@ export async function runPrompt(
         if (text) separator = "\n\n";
         written = "";
       }
-    } else if (event.type === "turn-settled" && event.intentId === intentId) {
+    } else if (
+      event.type === "turn-settled" &&
+      (event.intentId === intentId || (turnId !== undefined && event.turnId === turnId))
+    ) {
       if (event.outcome === "failed") output.writeError(event.error ?? "The turn failed.");
       if (event.outcome === "aborted") output.writeError("The turn was interrupted.");
       finish(event.outcome === "completed" ? 0 : interrupt.aborted ? INTERRUPTED_EXIT_CODE : 1);
@@ -97,12 +133,17 @@ export async function runPrompt(
     sequence,
   );
   const clientId = `run_${crypto.randomUUID()}`;
-  /** What already waited belongs to another session. */
-  let earlier: ReadonlySet<string> | undefined;
+  const announced = new Set<string>();
   const stopAnswering = port.followRequests((pending) => {
-    earlier ??= new Set(pending.map(({ requestId }) => requestId));
-    for (const { requestId } of pending)
-      if (!earlier.has(requestId))
+    for (const request of pending) {
+      const { requestId, sessionId } = request;
+      if (sessionId !== trailId || announced.has(requestId)) continue;
+      announced.add(requestId);
+      if (request.kind === "action")
+        output.writeError(
+          `Waiting for approval to run ${request.action.tool}. Open \`noesis --resume ${trailId}\` in another terminal to approve or deny it.`,
+        );
+      else
         void port
           .answerRequest(
             requestId,
@@ -110,6 +151,7 @@ export async function runPrompt(
             clientId,
           )
           .catch(() => undefined);
+    }
   }, clientId);
   interrupt.addEventListener("abort", stop, { once: true });
   try {
