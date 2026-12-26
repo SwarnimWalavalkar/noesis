@@ -10,7 +10,7 @@ import {
   sha256,
 } from "@noesis/domain";
 import type { ExactCitation, HistoryPort } from "@noesis/intelligence";
-import type { CapabilityLifecycleStore, NoesisWorkspaceStore } from "@noesis/workspace";
+import { type CapabilityLifecycleStore, type NoesisWorkspaceStore, turnStartedBy } from "@noesis/workspace";
 import { z } from "zod";
 import { CapabilityReflectionProposalSchema, citedEvidence, publicationProposal } from "./capability-loop.ts";
 import {
@@ -150,9 +150,7 @@ export function createSessionReview(options: CreateSessionReviewOptions) {
     const requests = messages
       .filter(
         (message) =>
-          message.role === "user" &&
-          message.sensitivity === "normal" &&
-          message.metadata["origin"] !== "collaboration",
+          message.role === "user" && message.sensitivity === "normal" && turnStartedBy(message) === "user",
       )
       .sort((left, right) => left.createdAt.localeCompare(right.createdAt))
       .slice(-SESSION_REQUESTS);

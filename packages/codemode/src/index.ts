@@ -197,7 +197,14 @@ export interface CreateCodeModeRuntimeOptions {
   readonly broker: ToolBroker;
   readonly maxCalls?: number;
   readonly maxOutputBytes?: number;
+  /**
+   * The code itself can write no files and start no programs or threads. Node enforces that. It can
+   * still use the network and send signals, so this is no sandbox.
+   */
+  readonly readOnly?: boolean;
 }
+/** Without the flags of this process, because a loader among them may need to start a program. */
+const READ_ONLY_FLAGS = ["--permission", "--allow-fs-read=*"];
 interface ActiveExecution {
   readonly child: ChildProcess;
   readonly controller: AbortController;
@@ -433,6 +440,7 @@ export function createCodeModeRuntime(options: CreateCodeModeRuntimeOptions): Co
       env: childEnvironment(),
       stdio: ["ignore", "pipe", "pipe", "ipc"],
       serialization: "advanced",
+      ...(options.readOnly ? { execArgv: READ_ONLY_FLAGS } : undefined),
     });
     const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
     let settleActive: (() => void) | undefined;

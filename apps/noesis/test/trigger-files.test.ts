@@ -23,6 +23,10 @@ test("a schedule keeps its local time across a change to summer time, and never 
     "2026-03-08T07:00:00.000Z",
     "2026-03-09T06:30:00.000Z",
   ]);
+  expect(due("15,45 2 * * *", "2026-03-08T00:00:00Z", 2)).toEqual([
+    "2026-03-08T07:00:00.000Z",
+    "2026-03-09T06:15:00.000Z",
+  ]);
   expect(due("30 1 * * *", "2026-11-01T00:00:00Z", 2)).toEqual([
     "2026-11-01T05:30:00.000Z",
     "2026-11-02T06:30:00.000Z",

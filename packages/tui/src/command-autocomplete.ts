@@ -174,7 +174,11 @@ export const NOESIS_SLASH_COMMANDS = [
   },
   {
     name: "learning",
-    description: "Inspect ambient reflection and learning activity",
+    description: "Inspect what Noesis learned, and when it reflects",
+  },
+  {
+    name: "reflect",
+    description: "Look for lessons in the turns since the last reflection",
   },
   {
     name: "mcp",

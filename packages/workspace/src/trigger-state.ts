@@ -56,14 +56,22 @@ function decodeRun(row: DatabaseRow): TriggerRunRecord {
   );
 }
 
-const decodeUnread = (row: DatabaseRow): UnreadResultRecord =>
-  Object.freeze({
-    sessionId: requiredString(row, "session_id"),
-    trigger: requiredString(row, "trigger_name"),
-    outcome: ResultSchema.parse(requiredString(row, "outcome")),
-    preview: requiredString(row, "preview"),
-    finishedAt: requiredString(row, "finished_at"),
-  });
+const decodeUnread = (row: DatabaseRow): UnreadResultRecord => {
+  const sessionId = optionalString(row, "session_id");
+  const sessionTitle = optionalString(row, "title");
+  const trigger = optionalString(row, "trigger_name");
+  return Object.freeze(
+    createConditionalObject({
+      outcome: z.enum([...ResultSchema.options, "message", "approval"]).parse(requiredString(row, "outcome")),
+      preview: requiredString(row, "preview"),
+      finishedAt: requiredString(row, "finished_at"),
+    })
+      .addOptional(sessionId === undefined ? undefined : { sessionId })
+      .addOptional(sessionTitle === undefined ? undefined : { sessionTitle })
+      .addOptional(trigger === undefined ? undefined : { trigger })
+      .finish(),
+  );
+};
 
 const RUNS = `SELECT runs.*, intents.status AS intent_status FROM trigger_runs AS runs
   LEFT JOIN user_intents AS intents ON intents.intent_id = runs.intent_id`;
@@ -128,15 +136,21 @@ export function createTriggerStateStore(database: WorkspaceDatabase): Operationa
     },
     listUnread: async () =>
       db
-        .prepare("SELECT * FROM unread_results ORDER BY finished_at DESC, session_id")
+        .prepare(`SELECT unread.*, sessions.title FROM unread_results AS unread
+           LEFT JOIN sessions ON sessions.session_id = unread.session_id
+           ORDER BY unread.finished_at DESC, unread.session_id, unread.trigger_name`)
         .all()
         .map(decodeUnread),
     putUnread: async ({ sessionId, trigger, outcome, preview, finishedAt }) => {
       db.prepare(`INSERT OR REPLACE INTO unread_results(session_id, trigger_name, outcome, preview, finished_at)
-         VALUES (?, ?, ?, ?, ?)`).run(sessionId, trigger, outcome, preview, finishedAt);
+         VALUES (?, ?, ?, ?, ?)`).run(sessionId ?? null, trigger ?? null, outcome, preview, finishedAt);
     },
-    clearUnread: async (sessionId) =>
-      Number(db.prepare("DELETE FROM unread_results WHERE session_id = ?").run(sessionId).changes) > 0,
+    clearUnread: async ({ sessionId, trigger }) =>
+      Number(
+        db
+          .prepare("DELETE FROM unread_results WHERE session_id IS ? AND (? IS NULL OR trigger_name = ?)")
+          .run(sessionId ?? null, trigger ?? null, trigger ?? null).changes,
+      ) > 0,
     getPause: async () => {
       const row = db.prepare("SELECT reason, paused_at FROM unattended_pause").get();
       return row === undefined

@@ -42,6 +42,8 @@ export const LearningTurnInputSchema = z.strictObject({
   project: ProjectRefSchema.optional(),
   scope: z.string().min(1),
   userMessage: z.string().min(1),
+  /** Who said `userMessage`, when it was not the user. */
+  startedBy: z.enum(["trigger", "agent"]).optional(),
   assistantMessage: z.string().optional(),
   correction: z.string().min(1).optional(),
   outcome: z.enum(["accepted", "corrected", "failed", "unknown"]),

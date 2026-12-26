@@ -37,6 +37,7 @@ import {
   type McpOAuthCredential,
   type McpOAuthCredentialStore,
 } from "@noesis/mcp";
+import type { AgentUsage } from "@noesis/agent-types";
 import { adaptMcpSamplingRequest, type PiMcpSamplingPort } from "@noesis/runtime-pi";
 import {
   createConditionalObject,
@@ -101,7 +102,7 @@ export type ApplicationMcpSamplingAuthorizer = (input: {
   readonly request: unknown;
   readonly signal: AbortSignal;
   readonly invocation: McpInvocationContext;
-  readonly execute: () => Promise<unknown>;
+  readonly execute: (onUsage?: (usage: AgentUsage) => void) => Promise<unknown>;
 }) => Promise<unknown>;
 type ApplicationMcpLifecycleIdentity =
   | {
@@ -478,8 +479,8 @@ function createScopeServers(
             request,
             signal,
             invocation,
-            execute: async () =>
-              await adaptMcpSamplingRequest(input.sampling, request, signal, invocation.route),
+            execute: async (onUsage) =>
+              await adaptMcpSamplingRequest(input.sampling, request, signal, invocation.route, onUsage),
           }),
         );
       },

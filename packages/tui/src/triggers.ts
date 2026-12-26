@@ -5,7 +5,7 @@ import {
   type TUI,
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
-import type { NoesisClientPort, TriggerSummary, UnattendedState } from "@noesis/protocol";
+import type { NoesisClientPort, TriggerSummary, UnattendedState, UnreadResult } from "@noesis/protocol";
 import { ANSI, elideText, safeTerminalText, styled } from "./theme.ts";
 
 const REFRESH_MS = 2_000;
@@ -39,6 +39,14 @@ export function describeTrigger(trigger: TriggerSummary): readonly string[] {
   ];
 }
 
+const unreadInWords = ({ trigger, sessionTitle, outcome, preview }: UnreadResult): string => {
+  const said = oneLine(preview);
+  const session = oneLine(sessionTitle ?? "a session");
+  if (outcome === "approval") return `${trigger ?? session} needs your decision: ${said}`;
+  if (outcome === "message") return `${trigger ?? "another session"} wrote to “${session}”: ${said}`;
+  return `${trigger ?? session}${outcome === "failed" ? " failed" : ""}: ${said}`;
+};
+
 /** The lines that stay above the composer while something needs the user's attention. */
 export function unattendedNotices({ paused, unread }: UnattendedState): readonly string[] {
   const [newest] = unread;
@@ -47,9 +55,10 @@ export function unattendedNotices({ paused, unread }: UnattendedState): readonly
     ...(newest
       ? [
           [
-            ...(unread.length > 1 ? [`${String(unread.length)} new results`] : []),
-            "/triggers",
-            `${newest.trigger}${newest.outcome === "failed" ? " failed" : ""}: ${oneLine(newest.preview)}`,
+            ...(unread.length > 1 ? [`${String(unread.length)} unread`] : []),
+            // The session of a trigger opens from its trigger, and any other one from the list of sessions.
+            newest.trigger !== undefined && newest.outcome !== "message" ? "/triggers" : "/resume",
+            unreadInWords(newest),
           ].join(" · "),
         ]
       : []),

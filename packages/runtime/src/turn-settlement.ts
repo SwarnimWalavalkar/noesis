@@ -30,7 +30,8 @@ export interface TurnSettlementResult {
 }
 export interface TurnSettlementOptions {
   readonly workspace: NoesisWorkspaceStore;
-  readonly coordinator: Pick<CapabilityCoordinator, "observeSettledTurn" | "releaseSession">;
+  /** Reflects on each turn by itself. Left out when reflection reads the settled turns later. */
+  readonly coordinator?: Pick<CapabilityCoordinator, "observeSettledTurn" | "releaseSession">;
   readonly project: ProjectRef;
   readonly now?: () => string;
   readonly onReflectionFailure?: (
@@ -74,7 +75,7 @@ export function createTurnSettlement(options: TurnSettlementOptions): TurnSettle
         timelineSequence: 0,
       }),
     );
-    if (request.inputOrigin === undefined) {
+    if (options.coordinator && request.inputOrigin === undefined) {
       // This user message is the reaction to the session's previous turn, so that turn's
       // reflection no longer needs to wait for the session to go idle.
       try {
@@ -227,6 +228,7 @@ export function createTurnSettlement(options: TurnSettlementOptions): TurnSettle
         settledAt: now(),
       });
       const outcomeId = `${request.turnId}:outcome`;
+      if (!options.coordinator) return undefined;
       // A turn that failed before the model produced anything shows nothing about behavior.
       if (cause === "failed_before_output") return undefined;
       try {
@@ -246,6 +248,12 @@ export function createTurnSettlement(options: TurnSettlementOptions): TurnSettle
               "sessionId" | "turnId" | "outcomeId" | "project" | "scope" | "userMessage"
             >)
               .addOptional(assistantMessage ? { assistantMessage } : undefined)
+              .addOptional(
+                request.inputOrigin && {
+                  startedBy:
+                    request.inputOrigin.kind === "trigger" ? ("trigger" as const) : ("agent" as const),
+                },
+              )
               .add({
                 outcome: status === "failed" ? "failed" : "unknown",
                 cause,

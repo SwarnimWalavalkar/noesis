@@ -358,6 +358,8 @@ export interface DurableJobStorePort {
   readonly get: (jobId: string) => Promise<DurableJobRecord | undefined>;
   readonly list: (request?: DurableJobListRequest) => Promise<readonly DurableJobRecord[]>;
   readonly listPage: (request?: DurableJobListRequest) => Promise<DurableJobPage>;
+  /** Cancels every job of a kind that waits or runs. */
+  readonly cancelUnfinished: (kind: string, now: string) => Promise<void>;
   readonly claim: (request: {
     readonly workerId: string;
     readonly now: string;

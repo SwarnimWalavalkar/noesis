@@ -43,15 +43,63 @@ const TriggerSettingsSchema = z.discriminatedUnion("source", [
 ]);
 export type TriggerSettings = z.output<typeof TriggerSettingsSchema>;
 
-export type TriggerFile = { readonly name: string; readonly path: string } & (
+export type TriggerFile = {
+  readonly name: string;
+  readonly path: string;
+  /** When the file was last written, by the clock of its disk. */
+  readonly changedAt?: Date;
+} & (
   | { readonly ok: true; readonly settings: TriggerSettings; readonly prompt: string }
   | { readonly ok: false; readonly error: string }
 );
 
-/** The first due time after `after`. A five-field schedule is never due more than once a minute. */
+const MINUTE_MS = 60_000;
+/** How far the clock of a time zone is ahead of UTC at an instant. */
+function clockOffset(timezone: string, instant: number): number {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: timezone,
+    hourCycle: "h23",
+    year: "numeric",
+    month: "numeric",
+    day: "numeric",
+    hour: "numeric",
+    minute: "numeric",
+    second: "numeric",
+  }).formatToParts(instant);
+  const part = (type: Intl.DateTimeFormatPartTypes): number =>
+    Number(parts.find((candidate) => candidate.type === type)?.value);
+  const shown = Date.UTC(
+    part("year"),
+    part("month") - 1,
+    part("day"),
+    part("hour"),
+    part("minute"),
+    part("second"),
+  );
+  return shown - Math.floor(instant / 1_000) * 1_000;
+}
+/** When a clock shows a time, given as if it were UTC. Undefined when the clock jumps over that time. */
+function instantOf(timezone: string, shown: number): number | undefined {
+  const guess = shown - clockOffset(timezone, shown);
+  return [guess, shown - clockOffset(timezone, guess)].find(
+    (instant) => instant + clockOffset(timezone, instant) === shown,
+  );
+}
+
+/**
+ * The first due time after `after`. A five-field schedule is never due more than once a minute. When
+ * the clocks go forward, the times they jump over are due once, at the end of the jump.
+ */
 export function nextDue(settings: TriggerSettings, after: Date): Date | undefined {
   const { schedule, timezone } = settings;
-  return new Cron(schedule, { mode: "5-part", timezone, paused: true }).nextRun(after) ?? undefined;
+  const next = (zone: string, from: Date) =>
+    new Cron(schedule, { mode: "5-part", timezone: zone, paused: true }).nextRun(from) ?? undefined;
+  const due = next(timezone, after);
+  const shown = next("UTC", new Date(after.getTime() + clockOffset(timezone, after.getTime())));
+  if (!due || !shown || instantOf(timezone, shown.getTime()) !== undefined) return due;
+  let end: number | undefined;
+  for (let time = shown.getTime(); end === undefined; time += MINUTE_MS) end = instantOf(timezone, time);
+  return new Date(end);
 }
 
 const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
@@ -116,14 +164,17 @@ export function createTriggerFolder(directory: string) {
     for (const entry of entries.sort()) {
       const path = join(directory, entry);
       try {
-        const { ino, mtimeMs, size } = await stat(path);
+        const { ino, mtime, mtimeMs, size } = await stat(path);
         const version = [ino, mtimeMs, size].join(":");
         const current = known.get(path);
         next.set(
           path,
           current?.version === version
             ? current
-            : { version, file: parseTriggerFile(path, await readFile(path, "utf8")) },
+            : {
+                version,
+                file: { ...parseTriggerFile(path, await readFile(path, "utf8")), changedAt: mtime },
+              },
         );
       } catch {
         // It was removed or replaced while the folder was read. The next read sees how that ended.

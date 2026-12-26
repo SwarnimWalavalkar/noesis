@@ -21,7 +21,7 @@ afterEach(async () => {
 
 /** These tests check reflection itself, so they skip the wait for the user's reply. */
 function reflectImmediately(config: ResolvedNoesisConfig): ResolvedNoesisConfig {
-  return { ...config, reflection: { ...config.reflection, idleMinutes: 0 } };
+  return { ...config, reflection: { ...config.reflection, mode: "per-turn" as const, idleMinutes: 0 } };
 }
 describe("credential-free Pi application acceptance", () => {
   test("creates, routes, revises, pauses, and restores exact Capabilities through AgentHarness", async () => {

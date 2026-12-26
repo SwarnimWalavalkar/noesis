@@ -61,6 +61,7 @@ export * from "./auth-recovery.ts";
 export * from "./context-budget.ts";
 export * from "./execute-tool.ts";
 export * from "./broker-tools.ts";
+export { MODEL_OUTPUT_BYTES } from "./model-output.ts";
 export { foregroundToolContext } from "./context-inspection.ts";
 export * from "./model-catalog.ts";
 export * from "./model-selection.ts";

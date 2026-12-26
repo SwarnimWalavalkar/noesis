@@ -37,6 +37,7 @@ Noesis stores local state under `~/.noesis/` by default. Set model options and t
     "thinkingLevel": "off"
   },
   "reflection": {
+    "mode": "scheduled",
     "thinkingLevel": "low",
     "idleMinutes": 10
   },
@@ -56,7 +57,7 @@ Noesis stores local state under `~/.noesis/` by default. Set model options and t
 
 `titles` configures automatic session titles. When you send the first message in a new session, Noesis asks a model for a short title in the background, and `/resume` lists the session by that title. Set `provider` and `model` to use a smaller, faster model for titles. Without them, the title model is the session's own. Reasoning defaults to `off`, because a title needs none. Set `"enabled": false` to keep the default titles. A title you or Noesis set with `session.update` is never replaced.
 
-`reflection` configures the model that reviews each exchange for lasting lessons. An exchange is one turn and your reaction to it. Noesis reflects on a turn when you send your next message, or after the session has been idle for `idleMinutes`. Set `provider` and `model` to use a smaller model. Without them, reflection uses the foreground route. Reasoning defaults to `low`, because most exchanges teach nothing lasting. Changes apply when Noesis next starts.
+`reflection.mode` selects how Noesis learns from past turns. `scheduled`, the default, reads all turns since the last time once a day. See [Reflection](#reflection). `per-turn` is the older way: one small model call for each turn, when you send your next message or after the session has been idle for `idleMinutes`. The two never run together. The other settings here count only for `per-turn`: `provider` and `model` select a smaller model, and reasoning defaults to `low`. A scheduled pass uses the model in `agent`. Changes apply when Noesis next starts. Reflections that still waited when it starts in `scheduled` mode do not run. The next pass reads their turns instead, and leaves out the ones that `per-turn` already learned from.
 
 `review` configures the model that checks the agent's actions. See [Review the agent's actions](#review-the-agents-actions). `unattended` limits what [triggers](#run-work-on-a-schedule) may spend. `server.listen` is the address on which the server answers [your other devices](#use-it-from-your-other-devices).
 
@@ -175,11 +176,48 @@ The text below is the prompt. A change counts from the next second on. A file wi
 | `/pause` or `noesis pause`       | Stops everything triggers started, takes their waiting runs back, and starts nothing more.                                               |
 | `/unpause` or `noesis resume`    | Lets them run again.                                                                                                                     |
 
-A run is an ordinary turn with the same permissions and the same [review of its actions](#review-the-agents-actions). Nobody has to be there. An action that needs your approval waits for you. When a run has something to say or fails, every open `noesis` shows it until you open its session, and `/resume` marks that session. A run that answers `[silent]` gives no notice.
+A run is an ordinary turn with the same permissions and the same [review of its actions](#review-the-agents-actions). Nobody has to be there. An action that needs your approval waits for you, and you get a notice at once. When a run has something to say or fails, every open `noesis` shows it until you open its session. A run that answers `[silent]` gives no notice. A trigger that cannot start, for example because its project is gone, gives one notice and not one at every due time. A run that Noesis's own stop cut off is reported as failed.
 
-A due time is skipped when the server was not running, the computer slept, triggers were paused, or the last run of the same trigger still goes. Skipped runs are not made up for. At most two runs work at the same time, and they never hold up a turn you start. The background server does not start by itself after a restart of the computer. Opening `noesis` starts it.
+`/resume` and `--continue` offer the sessions you started. Press Tab in the list to see those of triggers. The session of a run that had nothing to say is removed 7 days after its last use, when you never wrote there, nothing was forked from it, and it left nothing unread. What learning or the history cites is kept.
 
-`unattended.maxDollarsPerHour` is the most that triggers and the work they cause may spend in any hour. The default is $5, which is about 10 to 25 ordinary runs. Reaching it does what `/pause` does and says why, and resuming starts a new hour. Some models have no known price, such as those of a subscription. Their tokens count toward `unattended.maxTokensPerHour` instead, 5,000,000 by default. The cost of reflecting on these runs is not included. The amount is checked after each model call, so the last call can go over it.
+A run may send a message to another of your sessions. It appears there at once and marks that session as unread. It starts no turn, and the next turn there reads it.
+
+A due time is skipped when the server was not running, the computer slept, triggers were paused, or the last run of the same trigger still goes. Skipped runs are not made up for, except a missed [reflection](#reflection). When the clocks go forward, the times they jump over come once, at the end of the jump: `30 2 * * *` and `15,45 2 * * *` both run once at 03:00. When they go back, a schedule with one time a day runs once, and one with several minutes or steps also runs in the repeated hour.
+
+At most two runs work at the same time, and they never hold up a turn you start. The same limits, and `/pause`, hold for every turn that no person started, such as one that a message from another session or from a subagent woke while its session was idle. The background server does not start by itself after a restart of the computer. Opening `noesis` starts it.
+
+`unattended.maxDollarsPerHour` is the most that triggers and the work they cause may spend in any hour. The default is $5, which is about 10 to 25 ordinary runs. Reaching it does what `/pause` does and says why, and resuming starts a new hour. Some models have no known price, such as those of a subscription. Their tokens count toward `unattended.maxTokensPerHour` instead, 5,000,000 by default. Calls of the action reviewer and of MCP servers that ask for a model count too, also when they fail. The amount is checked after each model call, so the last call can go over it.
+
+## Reflection
+
+Once a day Noesis looks back over every turn since the last time, in all your projects, and improves what it does next. It looks for corrections you had to give more than once, judges whether each Capability helped, merges those that overlap, and notices what keeps failing. Most passes change nothing and say nothing. A pass that changed something leaves a notice and a report in its own session. Answer there when you disagree: the next pass reads what you wrote.
+
+A pass does not wait for you. An action that needs your approval is refused at once, you get a notice, and the report says what the pass wanted to do.
+
+It is a trigger like any other, in `~/.noesis/triggers/reflect.md`. Noesis writes this file once:
+
+```markdown
+---
+source: cron
+schedule: "0 4 * * *"
+session: fresh
+---
+
+Run a reflection pass. Load the `noesis` skill and follow its Reflection section.
+```
+
+Change the schedule to have it more or less often, set `enabled: false` to turn it off, or delete the file. Noesis does not write it again. A new schedule counts from its next time on, so changing the file never starts a pass by itself. A pass that is due while Noesis does not run happens once Noesis is back. When nothing is new, it makes no model call. A pass that fails or is stopped covers nothing, so the next one reads the same turns, and is told what the stopped one had already changed. One that ends before it read everything covers only what it read.
+
+| Command                                       | What it does                                                                                         |
+| --------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `/reflect` or `noesis reflect`                | Runs a pass now, also when the file is off or gone, and says where to watch it.                      |
+| `noesis reflect --dry-run`                    | Runs the same pass without carrying out its decisions. Prints what they were.                        |
+| `noesis reflect --dry-run --since 2026-01-31` | The same over all turns since that day.                                                              |
+| `/learning` or `noesis learning report`       | Show when the last pass ran, how many turns it read, what it reported, and when the next one is due. |
+
+A dry run also prints what reflection after each turn recorded for the same turns, so that you can compare the two. The first part says how many of the turns the pass read. Then it lists its Capability decisions, each with the number of turns it cites, the ones a real pass would have been refused, the trigger files it would have written, and what else it would have done. The second part lists what was recorded at the time. The third compares the judgments of Capabilities: where both judged and differ, and what only one of them judged. Capabilities made since the window began are hidden from the pass, so it decides as if they did not exist. One that was changed since then is shown as it is today. A dry run spends money like a real pass.
+
+None of the decisions of a dry run is carried out, and every other tool that changes something is refused. The pass also runs code of its own. In a dry run that code can write no files and start no programs, because Node.js blocks both. Node.js does not keep it from using the network or from stopping a process that runs already. There only the [action review](#review-the-agents-actions) judges the code, when that is on. The comparison must be printed before the server restarts.
 
 ## Reopen a session
 

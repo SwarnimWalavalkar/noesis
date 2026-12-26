@@ -6,6 +6,7 @@ import {
   BUILT_IN_TITLES_DEFAULTS,
   type AgentConfig,
   NoesisConfigPatchSchema,
+  ReflectionModeSchema,
   ThinkingLevelSchema,
   readNoesisConfig,
   type NoesisConfigPatch,
@@ -107,25 +108,32 @@ const SETTINGS = Object.freeze([
     appliesWhen: NEXT_SESSION_TITLE,
   },
   {
+    key: "reflection.mode",
+    description:
+      "How Noesis learns from past turns. scheduled, the default, reads all turns since the last time in one pass, started by triggers/reflect.md or /reflect. per-turn reflects on each exchange by itself. They never run together.",
+    appliesWhen: NEXT_LAUNCH,
+  },
+  {
     key: "reflection.provider",
     description:
-      "Provider for the model that reviews each exchange for lasting lessons. null uses the foreground provider.",
+      "Only for per-turn: provider for the model that reviews each exchange for lasting lessons. null uses the foreground provider.",
     appliesWhen: NEXT_LAUNCH,
   },
   {
     key: "reflection.model",
-    description: "Model that reviews each exchange for lasting lessons. null uses the foreground model.",
+    description:
+      "Only for per-turn: model that reviews each exchange for lasting lessons. null uses the foreground model.",
     appliesWhen: NEXT_LAUNCH,
   },
   {
     key: "reflection.thinkingLevel",
-    description: "Reasoning level for the reflection model. Default low.",
+    description: "Only for per-turn: reasoning level for the reflection model. Default low.",
     appliesWhen: NEXT_LAUNCH,
   },
   {
     key: "reflection.idleMinutes",
     description:
-      "Minutes a turn waits for the user's reply before Noesis reflects on it without one. The next user message starts reflection at once. Default 10.",
+      "Only for per-turn: minutes a turn waits for the user's reply before Noesis reflects on it without one. The next user message starts reflection at once. Default 10.",
     appliesWhen: NEXT_LAUNCH,
   },
   {
@@ -191,6 +199,7 @@ const effective = (config: ResolvedNoesisConfig) => ({
     thinkingLevel: config.titles.thinkingLevel,
   },
   reflection: {
+    mode: config.reflection.mode,
     provider: config.reflection.provider ?? null,
     model: config.reflection.model ?? null,
     thinkingLevel: config.reflection.thinkingLevel,
@@ -366,6 +375,7 @@ const EffectiveSchema = z.strictObject({
   }),
   /** A null provider or model uses the foreground route. */
   reflection: z.strictObject({
+    mode: ReflectionModeSchema,
     provider: z.string().nullable(),
     model: z.string().nullable(),
     thinkingLevel: ThinkingLevelSchema,

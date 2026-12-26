@@ -34,6 +34,7 @@ const COMMANDS: readonly CommandDefinition[] = [
     "programs",
     "runs",
     "learning",
+    "reflect",
     "pause",
     "unpause",
   ].map((name): CommandDefinition => ({ name, kind: "local" })),

@@ -13,6 +13,7 @@ import {
   CONTROLLED_PI_PROVIDER,
   createControlledPiModels,
 } from "../../../packages/runtime-pi/test/support/controlled-pi-models.ts";
+import { readReflectionStatus } from "../src/reflection.ts";
 import { createApplicationRuntimeComposition } from "../src/runtime-composition.ts";
 import { NOESIS_STARTUP_NOTES } from "@noesis/tui";
 
@@ -369,7 +370,7 @@ describe.skipIf(process.platform === "win32")("Noesis TUI process lifecycle", { 
         { columns: 70, rows: 22 },
       );
       expect(cancelled.output).toContain("NOESIS  resume a session");
-      expect(cancelled.output).toContain("↑/↓ move · enter resume · d delete · esc cancel");
+      expect(cancelled.output).toContain("↑/↓ move · enter resume · d delete · tab triggers · esc cancel");
       expect(cancelled.result).toEqual({ code: 0, signal: null });
       const reopened = await createTestRuntime(cancelled.home);
       expect(await reopened.listTrails()).toMatchObject([{ title: "cancel me", status: "idle" }]);
@@ -416,7 +417,7 @@ describe.skipIf(process.platform === "win32")("Noesis TUI process lifecycle", { 
     ["completed-turn-quit-lf", "/quit"],
     ["completed-turn-ctrl-c", "Ctrl+C"],
   ] as const)(
-    "%s (%s) exits after a completed turn returns to IDLE and keeps its held reflection",
+    "%s (%s) exits after a completed turn returns to IDLE and leaves it to the next reflection",
     { timeout: PTY_TEST_TIMEOUT_MS },
     async ([action, _input], { runPtyExit }) => {
       const { home, output, result } = await runPtyExit(action);
@@ -425,14 +426,14 @@ describe.skipIf(process.platform === "win32")("Noesis TUI process lifecycle", { 
         kind: "runtime.reflect_capability",
         limit: 10,
       });
+      const reflection = await readReflectionStatus(workspace, home, "scheduled", new Date());
       workspace.close();
 
       expect(output).toContain("Controlled Pi completion for: No, keep this research brief concise.");
       expect(output).toContain("● IDLE");
-      // The turn's reflection waits for the user's reply. Quitting leaves it scheduled, so the
-      // next launch runs it once the idle wait has passed.
-      expect(reflectionJobs).toHaveLength(1);
-      expect(reflectionJobs[0]).toMatchObject({ status: "scheduled", attempt: 0 });
+      // No turn has a reflection of its own. The next pass covers it.
+      expect(reflectionJobs).toEqual([]);
+      expect(reflection).toMatchObject({ newTurns: 1, nextRun: expect.any(String) });
       expect(result).toEqual({ code: 0, signal: null });
     },
   );

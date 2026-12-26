@@ -131,7 +131,20 @@ test("counts each Capability's judged outcomes and evidence", async () => {
         unclear: 0,
       }),
     ]);
-    const text = formatLearningReport(report);
+    const text = formatLearningReport(report, {
+      mode: "scheduled",
+      newTurns: 4,
+      nextRun: "2026-12-02T04:00:00.000Z",
+      lastPass: {
+        finishedAt: "2026-12-01T04:05:00.000Z",
+        turns: 12,
+        sessionId: "trail_pass",
+        report: "Revised one Capability.",
+      },
+    });
+    expect(text).toContain("Last pass: 2026-12-01 04:05 UTC, over 12 turns, in session trail_pass");
+    expect(text).toContain("Revised one Capability.");
+    expect(text).toContain("Next pass: 2026-12-02 04:00 UTC");
     expect(text).toContain("Helped 2 (67%), hurt 1 (33%)");
     expect(text).toContain("Corrections after learning");
     expect(text).toContain("explicit_request: 1");

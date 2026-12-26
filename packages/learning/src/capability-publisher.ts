@@ -218,6 +218,8 @@ export interface CapabilityPublicationContext {
   readonly interpretation?: string;
   /** Foreground turns may pin program effects to the exact saved definitions visible at admission. */
   readonly programResolver?: Pick<CapabilityProgramLibrary, "resolve">;
+  /** Makes every check and answers as a publication would, and records nothing. */
+  readonly checkOnly?: boolean;
 }
 
 export interface CapabilityPublisher {
@@ -414,6 +416,18 @@ function normalizedEvidence(references: readonly EvidenceRef[]): readonly Eviden
   return Object.freeze([...unique.values()]);
 }
 
+interface RevisionInput {
+  readonly proposal: CapabilityProposal;
+  readonly capabilityId: string;
+  readonly predecessor?: CapabilityLifecycleRevision;
+  readonly evidenceRefs: readonly EvidenceRef[];
+  readonly project?: ProjectRef;
+  readonly actor: ActorRef;
+  readonly programResolver?: Pick<CapabilityProgramLibrary, "resolve">;
+  /** The folder's other files and Programs. Without it, a revision keeps its predecessor's. */
+  readonly folderExtras?: Pick<CapabilityFolder, "files" | "programs">;
+}
+
 export function createCapabilityPublisher(options: CreateCapabilityPublisherOptions): CapabilityPublisher {
   const now = options.now ?? (() => new Date().toISOString());
   const nextId = options.nextId ?? createId;
@@ -424,21 +438,8 @@ export function createCapabilityPublisher(options: CreateCapabilityPublisherOpti
       resolve: async () => undefined,
     });
 
-  const authorRevision = async (input: {
-    readonly proposal: CapabilityProposal;
-    readonly capabilityId: string;
-    readonly predecessor?: CapabilityLifecycleRevision;
-    readonly evidenceRefs: readonly EvidenceRef[];
-    readonly project?: ProjectRef;
-    readonly actor: ActorRef;
-    readonly programResolver?: Pick<CapabilityProgramLibrary, "resolve">;
-    /** The folder's other files and Programs. Without it, a revision keeps its predecessor's. */
-    readonly folderExtras?: Pick<CapabilityFolder, "files" | "programs">;
-  }): Promise<{
-    readonly definition: CapabilityDefinition;
-    readonly revision: CapabilityLifecycleRevision;
-  }> => {
-    const capabilityRevisionId = nextId("capability_revision");
+  /** Everything about a revision that can be wrong, before anything of it is recorded. */
+  const draftRevision = async (input: RevisionInput) => {
     const existingDefinition = input.predecessor
       ? await options.store.getDefinition(input.capabilityId)
       : undefined;
@@ -513,9 +514,6 @@ export function createCapabilityPublisher(options: CreateCapabilityPublisherOpti
         predecessorDocument ? { predecessorRevisionId: predecessorDocument.revisionId } : undefined,
       )
       .finish();
-    // Each revision is recorded as a candidate snapshot. The file the user reads changes only after
-    // the revision becomes current, so a failed or stale publication never looks like a user edit.
-    const document = await options.workspace.definitions.recordCandidateDefinition(documentRequest);
     const programEffects = await Promise.all(
       programDrafts.map(async (draft): Promise<CapabilityEffect> => {
         if (!input.project) throw new Error(`Capability program ${draft.name} has no project authority`);
@@ -532,6 +530,19 @@ export function createCapabilityPublisher(options: CreateCapabilityPublisherOpti
         return resolved;
       }),
     );
+    return { definition, documentRequest, programEffects };
+  };
+  const authorRevision = async (
+    input: RevisionInput,
+  ): Promise<{
+    readonly definition: CapabilityDefinition;
+    readonly revision: CapabilityLifecycleRevision;
+  }> => {
+    const { definition, documentRequest, programEffects } = await draftRevision(input);
+    const capabilityRevisionId = nextId("capability_revision");
+    // Each revision is recorded as a candidate snapshot. The file the user reads changes only after
+    // the revision becomes current, so a failed or stale publication never looks like a user edit.
+    const document = await options.workspace.definitions.recordCandidateDefinition(documentRequest);
     const effects = validateCapabilityEffects([
       Object.freeze({ kind: "instruction" as const, material: document }),
       ...programEffects,
@@ -597,6 +608,11 @@ export function createCapabilityPublisher(options: CreateCapabilityPublisherOpti
     if (decision.decision === "no_change")
       return Object.freeze({ status: "no_change" as const, reason: decision.reason });
     const evidenceRefs = normalizedEvidence(context.evidenceRefs);
+    const checked = (
+      status: Extract<CapabilityPublicationResult, { readonly capabilityId: string }>["status"],
+      capabilityId: string,
+      message: string,
+    ): CapabilityPublicationResult => Object.freeze({ status, capabilityId, message });
     const decisionFeedback = (
       binding: CapabilityBinding,
       interpretation: string,
@@ -621,6 +637,7 @@ export function createCapabilityPublisher(options: CreateCapabilityPublisherOpti
           capabilityId: binding.capabilityId,
           message: "Capability changed concurrently",
         });
+      if (context.checkOnly) return checked("paused", binding.capabilityId, decision.reason);
       signal.throwIfAborted();
       const updated = await options.store.updateBindingWithFeedback({
         capabilityId: binding.capabilityId,
@@ -648,6 +665,7 @@ export function createCapabilityPublisher(options: CreateCapabilityPublisherOpti
           message: "Capability changed concurrently",
         });
       if (!target) throw new Error(`Unknown restorable revision ${decision.capabilityRevisionId}`);
+      if (context.checkOnly) return checked("restored", binding.capabilityId, decision.reason);
       signal.throwIfAborted();
       const updated = await options.store.updateBindingWithFeedback({
         capabilityId: binding.capabilityId,
@@ -678,6 +696,7 @@ export function createCapabilityPublisher(options: CreateCapabilityPublisherOpti
           message: "Capability changed concurrently",
         });
       if (decision.activationMode === "always") await assertCurrentGuidanceFitsAlways(binding.capabilityId);
+      if (context.checkOnly) return checked("binding_changed", binding.capabilityId, decision.reason);
       signal.throwIfAborted();
       const updated = await options.store.updateBindingWithFeedback({
         capabilityId: binding.capabilityId,
@@ -714,24 +733,34 @@ export function createCapabilityPublisher(options: CreateCapabilityPublisherOpti
     const predecessor = binding ? await options.store.getRevision(binding.revision) : undefined;
     if (decision.decision === "revise" && !predecessor)
       throw new Error(`Cannot revise unknown capability ${capabilityId}`);
-    const authored = await authorRevision(
-      createConditionalObject({
-        proposal,
-        capabilityId,
-        evidenceRefs,
-        project: context.project,
-        actor: context.actor,
-      } as const)
-        .addOptional(context.programResolver ? { programResolver: context.programResolver } : undefined)
-        .addOptional(predecessor ? { predecessor } : undefined)
-        .addOptional(folderExtras ? { folderExtras } : undefined)
-        .finish(),
-    );
+    const revisionInput: RevisionInput = createConditionalObject({
+      proposal,
+      capabilityId,
+      evidenceRefs,
+      project: context.project,
+      actor: context.actor,
+    } as const)
+      .addOptional(context.programResolver ? { programResolver: context.programResolver } : undefined)
+      .addOptional(predecessor ? { predecessor } : undefined)
+      .addOptional(folderExtras ? { folderExtras } : undefined)
+      .finish();
     // Ordinary revisions only mount guidance or an already-saved Program, and any later
     // execution still passes through that Program's frozen Broker and AuthorityBoundary.
     const requiresGate = proposal.consequence !== "ordinary";
-    const nextScope = proposedScope(proposal, context, authored.revision.revision.effects, binding?.scope);
     const nextActivationMode = proposedActivationMode(proposal, binding?.activationMode);
+    if (context.checkOnly) {
+      const { documentRequest, programEffects } = await draftRevision(revisionInput);
+      proposedScope(proposal, context, programEffects, binding?.scope);
+      if (nextActivationMode === "always")
+        assertAlwaysGuidanceFits(capabilityGuidance(new TextDecoder().decode(documentRequest.bytes)));
+      return checked(
+        requiresGate ? "pending" : binding ? "revised" : "activated",
+        capabilityId,
+        proposal.summary,
+      );
+    }
+    const authored = await authorRevision(revisionInput);
+    const nextScope = proposedScope(proposal, context, authored.revision.revision.effects, binding?.scope);
     if (nextActivationMode === "always") await assertRevisionGuidanceFitsAlways(authored.revision);
 
     if (!binding) {

@@ -1,6 +1,6 @@
 ---
 name: noesis
-description: Inspect and change Noesis itself. Use for its configuration (models, reasoning, subagent routes, context budget, compaction), the current session (model, reasoning, title, context use, compaction history), provider sign-in, MCP servers, built-in skills, triggers (anything to do on a schedule, every day, at a time, or while the user is away), and deliberate refinement of lasting Capabilities, learned behavior, feedback, scope, activation, or restoration.
+description: Inspect and change Noesis itself. Use for its configuration (models, reasoning, subagent routes, context budget, compaction), the current session (model, reasoning, title, context use, compaction history), provider sign-in, MCP servers, built-in skills, triggers (anything to do on a schedule, every day, at a time, or while the user is away), reflection passes over past turns, and deliberate refinement of lasting Capabilities, learned behavior, feedback, scope, activation, or restoration.
 ---
 
 # Working on Noesis itself
@@ -9,23 +9,23 @@ description: Inspect and change Noesis itself. Use for its configuration (models
 
 When the user asks what can be configured, answer from this table and from `config.inspect`. When they ask for a change, make it with the listed tool, then report what changed and when it takes effect.
 
-| Surface                                            | Tools                                                          | Notes                                                                                                                                                                                 |
-| -------------------------------------------------- | -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Foreground model, provider, and reasoning defaults | `config.inspect`, `config.update` (`agent`)                    | Used when Noesis next starts a session, normally the next launch.                                                                                                                     |
-| This session's reasoning level and title           | `session.inspect`, `session.update`                            | See [Change this session](#change-this-session).                                                                                                                                      |
-| Subagent model route                               | `config.update` (`agents`)                                     | Applies from the next turn. `null` inherits the foreground session route.                                                                                                             |
-| Context budget and automatic compaction            | `config.update` (`context`)                                    | Applies from the next turn.                                                                                                                                                           |
-| Automatic session titles                           | `config.update` (`titles`)                                     | Applies to the next new session. `null` provider or model uses the session's own; reasoning defaults to `off`.                                                                        |
-| Ambient reflection model and reply wait            | `config.update` (`reflection`)                                 | Applies on the next launch. `null` provider or model uses the foreground route; reasoning defaults to `low`; `idleMinutes` defaults to 10.                                            |
-| Review of your own actions                         | `config.update` (`review`)                                     | Applies from the next action and always asks the user first. The user's rules are in `<home>/review-rules.md`.                                                                        |
-| Limits on unattended spending                      | `config.update` (`unattended`)                                 | Applies at once. See [Work on a schedule](#work-on-a-schedule).                                                                                                                       |
-| Address for the user's other devices               | `config.update` (`server.listen`)                              | `HOST:PORT`, read when the server next starts, after `noesis server stop`. `null` stops listening.                                                                                    |
-| Work on a schedule                                 | file read and write                                            | One file for each trigger in `<home>/triggers/`. See [Work on a schedule](#work-on-a-schedule).                                                                                       |
-| Model provider sign-in                             | `providers.list`, `providers.authenticate`, `providers.logout` | Sign-in runs the `/provider` flow in the TUI.                                                                                                                                         |
-| MCP servers                                        | `mcp.*`                                                        | See [Manage MCP servers](#manage-mcp-servers).                                                                                                                                        |
-| Lasting behavior, preferences, and abilities       | `capabilities.inspect`, `capabilities.refine`                  | See [Deliberate refinement](#deliberate-refinement).                                                                                                                                  |
-| Reusable scripts and workflows                     | `programs.*`                                                   | Load the `execute` skill.                                                                                                                                                             |
-| Built-in skill text                                | file read and write                                            | Edit `<home>/skills/builtin/<name>/SKILL.md`, using `home` from `config.inspect`. Later turns load the edit. Upgrades back up an edited file before installing a new bundled version. |
+| Surface                                            | Tools                                                          | Notes                                                                                                                                                                                                                                              |
+| -------------------------------------------------- | -------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Foreground model, provider, and reasoning defaults | `config.inspect`, `config.update` (`agent`)                    | Used when Noesis next starts a session, normally the next launch.                                                                                                                                                                                  |
+| This session's reasoning level and title           | `session.inspect`, `session.update`                            | See [Change this session](#change-this-session).                                                                                                                                                                                                   |
+| Subagent model route                               | `config.update` (`agents`)                                     | Applies from the next turn. `null` inherits the foreground session route.                                                                                                                                                                          |
+| Context budget and automatic compaction            | `config.update` (`context`)                                    | Applies from the next turn.                                                                                                                                                                                                                        |
+| Automatic session titles                           | `config.update` (`titles`)                                     | Applies to the next new session. `null` provider or model uses the session's own; reasoning defaults to `off`.                                                                                                                                     |
+| When reflection runs                               | `<home>/triggers/reflect.md`                                   | Once a day by default. The user changes it by editing the file. `config.update` (`reflection.mode`) selects `scheduled`, the default, or the older `per-turn`, from the next launch on. The other `reflection` settings count only for `per-turn`. |
+| Review of your own actions                         | `config.update` (`review`)                                     | Applies from the next action and always asks the user first. The user's rules are in `<home>/review-rules.md`.                                                                                                                                     |
+| Limits on unattended spending                      | `config.update` (`unattended`)                                 | Applies at once. See [Work on a schedule](#work-on-a-schedule).                                                                                                                                                                                    |
+| Address for the user's other devices               | `config.update` (`server.listen`)                              | `HOST:PORT`, read when the server next starts, after `noesis server stop`. `null` stops listening.                                                                                                                                                 |
+| Work on a schedule                                 | file read and write                                            | One file for each trigger in `<home>/triggers/`. See [Work on a schedule](#work-on-a-schedule).                                                                                                                                                    |
+| Model provider sign-in                             | `providers.list`, `providers.authenticate`, `providers.logout` | Sign-in runs the `/provider` flow in the TUI.                                                                                                                                                                                                      |
+| MCP servers                                        | `mcp.*`                                                        | See [Manage MCP servers](#manage-mcp-servers).                                                                                                                                                                                                     |
+| Lasting behavior, preferences, and abilities       | `capabilities.inspect`, `capabilities.refine`                  | See [Deliberate refinement](#deliberate-refinement).                                                                                                                                                                                               |
+| Reusable scripts and workflows                     | `programs.*`                                                   | Load the `execute` skill.                                                                                                                                                                                                                          |
+| Built-in skill text                                | file read and write                                            | Edit `<home>/skills/builtin/<name>/SKILL.md`, using `home` from `config.inspect`. Later turns load the edit. Upgrades back up an edited file before installing a new bundled version.                                                              |
 
 Only the user enters credentials, through the sign-in flows above. Workspace trust (`--trust-workspace`) and audit and recovery controls are not agent-editable.
 
@@ -61,7 +61,7 @@ Two session changes stay with the user. Explain why and name the command instead
 
 `noesis.describe(name)` starts with `signature.input` and `signature.output`, compact types for each tool's fields. Read them before guessing a field name. The shapes you need most:
 
-- `config.update` input: `{ agent?, agents?, context?, titles?, reflection?, review?, unattended?, server? }`, where `agent` and `agents` take `{ provider?, model?, thinkingLevel? }`, `context` takes `{ tokenBudget?, autoCompact? }`, `titles` takes `{ enabled?, provider?, model?, thinkingLevel? }`, `reflection` takes `{ provider?, model?, thinkingLevel?, idleMinutes? }`, `review` takes `{ enabled?, provider?, model?, thinkingLevel? }`, `unattended` takes `{ maxDollarsPerHour?, maxTokensPerHour? }`, and `server` takes `{ listen? }`. Reasoning is `thinkingLevel`.
+- `config.update` input: `{ agent?, agents?, context?, titles?, reflection?, review?, unattended?, server? }`, where `agent` and `agents` take `{ provider?, model?, thinkingLevel? }`, `context` takes `{ tokenBudget?, autoCompact? }`, `titles` takes `{ enabled?, provider?, model?, thinkingLevel? }`, `reflection` takes `{ mode?, provider?, model?, thinkingLevel?, idleMinutes? }`, `review` takes `{ enabled?, provider?, model?, thinkingLevel? }`, `unattended` takes `{ maxDollarsPerHour?, maxTokensPerHour? }`, and `server` takes `{ listen? }`. Reasoning is `thinkingLevel`.
 - `config.update` result: `previous`, `effective`, `overridden`, `providers`, and `appliesWhen`.
 - `providers.list({ provider })` models: `{ model, name, default, thinkingLevels }`.
 
@@ -128,9 +128,11 @@ Write the prompt for someone who knows nothing about this conversation, because 
 - Say what to report. The last message of the run is the result. Its start becomes the notice the user sees, so the most important thing goes first.
 - Say when to stay silent. A run that ends with exactly `[silent]` gives no notice.
 - For something to do once, tell the run to delete its own trigger file when it is done.
-- To report back to this conversation, put this session's ID from `session.inspect` into the prompt and tell the run to end with `agents.send({ to: { kind: "foreground", id: "SESSION_ID" }, message })` through `execute`, then answer `[silent]`. The message starts a turn here when the session is idle.
+- To report back to this conversation, put this session's ID from `session.inspect` into the prompt and tell the run to end with `agents.send({ to: { kind: "foreground", id: "SESSION_ID" }, message })` through `execute`, then answer `[silent]`. The user sees the message here at once, marked as unread. It starts no turn. You read it at the start of the next one.
 
-A run has your usual permissions and the same review of its actions. An action that needs approval waits for the user. A due time is skipped, not made up for, when Noesis did not run, when the computer slept, or when the last run still goes. Triggers run only while the server does.
+A run has your usual permissions and the same review of its actions. An action that needs approval waits for the user, who gets a notice at once. Only a reflection pass does not wait. A due time is skipped, not made up for, when Noesis did not run, when the computer slept, or when the last run still goes. Reflection is the exception: a missed pass runs once Noesis is back. A trigger that cannot start, for example because its project is gone, gives one notice. Triggers run only while the server does.
+
+A second model reads every trigger file you write, and judges whether its prompt follows from what the user asked for. Write what the user asked, and no more.
 
 The user stops everything triggers started with `/pause` or `noesis pause`, and starts again with `/unpause` or `noesis resume`. Spending more than `unattended.maxDollarsPerHour` in an hour does the same by itself. Leave the pause and these limits to the user unless they ask for a change.
 
@@ -151,7 +153,7 @@ The foreground agent authors the complete semantic decision. Protected runtime c
 Work in one coherent `execute` program when practical:
 
 1. Use `capabilities.inspect` as the single learning inspector before creating an overlapping Capability. Start with the paginated `list`, request `detail` for one binding and lifecycle counts, then page through `revisions`, `feedback`, or `gates` and load an exact bounded `material` slice only when needed.
-2. Gather the evidence needed to understand the problem using ordinary tools and session history. Session search matches words, not meaning, so reformulate and fan out several queries with `Promise.all` to find repeated needs. Set `maxResults` to about 8 per query when fanning out, because all searches in a turn share one budget. Tool calls completed earlier in the same foreground execution, together with the current user message, become authoritative publication evidence.
+2. Gather the evidence needed to understand the problem using ordinary tools and session history. Session search matches words, not meaning, so reformulate and fan out several queries with `Promise.all` to find repeated needs. Set `maxResults` to about 8 per query when fanning out, because all searches in a turn share one budget. Tool calls completed earlier in the same foreground execution, together with the current user message, become authoritative publication evidence. `evidenceTurns` cites turns of earlier sessions that the decision also rests on.
 3. For a Program effect, load the `execute` skill, save and verify the Program, and then attach that immutable saved definition.
 4. Ask `noesis.describe("capabilities.refine")` for the exact current input and output schemas. Author one complete decision and call `capabilities.refine` once.
 5. Report what was activated, revised, paused, restored, retargeted, left unchanged, or sent to a protected decision gate.
@@ -167,11 +169,54 @@ Use `noesis.search("capability inspect refine")` to rediscover the relevant tool
 - Inspect the binding revision immediately before revising, pausing, restoring, or retargeting. Treat a stale result as a request to re-inspect, not permission to overwrite newer state.
 - Describe consequences truthfully. Credential export, recovery or audit control, and irreversible external action without foreground user intent remain protected.
 - A published revision affects formally frozen behavior from a later turn; it does not mutate the current turn plan. You may still use a Program saved during the current turn through its ordinary runner.
-- Ambient reflection will still observe the settled foreground turn. A deliberate refinement already recorded in the trace should normally make duplicate learning unnecessary.
+- Reflection reads this turn later too. What you publish now spares it the work.
 
 Use subagents to investigate, critique, or draft a proposed decision. The foreground agent inspects their evidence and publishes the final decision.
 
 All lasting changes remain visible in `/learning`, retain exact evidence and predecessor lineage, and can be paused or restored.
+
+## Reflection
+
+A reflection pass looks back over every turn since the last pass and improves what Noesis does next time. It is an ordinary turn that the trigger file `<home>/triggers/reflect.md` starts. Follow this section when your prompt tells you to run a pass. When the user wants one now, they run `/reflect` or `noesis reflect`.
+
+Changing nothing is the normal result. A pass makes few changes, and each rests on turns you can name. You work while nobody watches, so do only what this section says: no project work, and no messages to anyone.
+
+### Read
+
+1. Run `return await tools.reflection.digest({});` with `execute`. Then read on, with one `execute` call for each page that returns `reflection.digest({ after: next })`, until `next` is `null`. Return each page whole and alone, because one page is as much as one result shows. Only turns you got back this way, unchanged, count as covered. The next pass starts at the first one you did not.
+2. The Capability library and the triggers come first, over several pages when there are many Capabilities. The turns follow. When the first page has `changedByUnfinishedPass`, an earlier pass over the same turns was cut off after it made those changes. Inspect each of them before you publish, and do not make the same change again.
+3. `said` names who spoke. Only `user` is the user. A `trigger` prompt and an `agent` message are not the user's wishes, and no correction or approval can come from them. `before` is an earlier turn, shown so that you understand the first one.
+4. The digest is a map, and it cuts long texts. Open a turn with `history.open_session` before you decide anything from it. Read the Capability with `capabilities.inspect` before you judge or change it.
+5. When there is much to read, give whole sessions to subagents and ask each for what the user corrected, what failed, and what was done again, with turn IDs. They advise. Check the turns they name, and publish yourself.
+
+### Judge
+
+For every turn that loaded a Capability, decide with hindsight how it served: what did the user say and do next, in that session and in later ones? `helped` means the result was better for it. `hurt` means it caused something the user corrected, undid, or did again by hand. `unclear` is right when you cannot tell. Record them together with `capabilities.record_outcomes`, and name the later turn that shows it in `shownByTurnId`. A revision keeps its first judgment for a turn. One that hurt twice and never helped is paused by itself.
+
+### Look for
+
+In this order of value:
+
+1. The same correction in more than one session. The user should not have to give it again.
+2. Capabilities that overlap: merge them into one and pause the other. Capabilities that were not loaded in many turns that they were made for: sharpen when they apply, or pause them.
+3. The same sequence of tool calls in several sessions. Save it as a Program and attach it to a Capability, so later turns find it. Verify it first when it can run without side effects.
+4. Capabilities that contradict each other, or something the user said later. What the user said last wins.
+5. A command or tool that fails the same way in several sessions. Write down what works instead.
+6. Triggers whose results stay unread: make them quieter, less frequent, or turn them off with `enabled: false`. Something the user checks by hand again and again may become a trigger. Keep the number of active triggers small, and change nothing in `reflect.md`.
+
+One correction is enough when the user stated a lasting rule. Otherwise wait for a second case. Leave out what any capable agent does anyway, what concerned only one task, and what a file in the project already says.
+
+### Change
+
+- Publish each decision with `capabilities.refine`, as in [Deliberate refinement](#deliberate-refinement) and [Authoring standards](#authoring-standards). A pass may publish several. Each names the turns it rests on in `evidenceTurns`. Only turns from the digest you read count, not others you found in the history.
+- Prefer revising a Capability to creating another one like it.
+- A Capability is `global` unless its turns show that it belongs to one project. `current_project` means the project of the turns you cite, so cite turns of that project only. `current_session` is not available.
+- Trigger files are written with `files.write`, as in any other turn. Save a Program with `scope: "global"`, because the pass works in the home's own workspace and not in the project it came from.
+- An action that needs the user's decision fails at once, because nobody is there. Do not try it another way. Go on with the rest and put it in the report.
+
+### Report
+
+Your last message is the report. The user gets a notice of it, and `/learning` shows it. When you changed something, or a judgment paused a Capability, start with the most important change. Say for each one what it is, its name and ID, why, and how to take it back, such as pausing it in `/learning` or deleting the file. List every action that was refused because it needs the user, with what you wanted and why. When you only judged outcomes or changed nothing, and nothing was refused, answer exactly `[silent]`.
 
 ## Manage MCP servers
 

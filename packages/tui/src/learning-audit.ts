@@ -24,6 +24,7 @@ import {
   PAGE_STEP,
   pad,
   paneRule,
+  reflectionLine,
   previewDocument,
   relatedSectionIndex,
   safeScalar,
@@ -595,6 +596,11 @@ export function createLearningAuditOverlay(options: CreateLearningAuditOverlayOp
           [
             ...(stats.length > 0 ? [stats] : []),
             filterChips(filter, options.colorEnabled, chipCounts(scoped)),
+            styled(
+              options.colorEnabled,
+              ANSI.dim,
+              elideText(reflectionLine(snapshot.reflection, clock), width),
+            ),
             styled(
               options.colorEnabled,
               ANSI.dim,

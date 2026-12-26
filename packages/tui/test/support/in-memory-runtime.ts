@@ -700,6 +700,8 @@ export function createInMemoryTestRuntime(
     inspectLearningAudit: async () => {
       throw new Error("The learning ledger is empty.");
     },
+    reflect: async () => Object.freeze({ status: "nothing_new" }),
+    compareReflection: async () => undefined,
     manageCapability: async () => {
       throw new Error("There is no Capability to manage.");
     },

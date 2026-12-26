@@ -94,7 +94,7 @@ Automatic compaction is on by default. Use `/compact [FOCUS]` to compact manuall
 
 ![The Noesis compounding loop. Every turn returns a result. Some turns teach Noesis a new way to help.](docs/assets/noesis-compounding-loop.jpg)
 
-You get a result from the current turn before ambient learning runs. Noesis then waits for your reaction, which is your next message or the session going idle, and reflects on the turn and that reaction together. Most turns change nothing. When the evidence supports it, Noesis creates or revises a Capability. You can also ask Noesis to change what it has learned, or use `/refine`. Later turns can use the new version right away.
+You get a result from the current turn, and learning does not hold it up. Once a day Noesis reflects on all turns since the last time, with your corrections and what you did next. Most of the time this changes nothing. When the evidence supports it, Noesis creates or revises a Capability and tells you. Use `/reflect` to have it now. You can also ask Noesis to change what it has learned, or use `/refine`. Later turns can use the new version right away.
 
 A Capability is an ability Noesis can reuse. It is a folder under `definitions/capabilities/` in your Noesis home, and the folder is also a valid standard skill, so you can copy it and other tools can read it:
 
@@ -130,6 +130,7 @@ If you used Capabilities in Noesis 0.0.5 or earlier, see [bring back your Capabi
 | `/skills`, `/programs`, `/program MODE NAME`, `/runs` | Inspect instructional resources, Programs, and run records.                                  |
 | `/fork`                                               | Create a new session from the current session.                                               |
 | `/queue resume`                                       | Resume a queue that you paused.                                                              |
+| `/reflect`                                            | Reflect now on the turns since the last reflection.                                          |
 | `/triggers`                                           | See what runs on a schedule, turn it on or off, and open its session.                        |
 | `/pause`, `/unpause`                                  | Stop everything that triggers started, or let them run again.                                |
 

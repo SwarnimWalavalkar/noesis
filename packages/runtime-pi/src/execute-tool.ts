@@ -81,6 +81,8 @@ export interface PiFrozenToolCatalog {
 export interface PreparedPiCodeExecution {
   /** Persist oversized model-visible text as a WorkspaceStore artifact, returning its absolute read path. */
   readonly saveModelOutput?: (text: string) => Promise<string>;
+  /** Called with what an execution returned, when the model gets all of it and not a preview. */
+  readonly shownInFull?: (text: string) => void;
   readonly catalog: PiFrozenToolCatalog;
   readonly mcpServerSummaries?: readonly PiMcpServerSummary[];
   readonly invoke?: (
@@ -193,23 +195,18 @@ export function createPiExecuteTool(input: {
           },
           { logicalExecutionId: `${input.turnId}:${toolCallId}` },
         );
+        const output = JSON.stringify(
+          createConditionalObject({ value: result.value })
+            .addOptional(result.stdout ? { stdout: result.stdout } : undefined)
+            .addOptional(result.stderr ? { stderr: result.stderr } : undefined)
+            .addOptional(result.logsTruncated ? { logsTruncated: true } : undefined)
+            .finish(),
+        );
+        const text = await presentModelOutput(output, input.prepared.saveModelOutput);
+        if (text === output) input.prepared.shownInFull?.(output);
         // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
         return {
-          content: [
-            {
-              type: "text" as const,
-              text: await presentModelOutput(
-                JSON.stringify(
-                  createConditionalObject({ value: result.value })
-                    .addOptional(result.stdout ? { stdout: result.stdout } : undefined)
-                    .addOptional(result.stderr ? { stderr: result.stderr } : undefined)
-                    .addOptional(result.logsTruncated ? { logsTruncated: true } : undefined)
-                    .finish(),
-                ),
-                input.prepared.saveModelOutput,
-              ),
-            },
-          ],
+          content: [{ type: "text" as const, text }],
           details: {
             kind: "result",
             executionId: result.executionId,

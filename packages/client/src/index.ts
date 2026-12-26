@@ -464,6 +464,8 @@ export async function connectToServer(address: ServerAddress): Promise<NoesisCon
     listLearningActivity: request("listLearningActivity"),
     inspectLearning: request("inspectLearning"),
     inspectLearningAudit: request("inspectLearningAudit"),
+    reflect: request("reflect"),
+    compareReflection: request("compareReflection"),
     manageCapability: request("manageCapability"),
     waitForLearningActivity: request("waitForLearningActivity"),
     listMcpServers: request("listMcpServers"),

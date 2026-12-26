@@ -14,7 +14,9 @@ import type {
   ToolResultMessage,
   UserMessage,
 } from "@earendil-works/pi-ai";
+import type { AgentUsage } from "@noesis/agent-types";
 import { z } from "zod";
+import { usageOf } from "./usage.ts";
 export const PI_MCP_CONTINUITY_META_KEY = "io.noesis/pi-continuity";
 const McpMetaSchema = z.record(z.string(), z.json());
 const PiContinuityMetaSchema = z.strictObject({
@@ -272,6 +274,8 @@ export interface PiMcpSamplingPort {
         readonly model: string;
         readonly reasoning: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
       }>;
+      /** Reports what the model call used, also when its answer cannot be returned. */
+      readonly onUsage?: (usage: AgentUsage) => void;
     }>,
   ) => Promise<PiMcpSamplingResult>;
 }
@@ -286,6 +290,7 @@ export function adaptMcpSamplingRequest(
     readonly model: string;
     readonly reasoning: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
   }>,
+  onUsage?: (usage: AgentUsage) => void,
 ): Promise<PiMcpSamplingResult> {
   // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
   return port.sample(
@@ -293,6 +298,7 @@ export function adaptMcpSamplingRequest(
     createConditionalObject({} as const)
       .addOptional(signal ? { signal } : undefined)
       .addOptional(route ? { route } : undefined)
+      .addOptional(onUsage ? { onUsage } : undefined)
       .finish(),
   );
 }
@@ -664,6 +670,7 @@ export function createPiMcpSamplingPort(input: CreatePiMcpSamplingPortInput): Pi
         throw createPiMcpSamplingError("aborted", "MCP sampling was aborted", { cause: error });
       throw createPiMcpSamplingError("model_response", "Pi model sampling failed", { cause: error });
     }
+    options?.onUsage?.(usageOf(response));
     if (response.stopReason === "aborted")
       throw createPiMcpSamplingError("aborted", response.errorMessage ?? "MCP sampling was aborted");
     if (response.stopReason === "error")

@@ -166,7 +166,7 @@ describe("Noesis slash command autocomplete", () => {
     expect(learning?.items).toContainEqual(
       expect.objectContaining({
         value: "learning",
-        description: expect.stringContaining("ambient reflection"),
+        description: expect.stringContaining("what Noesis learned"),
       }),
     );
   });

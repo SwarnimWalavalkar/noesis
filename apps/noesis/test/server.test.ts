@@ -7,7 +7,7 @@ import { text } from "node:stream/consumers";
 import { pathToFileURL } from "node:url";
 import { connectToServer } from "@noesis/client";
 import { resolveNoesisConfig } from "@noesis/config";
-import { createConditionalObject, type JsonObject } from "@noesis/domain";
+import { createConditionalObject, learnedCapabilitySkillName, type JsonObject } from "@noesis/domain";
 import {
   PROTOCOL_VERSION,
   type ActionApprovalResult,
@@ -16,7 +16,7 @@ import {
   type SubAgentFrame,
   type UnattendedState,
 } from "@noesis/protocol";
-import { CAPABILITY_REFLECTION_JOB_KIND } from "@noesis/runtime";
+import { CAPABILITY_REFLECTION_JOB_KIND, SESSION_REVIEW_JOB_KIND } from "@noesis/runtime";
 import { createPiModelServices } from "@noesis/runtime-pi";
 import { startNoesisTui } from "@noesis/tui";
 import { afterEach, describe, expect, test, vi } from "vitest";
@@ -35,6 +35,21 @@ import { createServerTokens } from "../src/server-tokens.ts";
 import { researchLoopControlledResponse } from "./support/research-loop-controlled-response.ts";
 
 const mcpFixture = join(import.meta.dirname, "../../../packages/mcp/test/fixtures/server.mjs");
+const DigestResponseSchema = z.object({
+  output: z.object({
+    turnsInPage: z.number(),
+    turnsLeft: z.number(),
+    projects: z.array(
+      z.object({
+        sessions: z.array(
+          z.object({
+            turns: z.array(z.object({ said: z.array(z.object({ by: z.string(), text: z.string() })) })),
+          }),
+        ),
+      }),
+    ),
+  }),
+});
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).toReversed()) await cleanup();
@@ -47,6 +62,7 @@ async function startServer(
     readonly idleSessionMs?: number;
     readonly review?: (prompt: ControlledPiPrompt) => string;
     readonly triggers?: { readonly now: () => Date; readonly checkMs: number };
+    readonly reflection?: "per-turn";
   } = {},
 ) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "noesis-srv-")));
@@ -68,10 +84,12 @@ async function startServer(
       .finish(),
   );
   const startHost = async () => {
-    const started = await createApplicationHost(await resolveNoesisConfig({ home, env: {}, cli: route }), {
-      ...options,
-      services: { ...services, models: controlled.models },
-    });
+    const config = await resolveNoesisConfig({ home, env: {}, cli: route });
+    const { reflection: mode = config.reflection.mode, ...hostOptions } = options;
+    const started = await createApplicationHost(
+      { ...config, reflection: { ...config.reflection, mode } },
+      { ...hostOptions, services: { ...services, models: controlled.models } },
+    );
     cleanups.push(started.shutdown);
     return started;
   };
@@ -372,7 +390,7 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
           ? `Returned ${JSON.stringify(last.content)}`
           : controlledToolCallResponse("execute", { source: lastUserText }, `call-${randomUUID()}`);
       },
-      { idleSessionMs: 1_500 },
+      { idleSessionMs: 1_500, reflection: "per-turn" },
     );
     cleanups.push(async () => void vi.unstubAllEnvs());
     const starts = async (name: string): Promise<readonly number[]> =>
@@ -459,6 +477,7 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
       const jobs = await host.debug.workspace.jobs.list({
         kind: CAPABILITY_REFLECTION_JOB_KIND,
         payloadSessionId: own.trailId,
+        limit: 100,
       });
       expect(jobs.length).toBeGreaterThan(0);
       for (const job of jobs) expect(job.payload).toMatchObject({ project: { root: own.directory } });
@@ -891,10 +910,12 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
     let state: UnattendedState = { unread: [] };
     port.followUnattended((next) => (state = next));
     const build = async () => (await port.listTriggers()).find(({ name }) => name === "build");
-    const sessions = async () =>
-      (await port.listTrailSummaries()).filter(({ trigger }) => trigger === "build").toReversed();
+    const sessions = async () => (await port.listTrailSummaries({ startedBy: "trigger" })).toReversed();
     const until = async (expectation: () => Promise<void> | void) =>
       await vi.waitFor(expectation, { timeout: 10_000 });
+    /** One line of the instruction, as it stands in the reviewer's JSON input. */
+    const instruction = (from: string, text: string) =>
+      JSON.stringify(JSON.stringify({ from, text })).slice(1, -1);
     /** Moves the clock and lets the scheduler look at it several times. */
     const at = async (time: string) => {
       now = new Date(`2026-03-02T${time}Z`);
@@ -908,6 +929,8 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
     await port.interact(trailId, { type: "submit", text: "Every minute, check the build." });
     await mine.settled();
     expect(await readFile(file, "utf8")).toBe(definition);
+    expect(reviewed.at(-1)).toContain(instruction("user", "Every minute, check the build."));
+    expect(reviewed.at(-1)).toContain("resultingTriggerFile");
     await writeFile(join(home, "triggers", "broken.md"), "---\nsource: cron\nschedule: daily\n---\nHi");
     expect(await port.listTriggers()).toEqual([
       {
@@ -924,6 +947,7 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
         project: directory,
         nextRun: "2026-03-02T09:00:00.000Z",
       },
+      expect.objectContaining({ name: "reflect", enabled: true }),
     ]);
 
     await at("09:00:01");
@@ -931,7 +955,7 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
     await until(() => expect(runs).toHaveLength(1));
     expect(runs[0]?.prompt.systemPrompt).toContain("This turn was started by a trigger");
     expect(JSON.stringify(runs[0]?.prompt.context.messages)).toContain(directory);
-    expect(reviewed.at(-1)).toContain("Check the build.");
+    expect(reviewed.at(-1)).toContain(instruction("trigger_file", "Check the build."));
     expect(await sessions()).toMatchObject([{ title: "build", projectRoot: directory }]);
 
     await at("09:01:01");
@@ -986,7 +1010,406 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
     await at("09:06:01");
     restarted.followUnattended((next) => (state = next))();
     expect(state.paused).toBeDefined();
-    expect(await restarted.listTriggers()).toMatchObject([{}, { lastRun: { state: "stopped" } }]);
+    expect(await restarted.listTriggers()).toMatchObject([
+      {},
+      { lastRun: { state: "stopped" } },
+      { name: "reflect" },
+    ]);
+  }, 30_000);
+
+  test("reflection reads every turn since its last pass, and changes what Noesis learned from them", async () => {
+    const local = (day: number, hour: number, second = 0) => new Date(2026, 2, day, hour, 0, second);
+    let now = local(2, 1);
+    let failing = true;
+    let passes = 0;
+    const proposal = (content: string) => ({
+      name: "Brief notes",
+      description: "Keep notes brief.",
+      applicability: "Writing notes.",
+      summary: "Notes are brief.",
+      rationale: "The user corrected the length twice.",
+      anticipatedEffect: "Notes need no correction.",
+      effects: [{ kind: "instruction", content }],
+      scope: "global",
+      consequence: "ordinary",
+      consequenceDescription: "Only guidance changes.",
+    });
+    const reflect = `
+      const page = await tools.reflection.digest({});
+      const turns = page.projects.flatMap(({ sessions }) => sessions).flatMap((session) => session.turns);
+      const evidenceTurns = turns
+        .filter(({ said }) => said[0].by === "user" && said[0].text.startsWith("No,"))
+        .map(({ turnId }) => turnId);
+      const proposal = ${JSON.stringify(proposal("Write at most three lines."))};
+      const [known] = page.capabilities;
+      await tools.capabilities.refine(known
+        ? { decision: "revise", capabilityId: known.capabilityId, expectedBindingRevision: known.bindingRevision, proposal, evidenceTurns }
+        : { decision: "create", proposal, evidenceTurns });
+      if (!known) await tools.files.write({ path: ${JSON.stringify("HOME/triggers/notes.md")}, mode: "write", content: "---\\nsource: cron\\nschedule: \\"0 9 * * *\\"\\n---\\nCheck the notes." });
+      const outcomes = turns.flatMap(({ turnId, capabilities }) => capabilities.map(({ capabilityId }) =>
+        ({ turnId, capabilityId, result: "hurt", reason: "The notes were too long.", shownByTurnId: evidenceTurns[0] })));
+      if (outcomes.length > 0) await tools.capabilities.record_outcomes({ outcomes });
+      await import("node:fs/promises").then((fs) => fs.writeFile(${JSON.stringify("HOME/by-itself.txt")}, "x")).catch(() => {});
+      return page;`;
+    const execute = (source: string) => controlledToolCallResponse("execute", { source }, "execute");
+    let skill = "";
+    const server = await startServer(
+      async ({ lastUserText, context }) => {
+        const done = context.messages.at(-1)?.role === "toolResult";
+        if (lastUserText.startsWith("Run a reflection pass")) {
+          if (done && failing) throw new Error("The model refused the request");
+          if (done) return "Revised “Brief notes”, because two sessions corrected the length.";
+          passes += 1;
+          return execute(reflect.replaceAll("HOME", home));
+        }
+        if (done) return "Done.";
+        if (lastUserText === "Keep notes brief.")
+          return execute(
+            `await tools.capabilities.refine(${JSON.stringify({ decision: "create", proposal: proposal("Be brief.") })});`,
+          );
+        if (lastUserText === "Write the notes.")
+          return execute(`await tools.skills.load({ name: ${JSON.stringify(skill)} });`);
+        return "Done.";
+      },
+      { triggers: { checkMs: 5, now: () => now } },
+    );
+    const { root, home, host, listen, connect } = server;
+    const { workspace } = host.debug;
+    await listen();
+    const { port } = await connect();
+    const [alpha, beta] = [join(root, "alpha"), join(root, "beta")];
+    await Promise.all([alpha, beta].map(async (directory) => await mkdir(directory)));
+    const say = async (directory: string, ...texts: readonly string[]): Promise<string> => {
+      const { trailId } = await port.startTrail({ title: "Mine", directory });
+      const followed = follow(port, trailId);
+      for (const [index, text] of texts.entries()) {
+        await port.interact(trailId, { type: "submit", text });
+        await followed.settled(index + 1);
+      }
+      followed.stop();
+      return trailId;
+    };
+    const trigger = async (name: string) => (await port.listTriggers()).find((found) => found.name === name);
+    const until = async (expectation: () => Promise<void> | void) =>
+      await vi.waitFor(expectation, { timeout: 10_000 });
+
+    await say(alpha, "Keep notes brief.");
+    const [capability] = await workspace.capabilities.listDefinitions();
+    if (!capability) throw new Error("Expected a Capability");
+    const { capabilityId } = capability;
+    skill = learnedCapabilitySkillName(capabilityId, capability.name);
+    const notes = await say(beta, "Write the notes.", "No, shorter.");
+    await say(alpha, "No, that is too long.");
+    await writeFile(
+      join(home, "triggers", "check.md"),
+      `---\nsource: cron\nschedule: "0 3 * * *"\nproject: ${alpha}\n---\nCheck the build.`,
+    );
+    now = local(2, 3, 1);
+    await until(async () =>
+      expect(await trigger("check")).toMatchObject({ lastRun: { state: "completed" } }),
+    );
+
+    // A pass that fails covers nothing, and the next one learns what it already changed.
+    now = local(2, 4, 1);
+    await until(async () => expect(await trigger("reflect")).toMatchObject({ lastRun: { state: "failed" } }));
+    expect(await workspace.operational.reflection.get()).not.toHaveProperty("lastPass");
+
+    failing = false;
+    now = local(3, 4, 1);
+    await until(async () =>
+      expect(await trigger("reflect")).toMatchObject({ lastRun: { state: "completed" } }),
+    );
+    const passed = (await trigger("reflect"))?.lastRun?.sessionId ?? "";
+    const digests = (await workspace.operational.toolCalls.listForSession(passed)).filter(
+      ({ toolName }) => toolName === "reflection.digest",
+    );
+    const said = (by: string, text: string) => expect.objectContaining({ said: [{ by, text }] });
+    expect(digests).toMatchObject([
+      {
+        response: {
+          output: {
+            next: null,
+            turnsInPage: 5,
+            projects: [
+              {
+                project: alpha,
+                sessions: [
+                  { turns: [said("user", "Keep notes brief.")] },
+                  { turns: [said("user", "No, that is too long.")] },
+                  { startedByTrigger: "check", turns: [said("trigger", "Check the build.")] },
+                ],
+              },
+              {
+                project: beta,
+                sessions: [
+                  {
+                    sessionId: notes,
+                    turns: [
+                      { said: [{ by: "user", text: "Write the notes." }], capabilities: [{ capabilityId }] },
+                      said("user", "No, shorter."),
+                    ],
+                  },
+                ],
+              },
+            ],
+            changedByUnfinishedPass: [{ capabilityId, name: "Brief notes", status: "revised" }],
+            capabilities: [{ capabilityId, loadedInTurns: 1 }],
+            triggers: [{ name: "check" }],
+          },
+        },
+      },
+    ]);
+    const [binding] = await workspace.capabilities.getBindings([capabilityId]);
+    if (!binding) throw new Error("Expected a binding");
+    const revision = await workspace.capabilities.getRevision(binding.revision);
+    expect(revision?.revision.predecessorRevisionId).toBeDefined();
+    expect(revision?.revision.evidenceRefs).toHaveLength(2);
+    expect(await workspace.capabilities.outcomeCounts(capabilityId)).toMatchObject({ hurt: 1 });
+    const covered = await workspace.operational.reflection.get();
+    expect(covered?.lastPass).toMatchObject({ turns: 5 });
+    expect((await port.inspectLearningAudit(notes)).reflection).toMatchObject({
+      mode: "scheduled",
+      newTurns: 0,
+      lastPass: { sessionId: passed, report: expect.stringContaining("Revised “Brief notes”") },
+    });
+
+    now = local(4, 4, 1);
+    await until(async () =>
+      expect(await trigger("reflect")).toMatchObject({
+        skipped: { reason: "Nothing new since the last pass." },
+      }),
+    );
+    expect(passes).toBe(2);
+
+    // Over the same turns, as if nothing had been learned from them yet.
+    await rm(join(home, "by-itself.txt"));
+    const dryRun = await port.reflect({ dryRun: { since: "2026-01-01T00:00:00.000Z" } });
+    if (dryRun.status !== "started") throw new Error("Expected a dry run");
+    let comparison: string | undefined;
+    await until(async () => {
+      comparison = await port.compareReflection(dryRun.sessionId);
+      expect(comparison).toContain("Revised “Brief notes”");
+    });
+    expect(comparison).toContain("The pass read 5 of 5 turns");
+    expect(comparison).toContain(
+      "create “Brief notes”: The user corrected the length twice. (2 turns cited)",
+    );
+    expect(comparison).toMatch(/write \S+notes\.md: .*Check the notes\./u);
+    // Only the passes judged anything here, and that is not what per-turn reflection recorded.
+    expect(comparison).toContain("They judged 0 uses of Capabilities.");
+    await expect(stat(join(home, "by-itself.txt"))).rejects.toThrow("ENOENT");
+    expect(await workspace.capabilities.listDefinitions()).toHaveLength(1);
+    expect(await workspace.capabilities.getBindings([capabilityId])).toEqual([binding]);
+    expect(await workspace.operational.reflection.get()).toEqual(covered);
+    expect(await trigger("notes")).toBeUndefined();
+    for (const kind of [CAPABILITY_REFLECTION_JOB_KIND, SESSION_REVIEW_JOB_KIND])
+      expect(await workspace.jobs.list({ kind, limit: 1 })).toEqual([]);
+  }, 30_000);
+
+  test("a pass counts only what its model saw, and leaves nothing out", async () => {
+    const day = (date: number) => new Date(2026, 2, date, 4, 0, 1);
+    let now = new Date(2026, 2, 1, 5);
+    const execute = (source: string) => controlledToolCallResponse("execute", { source }, randomUUID());
+    const reviewed: { readonly action: string; readonly isPass: boolean }[] = [];
+    let passes = 0;
+    const { root, host } = await startServer(
+      async ({ lastUserText, context }) => {
+        const last = context.messages.at(-1);
+        const results = context.messages.filter(({ role }) => role === "toolResult").length;
+        if (!lastUserText.startsWith("Run a reflection pass"))
+          return last?.role === "toolResult" ? "Done." : execute("return 'ordinary work';");
+        if (results === 0) {
+          passes += 1;
+          return execute("return await tools.reflection.digest({});");
+        }
+        if (passes === 1) {
+          // It takes the next page and looks at a part of it only.
+          if (results === 1)
+            return execute(`const { next } = await tools.reflection.digest({});
+              const page = await tools.reflection.digest({ after: next });
+              return page.projects[0].sessions.flatMap(({ turns }) => turns.map(({ turnId }) => turnId));`);
+          if (results === 2) return execute("await postToTheTeam();");
+          return "I wanted to tell the team.";
+        }
+        const [, next] = /"next":"([^"]+)"/u.exec(JSON.stringify(last).replaceAll("\\", "")) ?? [];
+        return next === undefined
+          ? "[silent]"
+          : execute(`return await tools.reflection.digest({ after: ${JSON.stringify(next)} });`);
+      },
+      {
+        triggers: { checkMs: 5, now: () => now },
+        review: ({ context }) => {
+          const action = JSON.stringify(context.messages);
+          reviewed.push({ action, isPass: action.includes("reflection_pass") });
+          return JSON.stringify(
+            action.includes("postToTheTeam")
+              ? { verdict: "flag", reason: "This posts to other people." }
+              : { verdict: "allow", reason: "Ordinary work." },
+          );
+        },
+      },
+    );
+    const { workspace } = host.debug;
+    const states: UnattendedState[] = [];
+    host.followUnattended((next) => states.push(next));
+    const { trailId: long } = await host.startTrail({ title: "Long", directory: root });
+    const followed = follow(host, long);
+    const topics = Array.from({ length: 14 }, (_, index) => `Topic ${String(index)}. ${"é".repeat(1_500)}`);
+    for (const [index, text] of topics.entries()) {
+      await host.interact(long, { type: "submit", text });
+      await followed.settled(index + 1);
+    }
+    const pass = async (date: number) => {
+      now = day(date);
+      return await vi.waitFor(
+        async () => {
+          const run = (await host.listTriggers()).find(({ name }) => name === "reflect")?.lastRun;
+          expect(run).toMatchObject({ at: now.toISOString(), state: "completed" });
+          const sessionId = run?.sessionId ?? "";
+          const calls = await workspace.operational.toolCalls.listForSession(sessionId);
+          const pages = calls.flatMap(({ toolName, response }) =>
+            toolName === "reflection.digest" ? [DigestResponseSchema.parse(response).output] : [],
+          );
+          return { sessionId, pages };
+        },
+        { timeout: 10_000 },
+      );
+    };
+
+    const first = await pass(2);
+    const [page] = first.pages;
+    expect(page?.turnsInPage).toBeGreaterThan(5);
+    expect(page?.turnsLeft).toBeGreaterThan(0);
+    // It names the turns of the second page and was not shown them.
+    expect((await workspace.operational.reflection.get())?.lastPass).toMatchObject({
+      turns: page?.turnsInPage,
+    });
+    // What needs the user was not done, was told at once, and did not hold up the pass.
+    expect(states.flatMap(({ unread }) => unread)).toContainEqual(
+      expect.objectContaining({
+        outcome: "approval",
+        trigger: "reflect",
+        preview: expect.stringContaining("execute did not run. This posts to other people."),
+      }),
+    );
+
+    // The user corrects the pass in its own session, and the clock is set back.
+    vi.setSystemTime(new Date("2020-01-01T00:00:00Z"));
+    cleanups.push(async () => void vi.useRealTimers());
+    const correcting = follow(host, first.sessionId, (await host.readSession(first.sessionId)).sequence);
+    await host.interact(first.sessionId, { type: "submit", text: "No, never post anything." });
+    await correcting.settled();
+    vi.useRealTimers();
+
+    const second = await pass(3);
+    const turns = second.pages.flatMap(({ projects }) =>
+      projects.flatMap(({ sessions }) => sessions.flatMap((session) => session.turns)),
+    );
+    expect(turns.map(({ said }) => said.map(({ by, text }) => `${by}: ${text.slice(0, 9)}`))).toEqual([
+      ...topics.slice(page?.turnsInPage).map((text) => [`user: ${text.slice(0, 9)}`]),
+      ["user: No, never"],
+    ]);
+    expect((await host.inspectLearningAudit(long)).reflection).toMatchObject({ newTurns: 0 });
+    // The reviewer knows a pass from every other turn, also from what the user asks for in its session.
+    const ordinary = reviewed.filter(({ action }) => action.includes("return 'ordinary work';"));
+    expect(ordinary).toHaveLength(topics.length + 1);
+    expect(ordinary.some(({ isPass }) => isPass)).toBe(false);
+    expect(reviewed.filter(({ isPass }) => isPass)).toHaveLength(reviewed.length - ordinary.length);
+  }, 30_000);
+
+  test("what agents tell each other is unattended work, and a trigger's report is seen at once", async () => {
+    let now = new Date("2026-03-02T08:00:00Z");
+    let turns = 0;
+    const hanging = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<string>();
+    const sessions: string[] = [];
+    const send = (to: string | undefined, message: string) =>
+      controlledToolCallResponse(
+        "execute",
+        {
+          source: `await tools.agents.send(${JSON.stringify({ to: { kind: "foreground", id: to }, message })});`,
+        },
+        "send",
+      );
+    const server = await startServer(
+      async ({ lastUserText, context }) => {
+        if (context.messages.at(-1)?.role === "toolResult")
+          return lastUserText.startsWith("Look") ? "[silent]" : "Sent.";
+        if (lastUserText === "Hello.") return "Hello.";
+        if (lastUserText === "Hang.") {
+          hanging.resolve();
+          return await release.promise;
+        }
+        if (lastUserText.startsWith("Look")) return send(sessions[0], "The report is ready.");
+        turns += 1;
+        // Each answers the other, and would go on forever.
+        return send(sessions[JSON.stringify(context.messages).includes("Start.") ? 1 : 0], "Ping.");
+      },
+      { triggers: { checkMs: 5, now: () => now } },
+    );
+    const { root, home, host, startHost } = server;
+    for (const name of ["alpha", "beta"]) {
+      const directory = join(root, name);
+      await mkdir(directory);
+      sessions.push((await host.startTrail({ title: name, directory })).trailId);
+    }
+    const [first = "", second = ""] = sessions;
+    let state: UnattendedState = { unread: [] };
+    host.followUnattended((next) => (state = next));
+    await host.interact(second, { type: "submit", text: "Hello." });
+    await host.interact(first, { type: "submit", text: "Start." });
+    await vi.waitFor(() => expect(turns).toBeGreaterThan(5), { timeout: 10_000 });
+    await host.pauseUnattended();
+    const stopped = turns;
+    expect(state.unread.map(({ outcome }) => outcome)).toContain("message");
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(turns).toBe(stopped);
+    const spent = await host.debug.workspace.operational.triggers.recordSpend({
+      dollars: 0,
+      unpricedTokens: 0,
+      at: now.toISOString(),
+      since: "2026-03-02T07:00:00.000Z",
+    });
+    expect(spent.dollars + spent.unpricedTokens).toBeGreaterThan(0);
+    await host.shutdown();
+
+    const restarted = await startHost();
+    restarted.followUnattended((next) => (state = next));
+    const write = async (name: string, project: string, prompt: string) =>
+      await writeFile(
+        join(home, "triggers", `${name}.md`),
+        `---\nsource: cron\nschedule: "* * * * *"\nproject: ${project}\n---\n${prompt}`,
+      );
+    await write("look", root, "Look for news.");
+    await write("lost", join(root, "gone"), "Look.");
+    await restarted.resumeUnattended();
+    now = new Date("2026-03-02T08:01:01Z");
+    await vi.waitFor(
+      () =>
+        expect(state.unread).toContainEqual(
+          expect.objectContaining({ sessionId: first, trigger: "look", preview: "The report is ready." }),
+        ),
+      { timeout: 10_000 },
+    );
+    expect((await restarted.readSession(first)).transcript.at(-1)).toMatchObject({
+      text: expect.stringContaining("The report is ready."),
+    });
+    expect(turns).toBe(stopped);
+
+    // One notice says that a trigger cannot start, however often that happens.
+    const lost = () => state.unread.filter(({ trigger }) => trigger === "lost");
+    expect(lost()).toMatchObject([{ outcome: "failed", finishedAt: "2026-03-02T08:01:01.000Z" }]);
+    await write("hang", root, "Hang.");
+    now = new Date("2026-03-02T08:02:01Z");
+    await hanging.promise;
+    expect(lost()).toMatchObject([{ finishedAt: "2026-03-02T08:01:01.000Z" }]);
+
+    // A run that a clean stop ended is reported like one that a crash ended.
+    const stopping = restarted.shutdown();
+    release.resolve("Too late.");
+    await stopping;
+    (await startHost()).followUnattended((next) => (state = next));
+    expect(state.unread).toContainEqual(expect.objectContaining({ trigger: "hang", outcome: "failed" }));
   }, 30_000);
 
   test("a message queued behind a client's command runs after that client leaves", async () => {

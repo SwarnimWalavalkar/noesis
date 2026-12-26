@@ -105,7 +105,30 @@ export interface LearningAuditSnapshot {
   readonly sessionId: string;
   readonly generatedAt: string;
   readonly primitives: readonly LearningPrimitive[];
+  readonly reflection: ReflectionStatus;
 }
+
+/** When reflection looks at turns, and what its last pass did. */
+export interface ReflectionStatus {
+  readonly mode: "scheduled" | "per-turn";
+  /** Settled turns that no completed pass covered yet. */
+  readonly newTurns: number;
+  /** Missing while its trigger is off or gone, and while triggers are paused. */
+  readonly nextRun?: string;
+  readonly lastPass?: {
+    readonly finishedAt: string;
+    /** How many turns it covered. */
+    readonly turns: number;
+    readonly sessionId: string;
+    /** What it said it changed. Missing when it changed nothing. */
+    readonly report?: string;
+  };
+}
+
+/** A started pass works in a session of its own. */
+export type ReflectResult =
+  | { readonly status: "nothing_new" }
+  | { readonly status: "started"; readonly sessionId: string; readonly turns: number };
 
 export type CapabilityManagementIntent =
   | { readonly type: "pause"; readonly capabilityId: string; readonly expectedBindingRevision: number }

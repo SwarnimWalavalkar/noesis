@@ -24,6 +24,7 @@ import {
   sameCapabilityRevisionRef,
 } from "@noesis/domain";
 import { parseJson, requiredNumber, requiredString, type WorkspaceDatabase } from "./database.ts";
+import { PASS_TURN } from "./reflection-state.ts";
 import { z } from "zod";
 import type { CapabilityLifecycleStore } from "./types.ts";
 interface CapabilityLifecycleStoreOptions {
@@ -997,6 +998,42 @@ export function createCapabilityLifecycleStore(
       ),
     );
   };
+  const recordLoads: CapabilityLifecycleStore["recordLoads"] = async (loads) =>
+    insertCapabilityLoads(db, loads);
+  const loadCounts: CapabilityLifecycleStore["loadCounts"] = async () =>
+    new Map(
+      db
+        .prepare(`SELECT revisions.capability_id, COUNT(DISTINCT loads.turn_id) AS turns,
+            MAX(loads.loaded_at) AS last_at
+          FROM capability_loads AS loads
+          JOIN capability_revisions AS revisions USING (capability_revision_id)
+          WHERE NOT EXISTS (
+            SELECT 1 FROM foreground_turns AS turns JOIN sessions ON sessions.session_id = turns.session_id
+            WHERE turns.turn_id = loads.turn_id AND ${PASS_TURN})
+          GROUP BY revisions.capability_id`)
+        .all()
+        .map((row) => [
+          requiredString(row, "capability_id"),
+          Object.freeze({ turns: requiredNumber(row, "turns"), lastAt: requiredString(row, "last_at") }),
+        ]),
+    );
+  const listTurnLoads: CapabilityLifecycleStore["listTurnLoads"] = async (turnId) =>
+    db
+      .prepare(`SELECT revisions.capability_id, loads.capability_revision_id FROM capability_loads AS loads
+        JOIN capability_revisions AS revisions USING (capability_revision_id)
+        WHERE loads.turn_id = ? ORDER BY revisions.capability_id`)
+      .all(turnId)
+      .map((row) =>
+        Object.freeze({
+          capabilityId: requiredString(row, "capability_id"),
+          capabilityRevisionId: requiredString(row, "capability_revision_id"),
+        }),
+      );
+  const listTurnOutcomes: CapabilityLifecycleStore["listTurnOutcomes"] = async (turnId) =>
+    db
+      .prepare("SELECT * FROM capability_outcomes WHERE turn_id = ? ORDER BY created_at, outcome_id")
+      .all(turnId)
+      .map(decodeOutcome);
   const trackRecords: CapabilityLifecycleStore["trackRecords"] = async (capabilityRevisionIds) => {
     const records = new Map<string, CapabilityTrackRecord>();
     for (const capabilityRevisionId of new Set(capabilityRevisionIds)) {
@@ -1061,6 +1098,10 @@ export function createCapabilityLifecycleStore(
     outcomeCounts,
     updateDefinition,
     recordOutcomes,
+    recordLoads,
+    loadCounts,
+    listTurnLoads,
+    listTurnOutcomes,
     trackRecords,
     listOutcomes,
     create,
@@ -1092,6 +1133,15 @@ export function createCapabilityLifecycleStore(
     decideGate,
     settleGate,
   });
+}
+export function insertCapabilityLoads(
+  db: WorkspaceDatabase["connection"],
+  loads: Parameters<CapabilityLifecycleStore["recordLoads"]>[0],
+): void {
+  const insert = db.prepare(`INSERT INTO capability_loads(capability_revision_id, turn_id, loaded_at)
+    VALUES (?, ?, ?) ON CONFLICT DO NOTHING`);
+  for (const capabilityRevisionId of loads.capabilityRevisionIds)
+    insert.run(capabilityRevisionId, loads.turnId, loads.loadedAt);
 }
 function readStoredRevision(
   db: WorkspaceDatabase["connection"],

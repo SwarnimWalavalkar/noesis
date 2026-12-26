@@ -9,6 +9,7 @@ import {
   sameCapabilityRevisionRef,
   sha256,
 } from "@noesis/domain";
+import { insertCapabilityLoads } from "./capability-lifecycle.ts";
 import { parseJson, requiredString, type WorkspaceDatabase } from "./database.ts";
 import type { ProtectedTurnPlanStore } from "./types.ts";
 import { capabilityBindingAdmissionConflictError } from "./types.ts";
@@ -122,6 +123,13 @@ export function createProtectedTurnPlanStore(
           turn_id, session_id, plan_id, status, outcome_id, admitted_at, settled_at
         ) VALUES (?, ?, ?, 'running', NULL, ?, NULL)`,
       ).run(plan.turnId, plan.sessionId, plan.planId, plan.createdAt);
+      insertCapabilityLoads(db, {
+        turnId: plan.turnId,
+        capabilityRevisionIds: plan.selectedCapabilities
+          .filter(({ delivery }) => delivery === "prompt")
+          .map(({ revision }) => revision.capabilityRevisionId),
+        loadedAt: plan.createdAt,
+      });
       db.prepare("UPDATE sessions SET status = 'running', updated_at = ? WHERE session_id = ?").run(
         plan.createdAt,
         plan.sessionId,
