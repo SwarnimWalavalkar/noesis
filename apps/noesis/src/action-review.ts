@@ -4,6 +4,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import type { AgentMessage } from "@noesis/agent-types";
 import { createConditionalObject, isJsonObject, type JsonObject } from "@noesis/domain";
 import type { ActionApprovalRequest, RequestOrigin } from "@noesis/protocol";
+import { CREDENTIAL_FILES, openCredentialFile } from "@noesis/credentials";
 import { createRedactor, type ClientRequestStore } from "@noesis/runtime";
 import {
   type ToolAction,
@@ -137,24 +138,15 @@ function cutMiddle(text: string, limit: number): string {
   return `${text.slice(0, head)}[${String(text.length - limit)} characters left out]${text.slice(-tail)}`;
 }
 
-/** Files of the home that hold credentials. */
-const CREDENTIAL_FILES = [
-  "auth.json",
-  "mcp-auth.json",
-  "mcp-secrets.json",
-  "server-token.json",
-  "server-tokens.json",
-  "secrets.json",
-];
-/** Shorter values in those files are names and states. Replacing them would garble ordinary text. */
+/** Shorter values in the credential files are names and states. Replacing them would garble ordinary text. */
 const MIN_SECRET_CHARACTERS = 16;
 
-/** Takes every stored credential of the home out of a text. */
+/** Takes every stored credential of the home out of a text. The stores open the sealed files. */
 export function createCredentialRedaction(home: string): (text: string) => Promise<string> {
   return async (text) => {
     const redactor = createRedactor();
     for (const file of CREDENTIAL_FILES) {
-      const content = await readFile(join(home, file), "utf8").catch(() => "null");
+      const content = (await openCredentialFile(join(home, file)).catch(() => undefined)) ?? "null";
       // BOUNDARY: A reviver sees every value, whatever the file's own format is.
       JSON.parse(content, (_key, value: unknown) => {
         if (typeof value === "string" && value.length >= MIN_SECRET_CHARACTERS && !URL.canParse(value))

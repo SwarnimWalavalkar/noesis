@@ -3,7 +3,7 @@ import { constants } from "node:fs";
 import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { z } from "zod";
-import { withMcpFileLock } from "./file-lock.ts";
+import { withFileLock } from "@noesis/credentials";
 
 export type McpConfigScope = "global" | "project";
 
@@ -280,7 +280,7 @@ async function serializeConfigMutation<T>(path: string, mutation: () => Promise<
 
 async function mutateMcpConfig(path: string, mutation: (current: McpConfig) => McpConfig): Promise<void> {
   await serializeConfigMutation(path, async () => {
-    await withMcpFileLock(path, async () => {
+    await withFileLock(path, async () => {
       for (let attempt = 0; attempt < MAX_CONFIG_MUTATION_ATTEMPTS; attempt += 1) {
         const snapshot = await readMcpConfigSnapshot(path);
         const next = mutation(snapshot.config);

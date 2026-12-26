@@ -14,8 +14,15 @@ import {
   resolveNoesisConfig,
   updateNoesisConfig,
 } from "@noesis/config";
-import { connectToServer } from "@noesis/client";
-import { hasErrorCode, type NoesisClientPort, type UnattendedState } from "@noesis/protocol";
+import { connectToServer, requestServerSecrets } from "@noesis/client";
+import { homeKey } from "@noesis/credentials";
+import {
+  hasErrorCode,
+  type NoesisClientPort,
+  type ServerSecretsReply,
+  type ServerSecretsRequest,
+  type UnattendedState,
+} from "@noesis/protocol";
 import {
   createPiModelServices,
   createPiSkillLibrary,
@@ -36,6 +43,7 @@ import {
   type TuiServer,
 } from "@noesis/tui";
 import { createBrowserUrlOpener } from "./browser-auth.ts";
+import { protectionOf, unsealCredentialFiles } from "./credential-files.ts";
 import { runFirstLaunchOnboarding, shouldAutoOnboard } from "./onboarding.ts";
 import { createSurfaceAuthCallbacks, promptsFromSurface } from "./prompt-surface.ts";
 import { type Choose, chooseProject, clientAgent, openSession } from "./client-session.ts";
@@ -46,6 +54,7 @@ import { helpFor } from "./help.ts";
 import { findServer, serve, serversAreSupported, serverStatus } from "./serve.ts";
 import { resolveListenAddress, serverUrl } from "./server-address.ts";
 import { runServerCommand, startHomeServer } from "./server-commands.ts";
+import { serverSocketPath } from "./server.ts";
 import { createServerTokens } from "./server-tokens.ts";
 import { prepareNoesisBuiltInSkills } from "./noesis-skill.ts";
 import { readReflectionStatus } from "./reflection.ts";
@@ -485,17 +494,89 @@ async function runTriggers(input: CliInput, notes: ClientNotes): Promise<void> {
     await close();
   }
 }
-/** Runs `noesis secrets`. Only this computer keeps the secrets, and nothing prints one. */
+/**
+ * Runs `noesis secrets`. Only this computer keeps the secrets, and nothing prints one. A running server
+ * holds the key, so what it can do goes through it. Without one this program asks the key's provider.
+ */
 async function runSecrets(input: CliInput): Promise<void> {
-  const secrets = createSecrets(input.home);
-  if (input.subcommand === "list") {
-    const names = await secrets.names();
+  const { home } = input;
+  const secrets = createSecrets(home);
+  const key = homeKey(home);
+  const running = serversAreSupported ? await serverStatus(home) : undefined;
+  if (running && running.version !== NOESIS_VERSION && input.subcommand !== "status")
+    throw new Error(
+      `The running server is Noesis ${running.version} and this is ${NOESIS_VERSION}. Run \`noesis server restart\` first.`,
+    );
+  const viaServer = async (request: ServerSecretsRequest): Promise<ServerSecretsReply | undefined> =>
+    running ? await requestServerSecrets(serverSocketPath(home), request) : undefined;
+  const refuseWhileRunning = (what: string): void => {
+    if (running) throw new Error(`Stop the server first with \`noesis server stop\`, so that ${what}.`);
+  };
+  const ask = async (
+    label: string,
+    read: (given: string) => Promise<void>,
+    cancelled: string,
+  ): Promise<void> =>
+    process.stdin.isTTY
+      ? await runSetupSurface(async (surface) => await read(await surface.secret(label)), {
+          subtitle: "secret",
+          cancelMessage: cancelled,
+          requiresTerminal: "This asks for it. Pipe it in to give it without a terminal.",
+        })
+      : await read(await text(process.stdin));
+
+  if (input.subcommand === "status") {
+    const { sentence, problem } =
+      (await viaServer({ op: "status" }))?.protection ?? protectionOf(await key.status());
+    console.log(problem === undefined ? sentence : `${sentence}\nIt cannot be read now. ${problem}`);
+    if (problem !== undefined) process.exitCode = 1;
+    return;
+  }
+  if (input.subcommand === "key-export") {
+    const exported = (await viaServer({ op: "export" }))?.key ?? (await key.exportKey());
+    console.error(
+      `This is the key of ${home}. Keep it somewhere safe, such as a password manager: with it, a copy of the home can be read on another machine. \`noesis secrets key import\` takes it there.`,
+    );
+    console.log(exported);
+    return;
+  }
+  if (input.subcommand === "key-import") {
+    refuseWhileRunning("no server holds the old key while it changes");
+    await ask(
+      "The key, as `noesis secrets key export` printed it",
+      async (given) => {
+        await key.importKey(given);
+      },
+      "Cancelled; the key was not changed.",
+    );
+    console.log(`Imported the key. ${(await key.status()).sentence}`);
+    return;
+  }
+  if (input.subcommand === "unseal") {
+    refuseWhileRunning("it does not seal the files again while they are written");
+    const lines = await unsealCredentialFiles(home);
     console.log(
-      names.length === 0
-        ? `No secrets are kept in ${join(input.home, SECRETS_FILE)}. \`noesis secrets set NAME\` keeps one.`
-        : names
-            .map((name) =>
-              isOverridden(name) ? `${name}  (${secretVariable(name)} of the environment replaces it)` : name,
+      [
+        ...(lines.length === 0 ? ["No credential file of this home was sealed."] : lines),
+        "An older Noesis can read them now. This version seals them again when it next writes one, and at the next server start.",
+      ].join("\n"),
+    );
+    return;
+  }
+  if (input.subcommand === "list") {
+    const listed =
+      (await viaServer({ op: "list" }))?.secrets ??
+      (await secrets.names()).map((name) =>
+        createConditionalObject({ name })
+          .addOptional(isOverridden(name) ? { overriddenBy: secretVariable(name) } : undefined)
+          .finish(),
+      );
+    console.log(
+      listed.length === 0
+        ? `No secrets are kept in ${join(home, SECRETS_FILE)}. \`noesis secrets set NAME\` keeps one.`
+        : listed
+            .map(({ name, overriddenBy }) =>
+              overriddenBy === undefined ? name : `${name}  (${overriddenBy} of the environment replaces it)`,
             )
             .join("\n"),
     );
@@ -505,22 +586,17 @@ async function runSecrets(input: CliInput): Promise<void> {
   if (!name.success)
     throw new Error(`The name of a secret ${name.error.issues[0]?.message ?? "is not valid"}.`);
   if (input.subcommand === "remove") {
-    await secrets.remove(name.data);
+    if (!(await viaServer({ op: "remove", name: name.data }))) await secrets.remove(name.data);
     console.log(`Forgot the secret ${name.data}.`);
     return;
   }
   const save = async (given: string): Promise<void> => {
     const secret = given.trim();
     if (!secret) throw new Error("The secret is empty.");
-    await secrets.save(name.data, secret);
+    if (!(await viaServer({ op: "set", name: name.data, value: secret })))
+      await secrets.save(name.data, secret);
   };
-  if (process.stdin.isTTY)
-    await runSetupSurface(async (surface) => await save(await surface.secret(`Secret ${name.data}`)), {
-      subtitle: "secret",
-      cancelMessage: "Cancelled; no secret was kept.",
-      requiresTerminal: "This asks for the secret. Pipe it in to set it without a terminal.",
-    });
-  else await save(await text(process.stdin));
+  await ask(`Secret ${name.data}`, save, "Cancelled; no secret was kept.");
   const variable = secretVariable(name.data);
   console.log(
     `Kept the secret ${name.data}. It counts from its next use, unless the server was started with ${variable}.`,

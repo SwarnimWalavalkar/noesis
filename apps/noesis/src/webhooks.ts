@@ -179,10 +179,17 @@ const passes = (
 
 /** What a listener needs from the host. Nothing else of the host can be reached through it. */
 export interface WebhookReceiver {
-  /** A webhook trigger that may run now, with its secret. Undefined for every other name. */
+  /**
+   * A webhook trigger that may run now, with its secret, or with why its secret cannot be read now.
+   * Undefined for every other name.
+   */
   readonly find: (
     trigger: string,
-  ) => Promise<{ readonly settings: WebhookSettings; readonly secret: string } | undefined>;
+  ) => Promise<
+    | { readonly settings: WebhookSettings; readonly secret: string }
+    | { readonly settings: WebhookSettings; readonly unreadable: string }
+    | undefined
+  >;
   /** Stores a delivery for a turn to take later, or says why not. It makes no model call. */
   readonly receive: (delivery: WebhookDelivery) => Promise<"accepted" | "repeated" | "paused" | "full">;
   /** Counts a request that was not taken. It is told nothing of the request but the reason. */
@@ -228,19 +235,22 @@ interface Answer {
   readonly text: string;
 }
 const NOT_FOUND: Answer = { status: 404, text: "Not found" };
+const UNREADABLE: Answer = { status: 503, text: "This server cannot read its secrets now. Try again later." };
 
 async function answer(hooks: WebhookReceiver, incoming: IncomingMessage): Promise<Answer> {
   const name = incoming.method === "POST" ? ROUTE.exec(incoming.url ?? "")?.[1] : undefined;
   const hook = name === undefined ? undefined : await hooks.find(name);
   if (name === undefined || !hook) return NOT_FOUND;
   const { headers } = incoming;
-  const { settings, secret } = hook;
-  const body = await readBody(incoming);
   /** The count is for the user. One that cannot be stored changes nothing for the sender. */
   const refuse = async (reason: WebhookRefusal, refusal: Answer): Promise<Answer> => {
     await hooks.refused(name, reason).catch(() => undefined);
     return refusal;
   };
+  // Nothing can be verified, so nothing is read. A sender that tries again later may get through.
+  if ("unreadable" in hook) return await refuse("secrets", UNREADABLE);
+  const { settings, secret } = hook;
+  const body = await readBody(incoming);
   if (!body) return await refuse("size", { status: 413, text: "Too large" });
   const refusal = refusalOf(settings.scheme, { headers, body }, secret, new Date());
   if (refusal) return await refuse(refusal, { status: 401, text: "Unauthorized" });

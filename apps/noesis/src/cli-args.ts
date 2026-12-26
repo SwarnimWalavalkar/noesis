@@ -102,7 +102,7 @@ const SHORT_OPTIONS = new Map([
   ["-n", "--count"],
 ]);
 const SKILL_COMMANDS = new Set(["list", "install", "update", "remove"]);
-const SECRET_COMMANDS = new Set(["set", "list", "remove"]);
+const SECRET_COMMANDS = new Set(["set", "list", "remove", "status", "unseal", "key"]);
 // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
 const AGENT_OPTIONS = ["--provider", "--model", "--thinking-level"] as const;
 // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
@@ -277,8 +277,18 @@ export function parseArgs(argv: readonly string[]): CliInput {
     const [action = "list", name] = operands;
     subcommand = action;
     if (!SECRET_COMMANDS.has(action))
-      throw new Error("Unknown secrets command. Use secrets list, secrets set NAME, or secrets remove NAME.");
-    if (action === "list") {
+      throw new Error(
+        "Unknown secrets command. Use secrets list, set NAME, remove NAME, status, key export, key import, or unseal.",
+      );
+    if (action === "key") {
+      if (name !== "export" && name !== "import")
+        throw new Error("Use secrets key export or secrets key import.");
+      if (operands[2])
+        throw new Error(
+          `secrets key ${name} takes no argument. Import reads the key from standard input or asks for it.`,
+        );
+      subcommand = `key-${name}`;
+    } else if (action === "list" || action === "status" || action === "unseal") {
       if (name !== undefined) throw new Error(`Unexpected secrets argument ${name}`);
     } else {
       secretName = name;

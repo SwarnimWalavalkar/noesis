@@ -18,6 +18,8 @@ import {
   type NoesisClientPort,
   PROTOCOL_VERSION,
   type ProtocolHandshake,
+  type ServerSecretsReply,
+  type ServerSecretsRequest,
   type ServerStatus,
   type SessionFrame,
   type SubAgentFrame,
@@ -132,6 +134,33 @@ const askServer = async (
 /** What runs on this socket, whatever protocol version it speaks. Undefined when nothing does. */
 export const readServerStatus = async (socketPath: string): Promise<ServerStatus | undefined> =>
   await askServer(socketPath, "GET", "server");
+
+/** A keychain that asks for its password may take the server this long to answer. */
+const SECRETS_TIMEOUT_MS = 30_000;
+
+/**
+ * Asks the server on this socket to read or keep a named secret, with the key it holds. Undefined when
+ * no server answers there.
+ */
+export async function requestServerSecrets(
+  socketPath: string,
+  request: ServerSecretsRequest,
+): Promise<ServerSecretsReply | undefined> {
+  if (!listens(socketPath)) return undefined;
+  try {
+    const response = await createSend(socketPath)(
+      "POST",
+      "server/secrets",
+      AbortSignal.timeout(SECRETS_TIMEOUT_MS),
+      JSON.stringify(request),
+      { "content-type": "application/json" },
+    );
+    return await readReply<ServerSecretsReply>(response);
+  } catch (cause) {
+    if (nobodyListens(cause)) return undefined;
+    throw cause;
+  }
+}
 
 /** Asks the server on this socket to stop. It is gone once the returned process has ended. */
 export const requestServerStop = async (socketPath: string): Promise<ServerStatus | undefined> =>

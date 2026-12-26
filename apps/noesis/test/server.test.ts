@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { text } from "node:stream/consumers";
 import { pathToFileURL } from "node:url";
 import { connectToServer } from "@noesis/client";
+import { createHomeKey, createSecureCredentialStore } from "@noesis/credentials";
 import { resolveNoesisConfig } from "@noesis/config";
 import {
   createConditionalObject,
@@ -1384,7 +1385,11 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
     await until(() => expect(prompts).toHaveLength(7));
     expect(prompts[6]?.lastUserText).toContain("github-issues.json");
 
-    const stored = [await readFile(workspace.paths.database), Buffer.from(logged.join("\n"))];
+    const stored = [
+      await readFile(workspace.paths.database),
+      Buffer.from(logged.join("\n")),
+      await readFile(join(home, "secrets.json")),
+    ];
     stored.push(await readFile(`${workspace.paths.database}-wal`).catch(() => Buffer.alloc(0)));
     expect(stored[0]?.includes("trigger:pr@d-1")).toBe(true);
     for (const secret of ["github-secret-value", "slack-secret-value", "standard-secret-value"])
@@ -1484,7 +1489,7 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
     expect(JSON.parse(reviewerSaw("tool_descriptions")?.split("\n")[0] ?? "null")).toMatchObject({
       tool: "secrets.request",
       from: "noesis",
-      description: expect.stringContaining("the agent never receives it"),
+      description: expect.stringContaining("this tool never gives it to the agent"),
     });
     // The server takes the trigger's deliveries from now on, without a restart.
     expect(await deliver()).toBe("accepted");
@@ -1503,7 +1508,32 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
     expect(JSON.stringify(refused)).toContain("noesis secrets set gh");
     expect(forms).toHaveLength(1);
 
-    const stored = [await readFile(workspace.paths.database), Buffer.from(logged.join("\n"))];
+    // A store that cannot be read, here one sealed with the key of another home: the sender is told to
+    // try again later, the refusal is counted, and the trigger says why.
+    const elsewhere = await mkdtemp(join(tmpdir(), "noesis-other-home-"));
+    const otherKey = createHomeKey(elsewhere, {
+      environment: () => ({ NOESIS_SECRETS_KEY: Buffer.alloc(32, 9).toString("base64") }),
+    });
+    await createSecureCredentialStore(
+      join(elsewhere, "secrets.json"),
+      z.record(z.string(), z.string()),
+      otherKey,
+    ).write("gh", value);
+    const sealedForOthers = await readFile(join(elsewhere, "secrets.json"));
+    await writeFile(join(home, "secrets.json"), sealedForOthers);
+    expect(await deliver()).toBe("This server cannot read its secrets now. Try again later.");
+    const pr = (await port.listTriggers()).find(({ name }) => name === "pr");
+    expect(pr).toMatchObject({
+      refused: { reason: "secrets", count: 1 },
+      error: expect.stringContaining("sealed with another key"),
+    });
+    expect(await readFile(join(home, "secrets.json"))).toEqual(sealedForOthers);
+
+    const stored = [
+      await readFile(workspace.paths.database),
+      Buffer.from(logged.join("\n")),
+      await readFile(join(home, "secrets.json")),
+    ];
     stored.push(await readFile(`${workspace.paths.database}-wal`).catch(() => Buffer.alloc(0)));
     expect(stored.some((bytes) => bytes.includes(value))).toBe(false);
   }, 60_000);

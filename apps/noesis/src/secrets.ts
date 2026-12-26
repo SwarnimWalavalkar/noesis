@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { createConditionalObject, JsonValueSchema } from "@noesis/domain";
-import { createSecureCredentialStore } from "@noesis/mcp";
+import { createSecureCredentialStore } from "@noesis/credentials";
 import type { FormElicitationRequest, RequestOrigin } from "@noesis/protocol";
 import type { FormElicitationOutcome } from "@noesis/runtime";
 import { defineTool, type ToolDefinition } from "@noesis/tools";
@@ -24,7 +24,7 @@ export const secretVariable = (name: string): string =>
 export const isOverridden = (name: string): boolean => Boolean(process.env[secretVariable(name)]?.trim());
 
 /**
- * The named secrets of a home, kept by name in one owner-only file. A webhook trigger reads its signing
+ * The named secrets of a home, kept by name in one sealed file. A webhook trigger reads its signing
  * secret here. Another use reads it the same way, with `read(name)`.
  */
 export function createSecrets(home: string) {
@@ -37,6 +37,8 @@ export function createSecrets(home: string) {
     names: store.keys,
     save: async (name: string, secret: string): Promise<void> => await store.write(name, secret),
     remove: async (name: string): Promise<void> => await store.delete(name),
+    seal: store.seal,
+    unseal: store.unseal,
   });
 }
 
@@ -128,7 +130,7 @@ export function createSecretTools(port: SecretToolPort): readonly ToolDefinition
       name: "secrets.request",
       label: "Ask the user for a secret",
       description:
-        "Let the user type a secret into a masked input at their own terminal; the value goes straight into Noesis's protected store under `name`, and the agent never receives it. `reason` is one short line in your words about why it is needed, and the user sees it marked as yours. A webhook trigger file's `secret` setting names one of these secrets. Call it when a secret that something uses is not set; `secrets.list` says which are. The result says only whether the secret was saved or the user cancelled, what uses the name, and `overriddenBy` when the server's environment replaces it. It fails at once in a turn that nobody at a client started, in a subagent, or when no client can show the input; then tell the user to run `noesis secrets set NAME` on the computer that runs Noesis. Never ask for a secret in the conversation.",
+        "Let the user type a secret into a masked input at their own terminal; the value goes straight into Noesis's encrypted store under `name`, and this tool never gives it to the agent. `reason` is one short line in your words about why it is needed, and the user sees it marked as yours. A webhook trigger file's `secret` setting names one of these secrets. Call it when a secret that something uses is not set; `secrets.list` says which are. The result says only whether the secret was saved or the user cancelled, what uses the name, and `overriddenBy` when the server's environment replaces it. It fails at once in a turn that nobody at a client started, in a subagent, or when no client can show the input; then tell the user to run `noesis secrets set NAME` on the computer that runs Noesis. Never ask for a secret in the conversation.",
       inputSchema: z.strictObject({
         name: SecretNameSchema,
         reason: z
@@ -155,7 +157,7 @@ export function createSecretTools(port: SecretToolPort): readonly ToolDefinition
             ? "Nothing uses this name yet."
             : `The trigger ${usedBy.length === 1 ? "file" : "files"} ${usedBy.map((trigger) => `${trigger}.md`).join(", ")} ${usedBy.length === 1 ? "uses" : "use"} it.`,
           ...(replaces ? ["It already has a value. What you enter replaces it."] : []),
-          `It is kept in ${join(port.home, SECRETS_FILE)} on this computer, readable only by you, as ${command(name)} keeps it. The agent never sees it.`,
+          `It is kept encrypted on this computer, in ${join(port.home, SECRETS_FILE)}, as ${command(name)} keeps it. The agent does not receive it from this input.`,
           ...(overridden
             ? [`The server was started with ${variable}, and uses that instead of what you enter here.`]
             : []),

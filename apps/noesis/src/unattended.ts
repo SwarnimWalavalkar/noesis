@@ -524,14 +524,20 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
   /** One that cannot be read counts as none. Only who looks at the triggers learns why. */
   const readSecret = async (
     name: string,
-  ): Promise<{ readonly secret: string } | { readonly error: string }> => {
+  ): Promise<{ readonly secret: string } | { readonly error: string; readonly unreadable: boolean }> => {
     try {
       const secret = await options.secret(name);
       return secret === undefined
-        ? { error: `Its secret is not set. \`noesis secrets set ${name}${homeOption}\` asks for it.` }
+        ? {
+            error: `Its secret is not set. \`noesis secrets set ${name}${homeOption}\` asks for it.`,
+            unreadable: false,
+          }
         : { secret };
     } catch (cause) {
-      return { error: `Its secret cannot be read. ${cause instanceof Error ? cause.message : ""}`.trim() };
+      return {
+        error: `Its secret cannot be read. ${cause instanceof Error ? cause.message : ""}`.trim(),
+        unreadable: true,
+      };
     }
   };
 
@@ -815,7 +821,9 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
         return undefined;
       const { settings } = trigger;
       const read = await readSecret(settings.secret);
-      return "secret" in read ? { settings, secret: read.secret } : undefined;
+      if ("secret" in read) return { settings, secret: read.secret };
+      // The sender should try again later, and the user learns why from the trigger's error.
+      return read.unreadable ? { settings, unreadable: read.error } : undefined;
     },
     receive: async (delivery) => {
       if (closed) throw new Error("Noesis is stopping.");

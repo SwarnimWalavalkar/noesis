@@ -57,8 +57,11 @@ export function describeServer(
       `for ${durationInWords(now - Date.parse(since))}`,
     ].join(", "),
   );
+  const { secrets } = status;
   return [
     `Noesis ${version} is serving ${home}`,
+    // A key that cannot be read stops every model call and webhook, so it comes before everything else.
+    ...(secrets?.problem === undefined ? [] : [line("Secrets", `cannot be read. ${secrets.problem}`)]),
     line("Process", `${String(pid)}, up ${up}, since ${localTime(startedAt)}`),
     ...(installed === undefined
       ? []
@@ -73,6 +76,7 @@ export function describeServer(
     ...(state ? [line("Socket", state.process.socket)] : []),
     line("Other devices", url ?? "off"),
     line("Webhooks", webhooksUrl === undefined ? "off" : `${webhooksUrl}/hooks/NAME`),
+    ...(secrets === undefined || secrets.problem !== undefined ? [] : [line("Secrets", secrets.sentence)]),
     ...(state
       ? [
           line("Clients", `${String(state.clients)} attached`),

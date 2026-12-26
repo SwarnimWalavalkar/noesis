@@ -56,7 +56,7 @@ export interface TriggerSummary {
   /** The last request to its webhook that was not taken, and how many there were for that reason. */
   readonly refused?: {
     readonly at: string;
-    readonly reason: "signature" | "timestamp" | "id" | "size";
+    readonly reason: "signature" | "timestamp" | "id" | "size" | "secrets";
     readonly count: number;
   };
 }

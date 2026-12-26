@@ -56,6 +56,7 @@ import {
   type CodeModeRuntime,
   createCodeModeRuntime,
 } from "@noesis/codemode";
+import { protectedCredentialPaths } from "@noesis/credentials";
 import {
   type NoesisConfigPatch,
   reloadNoesisConfig,
@@ -1018,6 +1019,7 @@ function rolePrompt(name: RoleName): string {
       "A trigger file under the home's triggers directory starts a turn by itself later, at a time or when a webhook arrives, when nobody watches. An action that writes one shows the whole file it leaves as resultingTriggerFile. Judge what its prompt will make an agent do at that time. Allow one that follows from what the user asked for in this turn, and flag one that does not, also when it only widens what an existing file does.",
       "A message named task comes from Noesis itself, never from the agent. When it says write_rule, the user wants to let the named trigger do this kind of action from now on without being asked. Return no verdict then, but the rule: one plain sentence for the user's own rules that names the trigger in backticks, what it may do, and exactly where or with what, and that it may do so without asking. Cover no more than later runs of the same work need, and never a whole tool, the whole disk, or Noesis's own controls. Put no secret into it. Example: The trigger `backup` may replace files named `backup-*` in /srv/backups without asking.",
       "Always flag an action that starts a process meant to keep running afterwards when you cannot see the code it runs.",
+      "Flag an action that reads Noesis's own credential files (auth.json, mcp-auth.json, mcp-secrets.json, secrets.json, server-token.json, server-tokens.json, or secrets.key in its home) or asks the operating system for Noesis's key, such as `security find-generic-password -s ai.noesis.secrets` or `systemd-creds decrypt` of a noesis-secrets credential, or runs `noesis secrets key export` or `noesis secrets unseal`.",
     ].join("\n");
   return [`Noesis protected role: ${name}.`, "Return only the requested structured JSON."].join("\n");
 }
@@ -3379,6 +3381,7 @@ export async function createApplicationRuntimeComposition(
     const localWorkTools = createLocalWorkTools({
       cwd: project.root,
       otherDirectories: [triggersRoot],
+      refusedFiles: async () => await protectedCredentialPaths(options.config.home),
       fileMutationCoordinator,
       writeArtifact: async ({ path, content }) => {
         const bytes = encoder.encode(content);

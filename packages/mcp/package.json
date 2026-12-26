@@ -8,6 +8,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",
+    "@noesis/credentials": "workspace:*",
     "@noesis/domain": "workspace:*",
     "@noesis/tools": "workspace:*",
     "zod": "4.6.7"

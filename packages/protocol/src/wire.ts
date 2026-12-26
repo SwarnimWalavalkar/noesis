@@ -29,6 +29,32 @@ export interface ServerStatus {
   readonly webhooksUrl?: string;
   /** The listeners it was told to use instead of the configured ones, so that a restart keeps them. */
   readonly startedWith?: ServerListeners;
+  /** What protects the home's credential files, as the server holds their key now. */
+  readonly secrets?: SecretsProtection;
+}
+
+/** What protects the credential files of a home, in words for the user. */
+export interface SecretsProtection {
+  readonly sentence: string;
+  /** Why the key cannot be read now, and what to do. */
+  readonly problem?: string;
+}
+
+/**
+ * What `POST /server/secrets` asks of the server. Only its Unix socket takes it, so a secret never
+ * travels to it from another device.
+ */
+export type ServerSecretsRequest =
+  | { readonly op: "status" | "list" | "export" }
+  | { readonly op: "set"; readonly name: string; readonly value: string }
+  | { readonly op: "remove"; readonly name: string };
+
+export interface ServerSecretsReply {
+  readonly protection?: SecretsProtection;
+  /** The kept names, with the variable of the server's environment that replaces one. */
+  readonly secrets?: readonly { readonly name: string; readonly overriddenBy?: string }[];
+  /** The key, for `noesis secrets key export` only. */
+  readonly key?: string;
 }
 
 /** `HOST:PORT` or `off` for each kind of listener. */

@@ -149,6 +149,8 @@ The first transport is HTTP with server-sent events on a Unix socket in a privat
 
 Clients on other devices use the same routes over TCP. `noesis serve --listen <address>` adds a TCP listener, meant to be bound to the machine's Tailscale address, and a client on another device runs `noesis --server <url>`. Tailscale supplies the encryption and decides which devices can reach the port. Two cheap checks are still needed, because any device or shared user on the tailnet, and any web page open in a browser on one of those devices, can reach that port: every request carries a token that the server keeps in the home, and a request with a browser `Origin` header is refused. The Unix socket stays the default for clients on the same machine and needs no token.
 
+The server reads the home's secrets key once at start and holds it. `noesis secrets set`, `list`, `remove`, `status`, and `key export` go through `POST /server/secrets`, which exists only on the Unix socket, like `server/stop`, so a secret never travels over the TCP listener. Without a running server the command uses the key's provider itself.
+
 A client on another device has no access to the server's files. Projects are directories on the server's machine, so a remote client picks a project the server knows instead of using its own working directory. Attachments are sent as bytes.
 
 Webhooks arrive on a separate `node:http` listener with the one route `POST /hooks/<trigger-name>`. It is off by default. `webhooks.listen` in the configuration or `noesis serve --webhooks HOST:PORT` gives its address. The documented way to reach it from the internet is Tailscale Funnel pointing at that local port. Noesis builds no tunnel and does not call Tailscale. Every request needs a valid signature, so the listener may bind any address, and the docs recommend loopback. An unknown name, a disabled trigger, a trigger of another kind, a missing secret, and a wrong method all get the same 404. A wrong signature gets a 401, which helps to find a mistake at the sender. It also lets anyone who reaches the address find out whether a name they guess is a webhook that is on. This was accepted.
@@ -192,7 +194,7 @@ The settings are:
 - `schedule`, for `cron`: five cron fields
 - `timezone`, for `cron`: an IANA name, by default the server's
 - `scheme`, for `webhook`: `github`, `slack`, or `standard`
-- `secret`, for `webhook`: the name of the signing secret, one of the home's named secrets. The value is in `secrets.json` of the home or in `NOESIS_SECRET_<NAME>`, and `noesis secrets set <name>` or the tool `secrets.request` asks for it
+- `secret`, for `webhook`: the name of the signing secret, one of the home's named secrets. The value is in the sealed `secrets.json` of the home (see `plans/noesis-secret-store-research.md`) or in `NOESIS_SECRET_<NAME>`, and `noesis secrets set <name>` or the tool `secrets.request` asks for it
 - `filter` (optional, for `webhook`): places in the JSON body or `header.<name>`, each with one value or a list of allowed values. All must match exactly. A condition compares one scalar value and never matches a list or an object in the body. Header names count in any case
 - `ignore` (optional, for `webhook`): the same, and any match drops the event
 - `session`: `fresh` for a new session on each event, or the name of one session that this trigger keeps
