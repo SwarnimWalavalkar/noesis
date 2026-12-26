@@ -599,7 +599,7 @@ describe("learning audit overlay", () => {
     await vi.waitFor(() => expect(harness.output(160)).toContain("Reflection failed"));
     expect(harness.output(160)).toContain("× failed");
   });
-  test("explains an empty noteworthy view when only routine reflections exist", async () => {
+  test("opens on everything when nothing was learned yet, and shows the last report whole", async () => {
     const quiet: LearningAuditSnapshot = Object.freeze({
       ...snapshot,
       primitives: Object.freeze([
@@ -614,7 +614,19 @@ describe("learning audit overlay", () => {
       ]),
     });
     const component = createLearningAuditOverlay({
-      runtime: { inspectLearningAudit: async () => quiet, manageCapability: unexpectedManagement },
+      runtime: {
+        inspectLearningAudit: async () => quiet,
+        manageCapability: unexpectedManagement,
+        listTriggerRuns: async () => [
+          {
+            runId: 1,
+            at: "2026-03-02T04:00:00.000Z",
+            startedBy: "schedule",
+            state: "completed",
+            text: "Changed: nothing.\nLeft alone: one slow build, seen only once.",
+          },
+        ],
+      },
       sessionId: "session-1",
       colorEnabled: false,
       height: () => 32,
@@ -622,8 +634,13 @@ describe("learning audit overlay", () => {
       close: () => undefined,
       now: () => NOW,
     });
-    await vi.waitFor(() => expect(component.render(110).join("\n")).toContain("No Capabilities yet"));
+    await vi.waitFor(() => expect(component.render(110).join("\n")).toContain("No lasting change"));
+    component.handleInput?.("a");
     expect(component.render(110).join("\n")).toContain("Most reflections change nothing.");
+    component.handleInput?.("l");
+    await vi.waitFor(() =>
+      expect(component.render(110).join("\n")).toContain("Left alone: one slow build, seen only once."),
+    );
   });
   test("manages the live Capability binding from the detail pane", async () => {
     const capability = record({

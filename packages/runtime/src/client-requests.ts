@@ -76,6 +76,8 @@ export interface ClientRequestStore extends ClientRequestPort {
       origin: RequestOrigin,
     ) => Promise<ActionApprovalOutcome | undefined>;
   };
+  /** How many clients follow the requests, which every terminal does for as long as it is open. */
+  readonly clientCount: () => number;
   /** Settles the exact URL request named by a completion notification from its source. */
   readonly completeUrl: (source: string, elicitationId: string) => boolean;
   /**
@@ -371,6 +373,7 @@ export function createClientRequestStore(
     answerRequest: async (requestId: string, response: RequestAnswer, clientId?: string) =>
       Object.freeze(answer(requestId, response, clientId)),
     claimSignIn,
+    clientCount: () => followers.size,
     completeUrl(source: string, elicitationId: string) {
       const match = list().find(
         (request) =>

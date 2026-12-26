@@ -137,9 +137,12 @@ export type SignInPromptResult =
  */
 export type OpenUrlResult = { readonly action: "accept" };
 
-/** The agent is told the reason of a denial. */
+/**
+ * The agent is told the reason of a denial. `keepRule` also adds the sentence that
+ * `proposeReviewRule` gave for this request to the user's review rules.
+ */
 export type ActionApprovalResult =
-  | { readonly action: "approve" }
+  | { readonly action: "approve"; readonly keepRule?: true }
   | { readonly action: "deny"; readonly reason?: string };
 
 /** The session a request came up in, and its turn. A subagent's request has those of its user. */
@@ -149,6 +152,14 @@ export interface RequestOrigin {
 }
 
 /**
+ * One sentence that lets a trigger do this kind of action without asking. The reviewer's model wrote it
+ * for a person to read, and nothing is kept until they approve with `keepRule`.
+ */
+export type ReviewRuleProposal =
+  | { readonly status: "proposed"; readonly rule: string }
+  | { readonly status: "unavailable"; readonly message: string };
+
+/**
  * A question a person has to answer. Every kind shares the identity, the time, and the origin, which
  * is missing when no one session raised it; `kind` names the rest, so a new kind adds a member here
  * and to `RequestAnswer` and changes nothing else.
@@ -156,6 +167,9 @@ export interface RequestOrigin {
 export type ClientRequest = {
   readonly requestId: string;
   readonly createdAt: string;
+  /** What to call its session, and the trigger whose work it is, if it is one's. */
+  readonly sessionTitle?: string;
+  readonly trigger?: string;
 } & Partial<RequestOrigin> &
   ClientRequestQuestion;
 

@@ -1,4 +1,4 @@
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
 import {
   type ComposerAttachment,
@@ -7,6 +7,7 @@ import {
   type JsonValue,
   JsonValueSchema,
 } from "@noesis/domain";
+import type { WebhookRefusal } from "@noesis/workspace";
 import { z } from "zod";
 import { authority, type ClientServer, startListening } from "./server.ts";
 import type { WebhookConditions, WebhookScheme, WebhookSettings } from "./trigger-files.ts";
@@ -47,41 +48,106 @@ const isRecent = (timestamp: string | undefined, now: Date): timestamp is string
   Math.abs(now.getTime() / 1_000 - Number(timestamp)) <= TOLERANCE_SECONDS;
 
 /**
- * Whether who sent a request knows the secret. Each scheme signs the exact bytes of the body:
+ * What each scheme makes of the secret and the exact bytes of the body:
  * https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries
  * https://docs.slack.dev/authentication/verifying-requests-from-slack
  * https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md
  */
+const githubSignature = (secret: string, body: Uint8Array): string =>
+  `sha256=${createHmac("sha256", secret).update(body).digest("hex")}`;
+const slackSignature = (secret: string, timestamp: string, body: Uint8Array): string =>
+  `v0=${createHmac("sha256", secret).update(`v0:${timestamp}:`).update(body).digest("hex")}`;
+/** Undefined for an empty key, because nobody needs to know one to sign with it. */
+const standardSignature = (
+  secret: string,
+  id: string,
+  timestamp: string,
+  body: Uint8Array,
+): string | undefined => {
+  // The prefix only marks what it is. The key is base64 with or without it, as in the reference library.
+  const key = Buffer.from(secret.replace(/^whsec_/u, ""), "base64");
+  return key.length === 0
+    ? undefined
+    : `v1,${createHmac("sha256", key).update(`${id}.${timestamp}.`).update(body).digest("base64")}`;
+};
+
+/** Why who sent a request does not count as who knows the secret. Undefined when they do. */
 const SIGNATURE_CHECKS = {
-  github: ({ headers, body }, secret) => {
-    const expected = `sha256=${createHmac("sha256", secret).update(body).digest("hex")}`;
-    return isSame(header(headers, "x-hub-signature-256") ?? "", expected);
-  },
+  github: ({ headers, body }, secret) =>
+    isSame(header(headers, "x-hub-signature-256") ?? "", githubSignature(secret, body))
+      ? undefined
+      : "signature",
   slack: ({ headers, body }, secret, now) => {
     const timestamp = header(headers, "x-slack-request-timestamp");
-    if (!isRecent(timestamp, now)) return false;
-    const signed = createHmac("sha256", secret).update(`v0:${timestamp}:`).update(body).digest("hex");
-    return isSame(header(headers, "x-slack-signature") ?? "", `v0=${signed}`);
+    if (!isRecent(timestamp, now)) return "timestamp";
+    return isSame(header(headers, "x-slack-signature") ?? "", slackSignature(secret, timestamp, body))
+      ? undefined
+      : "signature";
   },
   standard: ({ headers, body }, secret, now) => {
     const id = header(headers, "webhook-id");
     const timestamp = header(headers, "webhook-timestamp");
-    if (!id || !isRecent(timestamp, now)) return false;
-    // The prefix only marks what it is. The key is base64 with or without it, as in the reference library.
-    const key = Buffer.from(secret.replace(/^whsec_/u, ""), "base64");
-    // Nobody needs to know an empty key to sign with it.
-    if (key.length === 0) return false;
-    const expected = `v1,${createHmac("sha256", key).update(`${id}.${timestamp}.`).update(body).digest("base64")}`;
+    if (!id) return "id";
+    if (!isRecent(timestamp, now)) return "timestamp";
+    const expected = standardSignature(secret, id, timestamp, body);
     // A sender that changes its secret signs with the old and the new one for a while.
-    return (header(headers, "webhook-signature") ?? "").split(" ").some((given) => isSame(given, expected));
+    const given = (header(headers, "webhook-signature") ?? "").split(" ");
+    return expected !== undefined && given.some((signature) => isSame(signature, expected))
+      ? undefined
+      : "signature";
   },
-} satisfies Record<WebhookScheme, (request: SignedRequest, secret: string, now: Date) => boolean>;
-export const isSignedBy = (
+} satisfies Record<
+  WebhookScheme,
+  (request: SignedRequest, secret: string, now: Date) => WebhookRefusal | undefined
+>;
+export const refusalOf = (
   scheme: WebhookScheme,
   request: SignedRequest,
   secret: string,
   now: Date,
-): boolean => SIGNATURE_CHECKS[scheme](request, secret, now);
+): WebhookRefusal | undefined => SIGNATURE_CHECKS[scheme](request, secret, now);
+
+/** Marks a delivery that only asks whether deliveries arrive. It counts once its signature was checked. */
+const TEST_HEADER = "noesis-test";
+const TEST_ANSWER = "test received";
+const TEST_TIMEOUT_MS = 5_000;
+
+/** Sends a signed delivery to a running listener, which checks it and starts nothing with it. */
+export async function sendTestDelivery(
+  listener: string,
+  trigger: string,
+  scheme: WebhookScheme,
+  secret: string,
+): Promise<{ readonly ok: boolean; readonly answer: string }> {
+  const body = Buffer.from("{}");
+  const id = randomUUID();
+  const timestamp = String(Math.floor(Date.now() / 1_000));
+  const signed = {
+    github: { "x-hub-signature-256": githubSignature(secret, body) },
+    slack: {
+      "x-slack-request-timestamp": timestamp,
+      "x-slack-signature": slackSignature(secret, timestamp, body),
+    },
+    standard: {
+      "webhook-id": id,
+      "webhook-timestamp": timestamp,
+      "webhook-signature": standardSignature(secret, id, timestamp, body) ?? "",
+    },
+  }[scheme];
+  try {
+    const response = await fetch(`${listener}${webhookPath(trigger)}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", [TEST_HEADER]: "1", ...signed },
+      body,
+      redirect: "error",
+      signal: AbortSignal.timeout(TEST_TIMEOUT_MS),
+    });
+    const text = await response.text();
+    return { ok: text === TEST_ANSWER, answer: `${String(response.status)} ${text}` };
+  } catch (cause) {
+    return { ok: false, answer: cause instanceof Error ? cause.message : String(cause) };
+  }
+}
 
 /** Walks into a body, through its own fields and the places of its lists only. */
 const fieldAt = (body: JsonValue, path: string): JsonValue | undefined =>
@@ -119,6 +185,8 @@ export interface WebhookReceiver {
   ) => Promise<{ readonly settings: WebhookSettings; readonly secret: string } | undefined>;
   /** Stores a delivery for a turn to take later, or says why not. It makes no model call. */
   readonly receive: (delivery: WebhookDelivery) => Promise<"accepted" | "repeated" | "paused" | "full">;
+  /** Counts a request that was not taken. It is told nothing of the request but the reason. */
+  readonly refused: (trigger: string, reason: WebhookRefusal) => Promise<void>;
 }
 export interface WebhookDelivery {
   readonly trigger: string;
@@ -168,9 +236,15 @@ async function answer(hooks: WebhookReceiver, incoming: IncomingMessage): Promis
   const { headers } = incoming;
   const { settings, secret } = hook;
   const body = await readBody(incoming);
-  if (!body) return { status: 413, text: "Too large" };
-  if (!isSignedBy(settings.scheme, { headers, body }, secret, new Date()))
-    return { status: 401, text: "Unauthorized" };
+  /** The count is for the user. One that cannot be stored changes nothing for the sender. */
+  const refuse = async (reason: WebhookRefusal, refusal: Answer): Promise<Answer> => {
+    await hooks.refused(name, reason).catch(() => undefined);
+    return refusal;
+  };
+  if (!body) return await refuse("size", { status: 413, text: "Too large" });
+  const refusal = refusalOf(settings.scheme, { headers, body }, secret, new Date());
+  if (refusal) return await refuse(refusal, { status: 401, text: "Unauthorized" });
+  if (headers[TEST_HEADER] !== undefined) return { status: 200, text: TEST_ANSWER };
 
   // From here on the sender is known, so it is told what is wrong.
   let content: JsonValue;
@@ -192,7 +266,7 @@ async function answer(hooks: WebhookReceiver, incoming: IncomingMessage): Promis
     standard: header(headers, "webhook-id"),
   }[settings.scheme];
   if (!deliveryId || deliveryId.length > MAX_DELIVERY_ID_CHARACTERS)
-    return { status: 400, text: "The delivery has no usable id." };
+    return await refuse("id", { status: 400, text: "The delivery has no usable id." });
   const result = await hooks.receive({
     trigger: name,
     deliveryId,

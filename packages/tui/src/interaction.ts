@@ -1,5 +1,4 @@
 import {
-  type ActionApprovalRequest,
   type ActionApprovalResult,
   type ClientRequest,
   type ElicitationValue,
@@ -9,6 +8,7 @@ import {
   type NoesisClientPort,
   type ProviderAuthenticationRequest,
   type RequestAnswer,
+  type ReviewRuleProposal,
   type UrlElicitationRequest,
   type UrlElicitationResult,
   validateMultiselectField,
@@ -25,8 +25,9 @@ import {
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import { createConditionalObject } from "@noesis/domain";
-import { createActionApprovalOverlay, requestSession } from "./action-approval.ts";
+import { createActionApprovalOverlay } from "./action-approval.ts";
 import { ANSI, elideText, safeTerminalText, styled } from "./theme.ts";
+import { requestSession } from "./triggers.ts";
 
 const safeInteractionScalar = (text: string): string =>
   safeTerminalText(text).replaceAll("\t", " ").replaceAll("\n", " ");
@@ -64,8 +65,9 @@ export interface TuiInteractionPresenter {
    * this, actions are left for another client.
    */
   readonly presentAction?: (
-    request: ActionApprovalRequest,
-    sessionId: string | undefined,
+    request: WaitingAction,
+    /** Set when a rule can let the trigger behind the action do this again without asking. */
+    proposeRule: (() => Promise<ReviewRuleProposal>) | undefined,
   ) => PresentedInteraction<ActionApprovalResult | undefined>;
   /**
    * The actions that wait, oldest first. They are never shown by themselves, because a key the person
@@ -100,6 +102,7 @@ function presentRequest(
   presenter: TuiInteractionPresenter,
   request: PresentableRequest,
   problem: string | undefined,
+  proposeRule: ((requestId: string) => Promise<ReviewRuleProposal>) | undefined,
 ): PresentedInteraction<RequestAnswer | undefined> {
   const failed = (cause: unknown): RequestAnswer => ({
     kind: "unpresentable",
@@ -116,7 +119,12 @@ function presentRequest(
     }
     if (request.kind === "action") {
       if (!presenter.presentAction) throw new Error("Actions can't be approved here.");
-      const { result, cancel } = presenter.presentAction(request.action, request.sessionId);
+      const { result, cancel } = presenter.presentAction(
+        request,
+        proposeRule && request.trigger !== undefined
+          ? async () => await proposeRule(request.requestId)
+          : undefined,
+      );
       return { result: result.then((value) => value && { kind: "action", result: value }, failed), cancel };
     }
     const { result, cancel } = presenter.presentProviderAuthentication(request.signIn, request.requestId);
@@ -135,6 +143,9 @@ const REMEMBERED_REQUESTS = 500;
 /** Long enough to hear that another client took a sign-in, or how this client's own one ended. */
 const SIGN_IN_RECHECK_MS = 1_000;
 
+export type ClientRequestPort = Pick<NoesisClientPort, "followRequests" | "answerRequest"> &
+  Partial<Pick<NoesisClientPort, "proposeReviewRule">>;
+
 /**
  * Shows the runtime's waiting requests one at a time, oldest first, and sends back the answers.
  * An action that waits for approval is only announced, and opens when the person asks for it.
@@ -145,7 +156,7 @@ const SIGN_IN_RECHECK_MS = 1_000;
  * still holds it. Only an answer the runtime turned down brings it back.
  */
 export function presentClientRequests(
-  port: Pick<NoesisClientPort, "followRequests" | "answerRequest">,
+  port: ClientRequestPort,
   presenter: TuiInteractionPresenter,
 ): () => void {
   const { openUrl } = presenter;
@@ -187,7 +198,7 @@ export function presentClientRequests(
   };
   const show = (request: PresentableRequest): void => {
     const { requestId } = request;
-    const presented = presentRequest(presenter, request, problems.get(requestId));
+    const presented = presentRequest(presenter, request, problems.get(requestId), port.proposeReviewRule);
     const current = { requestId, close: presented.cancel };
     shown = current;
     void presented.result.then(async (response) => {
@@ -633,15 +644,24 @@ export function createTuiInteractionPresenter(options: {
           },
         }),
       ),
-    presentAction: (request: ActionApprovalRequest, sessionId: string | undefined) =>
+    presentAction: (request: WaitingAction, proposeRule: (() => Promise<ReviewRuleProposal>) | undefined) =>
       present<ActionApprovalResult | undefined>((settle) =>
-        createActionApprovalOverlay(request, {
-          session: requestSession(sessionId, options.currentSessionId?.()),
-          colorEnabled: options.colorEnabled,
-          height: options.height,
-          requestRender: () => options.tui.requestRender(),
-          settle,
-        }),
+        createActionApprovalOverlay(
+          request.action,
+          createConditionalObject({
+            session: requestSession(request, options.currentSessionId?.()),
+            colorEnabled: options.colorEnabled,
+            height: options.height,
+            requestRender: () => options.tui.requestRender(),
+            settle,
+          })
+            .addOptional(
+              proposeRule && request.trigger !== undefined
+                ? { trigger: { name: request.trigger, proposeRule } }
+                : undefined,
+            )
+            .finish(),
+        ),
       ),
     presentProviderAuthentication: (request: ProviderAuthenticationRequest, requestId: string) => {
       if (!options.authenticateProvider) throw new Error("Provider sign-in isn't available here.");

@@ -16,6 +16,7 @@ export function createTuiSelectionOrchestration(options: {
   readonly currentTrailId: () => string | undefined;
   readonly directory?: string | undefined;
   readonly openUrl?: ((url: string) => Promise<void>) | undefined;
+  readonly editFile?: ((path: string) => Promise<string | undefined>) | undefined;
 }) {
   let disposed = false;
   let routes: readonly ModelRoute[] = [];

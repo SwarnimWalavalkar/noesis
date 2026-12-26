@@ -22,6 +22,16 @@ export interface CliInput {
   readonly webhooks?: string;
   /** The name of the secret that `triggers secret NAME` asks for, or with `--remove` forgets. */
   readonly secretName?: string;
+  /** The trigger of `triggers runs NAME` and `triggers check NAME`. */
+  readonly triggerName?: string;
+  /** `-n`: how many lines of the log, or runs of a trigger. */
+  readonly count?: number;
+  /** `server logs -f` goes on with the log. */
+  readonly follow: boolean;
+  /** Prints data in place of text. */
+  readonly json: boolean;
+  /** `reflect --last` prints what the last pass reported. */
+  readonly last: boolean;
   readonly remove: boolean;
   /** `server token --new` replaces the token. */
   readonly newToken: boolean;
@@ -74,7 +84,23 @@ const COMMANDS = new Set([
 ]);
 const CONFIG_COMMANDS = new Set(["show", "init", "set"]);
 const AUTH_COMMANDS = new Set(["status", "login", "logout"]);
-const SERVER_COMMANDS = new Set(["status", "stop", "token", "login"]);
+/** Those that only the computer of the server itself can run. */
+const LOCAL_SERVER_COMMANDS = new Set([
+  "start",
+  "stop",
+  "restart",
+  "logs",
+  "install",
+  "uninstall",
+  "invite",
+  "token",
+]);
+const SERVER_COMMANDS = new Set([...LOCAL_SERVER_COMMANDS, "status", "login"]);
+/** Short options, and the long ones they stand for where those are valid. */
+const SHORT_OPTIONS = new Map([
+  ["-f", "--follow"],
+  ["-n", "--count"],
+]);
 const SKILL_COMMANDS = new Set(["list", "install", "update", "remove"]);
 // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
 const AGENT_OPTIONS = ["--provider", "--model", "--thinking-level"] as const;
@@ -87,6 +113,7 @@ const VALUE_OPTIONS = [
   "--webhooks",
   "--server",
   "--session",
+  "--count",
   ...AGENT_OPTIONS,
 ] as const;
 // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
@@ -100,6 +127,9 @@ const FLAG_OPTIONS = [
   "--new",
   "--remove",
   "--dry-run",
+  "--last",
+  "--follow",
+  "--json",
 ] as const;
 function parseSessionStartup(
   args: readonly string[],
@@ -159,7 +189,11 @@ function parseSince(value: string | undefined): string | undefined {
   return time.toISOString();
 }
 export function parseArgs(argv: readonly string[]): CliInput {
-  const args = argv[0] === "--" ? argv.slice(1) : argv;
+  const given = argv[0] === "--" ? argv.slice(1) : argv;
+  const args =
+    given[0] === "server" || given[0] === "triggers"
+      ? given.map((argument) => SHORT_OPTIONS.get(argument) ?? argument)
+      : given;
   const command = args[0] === undefined || args[0].startsWith("--") ? "tui" : args[0];
   if (!COMMANDS.has(command))
     throw new Error(
@@ -198,6 +232,7 @@ export function parseArgs(argv: readonly string[]): CliInput {
   let skillSource: string | undefined;
   let prompt: string | undefined;
   let secretName: string | undefined;
+  let triggerName: string | undefined;
   let server = optionValues.get("--server");
   if (command === "config") {
     subcommand = operands[0] ?? "show";
@@ -223,10 +258,15 @@ export function parseArgs(argv: readonly string[]): CliInput {
     if (subcommand !== "report") throw new Error("Unknown learning command. Use learning report.");
     if (operands[1]) throw new Error(`Unexpected learning argument ${operands[1]}`);
   } else if (command === "server") {
-    subcommand = operands[0] ?? "status";
-    if (!SERVER_COMMANDS.has(subcommand))
+    // Without one, it prints what there is.
+    subcommand = operands[0];
+    if (subcommand !== undefined && !SERVER_COMMANDS.has(subcommand))
       throw new Error(
-        "Unknown server command. Use server status, server stop, server token, or server login.",
+        "Unknown server command. Use server start, stop, restart, status, logs, install, uninstall, invite, token, or login.",
+      );
+    if (server !== undefined && subcommand !== undefined && LOCAL_SERVER_COMMANDS.has(subcommand))
+      throw new Error(
+        `server ${subcommand} works only for the server of this computer. Run it on the computer that --server names.`,
       );
     if (subcommand === "login") {
       server = operands[1];
@@ -234,17 +274,28 @@ export function parseArgs(argv: readonly string[]): CliInput {
     } else if (operands[1]) throw new Error(`Unexpected server argument ${operands[1]}`);
     if (operands[2]) throw new Error("server login takes only an address. It asks for the token.");
   } else if (command === "triggers" && operands[0] !== undefined) {
-    [subcommand, secretName] = operands;
-    if (subcommand !== "secret")
-      throw new Error("Unknown triggers command. Use triggers or triggers secret.");
-    if (secretName === undefined)
-      throw new Error("triggers secret requires the name that the trigger file gives its secret");
-    if (operands[2]) throw new Error("triggers secret takes only a name. It asks for the secret.");
+    const [action, name] = operands;
+    subcommand = action;
+    if (action === "secret") {
+      secretName = name;
+      if (secretName === undefined)
+        throw new Error("triggers secret requires the name that the trigger file gives its secret");
+      if (operands[2]) throw new Error("triggers secret takes only a name. It asks for the secret.");
+    } else if (action === "runs" || action === "check") {
+      triggerName = name;
+      if (triggerName === undefined) throw new Error(`triggers ${action} requires the name of a trigger`);
+      if (operands[2]) throw new Error(`Unexpected triggers argument ${operands[2]}`);
+    } else
+      throw new Error(
+        "Unknown triggers command. Use triggers, triggers runs, triggers check, or triggers secret.",
+      );
   } else if (command === "run") {
     prompt = operands[0];
     if (operands[1]) throw new Error("run takes one prompt. Put quotes around it.");
-  } else if (operands[0]) {
-    throw new Error(`Unexpected ${command} argument ${operands[0]}`);
+  } else {
+    // `help` takes one subject, which main() reads.
+    const unexpected = operands[command === "help" ? 1 : 0];
+    if (unexpected) throw new Error(`Unexpected ${command} argument ${unexpected}`);
   }
   const allowedOptions = new Set<string>(["--help"]);
   if (command !== "help" && command !== "update") allowedOptions.add("--home");
@@ -255,16 +306,22 @@ export function parseArgs(argv: readonly string[]): CliInput {
   if (command === "config" && subcommand === "set")
     for (const name of ["--listen", "--webhooks"]) allowedOptions.add(name);
   if (command === "triggers" && subcommand === "secret") allowedOptions.add("--remove");
+  if (command === "triggers" && subcommand === "runs")
+    for (const name of ["--count", "--json"]) allowedOptions.add(name);
   if (command === "server" && subcommand === "token") allowedOptions.add("--new");
+  if (command === "server" && subcommand === "status")
+    for (const name of ["--json", "--server"]) allowedOptions.add(name);
+  if (command === "server" && subcommand === "logs")
+    for (const name of ["--count", "--follow"]) allowedOptions.add(name);
   if (command === "tui" || command === "run")
     for (const name of ["--continue", "--trust-workspace", "--server", "--standalone"])
       allowedOptions.add(name);
-  if (["triggers", "reflect", "pause", "resume"].includes(command) && subcommand === undefined)
+  if (["triggers", "reflect", "pause", "resume"].includes(command) && subcommand !== "secret")
     allowedOptions.add("--server");
-  if (command === "reflect") for (const name of ["--dry-run", "--since"]) allowedOptions.add(name);
+  if (command === "reflect") for (const name of ["--dry-run", "--since", "--last"]) allowedOptions.add(name);
   if (command === "tui") allowedOptions.add("--resume");
   if (command === "run") allowedOptions.add("--session");
-  if (command === "serve")
+  if (command === "serve" || (command === "server" && (subcommand === "start" || subcommand === "restart")))
     for (const name of ["--listen", "--allow-any-address", "--webhooks"]) allowedOptions.add(name);
   if (command === "learning") allowedOptions.add("--days");
   if (command === "skills") {
@@ -280,8 +337,10 @@ export function parseArgs(argv: readonly string[]): CliInput {
   const otherFlags = [...flags].filter((name) => name !== "--help" && name !== "--version");
   for (const name of [...optionValues.keys(), ...startupOption, ...otherFlags]) {
     if (!allowedOptions.has(name)) {
+      // Named as it was typed.
+      const short = [...SHORT_OPTIONS].find(([, long]) => long === name)?.[0];
       const scope = subcommand ? `${command} ${subcommand}` : command;
-      throw new Error(`${name} is not valid for ${scope}`);
+      throw new Error(`${short ?? name} is not valid for ${scope}`);
     }
   }
   if (server !== undefined && command !== "server") {
@@ -306,6 +365,12 @@ export function parseArgs(argv: readonly string[]): CliInput {
   const since = parseSince(optionValues.get("--since"));
   if (since !== undefined && !flags.has("--dry-run"))
     throw new Error("--since needs --dry-run. A real pass goes on where the last one ended.");
+  if (flags.has("--last") && flags.has("--dry-run"))
+    throw new Error("--last and --dry-run are mutually exclusive");
+  const countValue = optionValues.get("--count");
+  const count = countValue === undefined ? undefined : Number(countValue);
+  if (count !== undefined && (!Number.isInteger(count) || count < 1))
+    throw new Error("-n must be a whole number, at least 1");
   const provider = optionValues.get("--provider");
   const model = optionValues.get("--model");
   const thinkingLevel = optionValues.get("--thinking-level");
@@ -319,6 +384,8 @@ export function parseArgs(argv: readonly string[]): CliInput {
     .addOptional(skillSource ? { skillSource } : undefined)
     .addOptional(sinceDays === undefined ? undefined : { sinceDays })
     .addOptional(since === undefined ? undefined : { since })
+    .addOptional(count === undefined ? undefined : { count })
+    .addOptional(triggerName === undefined ? undefined : { triggerName })
     .addOptional(
       command === "skills"
         ? {
@@ -338,6 +405,9 @@ export function parseArgs(argv: readonly string[]): CliInput {
       newToken: flags.has("--new"),
       remove: flags.has("--remove"),
       dryRun: flags.has("--dry-run"),
+      last: flags.has("--last"),
+      follow: flags.has("--follow"),
+      json: flags.has("--json"),
       home,
       session,
       overrides: createConditionalObject({} as const)

@@ -96,6 +96,8 @@ Before the agent changes something, runs a command, or reaches the network, a se
 
 Press Ctrl+R to open the oldest one. Nothing you type in the composer can approve it. On its screen, Space reads on, Ctrl+Y approves, Ctrl+N denies and asks for an optional reason that the agent gets, and Escape closes the screen and leaves the action waiting. Approving works only after you have seen every line.
 
+When the action comes from a trigger, the line and the screen name that trigger, and the screen has one more choice. Ctrl+T approves the action and stops the questions about this kind of action from this trigger. The reviewer writes one sentence for it, such as "The trigger `deploys` may restart the staging service without asking." You see the whole sentence first and confirm it with Ctrl+Y. Noesis then adds it to your own rules in `review-rules.md`, where you can change or delete it. Escape goes back without a change. If the reviewer cannot write the sentence, Noesis says so and you can still approve the action once.
+
 You decide what gets flagged. The rules are in `~/.noesis/review-rules.md`, which Noesis creates with its default text before the first review. Edit it in plain language, up to 16,000 characters. Changes apply from the next action. The default rules ask about destruction that is hard to undo, secrets leaving the machine, spending money, messages and posts to other people, changes to the review itself or the server's token, and actions that do not follow from what you asked for.
 
 | Setting                            | What it does                                                                                                                   |
@@ -110,7 +112,7 @@ These actions always wait for you, whatever the reviewer thinks, because code ch
 - a change to the `review` settings with `config.update`
 - an action that is longer than 160,000 characters, or whose review fails, gives no valid answer, or takes longer than 30 seconds
 
-Everything else rests on the reviewer. It is told to flag every other way to change Noesis's own controls, such as editing those files from the shell, `noesis server stop`, or a program that connects to the server's socket. It is a model and can miss one. The agent runs as your user, so nothing on this computer keeps it from your files by force.
+Everything else rests on the reviewer. It is told to flag every other way to change Noesis's own controls, such as editing those files from the shell, `noesis server stop` or `restart`, or a program that connects to the server's socket. It is a model and can miss one. The agent runs as your user, so nothing on this computer keeps it from your files by force.
 
 The reviewer sees your rules, what you asked for, your recent denials in the session with their reasons, the last 10 actions, and the whole action. It never sees what tools returned, files you attached, or input you piped into `noesis run`.
 
@@ -151,6 +153,8 @@ Ask Noesis for it: "every weekday at 9, check my open pull requests". Noesis wri
 source: cron
 schedule: "0 9 * * 1-5"
 timezone: Europe/Berlin
+description: Pull requests with failing checks
+notify: always
 session: fresh
 project: /Users/me/work/app
 enabled: true
@@ -160,32 +164,58 @@ Check my open pull requests with `gh`. Start with the ones whose checks fail, an
 If no check fails, answer exactly [silent].
 ```
 
-| Setting    | What it does                                                                                                            |
-| ---------- | ----------------------------------------------------------------------------------------------------------------------- |
-| `source`   | `cron`, or `webhook` for [work that starts on an event](#run-work-when-a-webhook-arrives).                              |
-| `schedule` | Five cron fields: minute, hour, day of the month, month, day of the week.                                               |
-| `timezone` | An IANA time zone. The default is the one of the computer that runs Noesis.                                             |
-| `session`  | `fresh`, the default, gives every run a new session. Any other name is one session that the runs of this trigger share. |
-| `project`  | The absolute directory the run works in. The default is `<home>/workspace`.                                             |
-| `enabled`  | `false` turns the trigger off and takes back its runs that wait. The default is `true`.                                 |
+| Setting       | What it does                                                                                                                                                                                                                                                                                                                                                         |
+| ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `description` | Optional. One line about what the trigger is for, up to 200 characters. `/triggers` shows it.                                                                                                                                                                                                                                                                        |
+| `notify`      | When a run gives you a notice. `always`, the default, is after every run that has something to say. `failures` is only when a run failed, could not start, or waits for your approval. `never` is no notice about results. An action that waits for your approval is always shown, because the run cannot go on without you. The history keeps every run either way. |
+| `source`      | `cron`, or `webhook` for [work that starts on an event](#run-work-when-a-webhook-arrives).                                                                                                                                                                                                                                                                           |
+| `schedule`    | Five cron fields: minute, hour, day of the month, month, day of the week.                                                                                                                                                                                                                                                                                            |
+| `timezone`    | An IANA time zone. The default is the one of the computer that runs Noesis.                                                                                                                                                                                                                                                                                          |
+| `session`     | `fresh`, the default, gives every run a new session. Any other name is one session that the runs of this trigger share.                                                                                                                                                                                                                                              |
+| `project`     | The absolute directory the run works in. The default is `<home>/workspace`.                                                                                                                                                                                                                                                                                          |
+| `enabled`     | `false` turns the trigger off and takes back its runs that wait. The default is `true`.                                                                                                                                                                                                                                                                              |
 
 The text below is the prompt. A change counts from the next second on. A file with a mistake, such as a setting that is there twice, does not run, and `/triggers` shows what is wrong with it. Files in a project folder are never triggers, so cloning a repository cannot schedule anything.
 
-| Command                          | What it does                                                                                                                                                                                                                    |
-| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `/triggers` or `noesis triggers` | Lists each trigger with its next run or its webhook, its last run and result, and its file. In `/triggers`, Space turns one on or off, `r` runs it now, Enter opens the session of its last run, and `p` pauses or resumes all. |
-| `/pause` or `noesis pause`       | Stops everything triggers started, takes their waiting runs back, and starts nothing more.                                                                                                                                      |
-| `/unpause` or `noesis resume`    | Lets them run again.                                                                                                                                                                                                            |
+| Command                          | What it does                                                                                                                                                                     |
+| -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/triggers` or `noesis triggers` | Lists each trigger with its next run or its webhook, its last run and result, its `notify` setting, and its file. `reflect` is marked as built in.                               |
+| `noesis triggers runs NAME`      | Prints the last 50 runs, newest first, with how each one started and ended, how long it took, and its result. `-n COUNT` prints more or fewer, and `--json` prints them as data. |
+| `noesis triggers check NAME`     | Looks at everything the trigger needs and says how to fix what is missing. For a schedule, it prints the next three due times.                                                   |
+| `/back`                          | Returns to your own conversation from the session of a trigger.                                                                                                                  |
+| `/pause` or `noesis pause`       | Stops everything triggers started, takes their waiting runs back, and starts nothing more.                                                                                       |
+| `/unpause` or `noesis resume`    | Lets them run again.                                                                                                                                                             |
 
-A run is an ordinary turn with the same permissions and the same [review of its actions](#review-the-agents-actions). Nobody has to be there. An action that needs your approval waits for you, and you get a notice at once. When a run has something to say or fails, every open `noesis` shows it until you select the trigger in `/triggers` or open its session. `r` in `/triggers` also runs a trigger that is off. It starts nothing while triggers are paused or while the last run still goes, and a webhook trigger is told that no delivery came with the run. A run that answers `[silent]` gives no notice. A trigger that cannot start, for example because its project is gone, gives one notice and not one at every due time. A run that Noesis's own stop cut off is reported as failed.
+In `/triggers`, these keys work on the selected trigger:
 
-`/resume` and `--continue` offer the sessions you started. Press Tab in the list to see those of triggers. The session of a run that had nothing to say is removed 7 days after its last use, when you never wrote there, nothing was forked from it, and it left nothing unread. What learning or the history cites is kept.
+| Key   | What it does                                                                                                                                  |
+| ----- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| Enter | Shows its past runs with the whole result of the selected one. There, Space reads on, `o` opens the session of the run, and Escape goes back. |
+| Space | Turns it on or off.                                                                                                                           |
+| `r`   | Runs it now.                                                                                                                                  |
+| `c`   | Checks it, as `noesis triggers check` does.                                                                                                   |
+| `n`   | Renames it. Its past runs follow the new name. The address of a webhook has the name in it, so change it at the sender too.                   |
+| `d`   | Changes its description.                                                                                                                      |
+| `a`   | Changes `notify`.                                                                                                                             |
+| `e`   | Opens the file in the editor of `$VISUAL` or `$EDITOR`. Not from another device.                                                              |
+| `m`   | Marks the results of all triggers as read.                                                                                                    |
+| `p`   | Pauses or resumes all triggers.                                                                                                               |
+
+To make a trigger, change when it runs or what it does, or delete it, ask Noesis or edit the file. A trigger cannot be renamed while it runs, and `reflect` keeps its name.
+
+Noesis keeps the history for 30 days, and the last run of each trigger for as long as its file exists. A trigger whose file you deleted stays in the list under "deleted triggers" until its history is gone. Its results no longer count as new.
+
+When you open the session of a trigger, Noesis says so. You can write there. `/back` returns to the conversation you came from.
+
+A run is an ordinary turn with the same permissions and the same [review of its actions](#review-the-agents-actions). Nobody has to be there. An action that needs your approval waits for you, and you get a notice at once. When a run has something to say or fails, every open `noesis` shows it until you select the trigger in `/triggers` or open its session. Set `notify: failures` for a check that runs often, so that you hear from it only when something is wrong. `r` in `/triggers` also runs a trigger that is off. It starts nothing while triggers are paused or while the last run still goes, and a webhook trigger is told that no delivery came with the run. A run that answers `[silent]` gives no notice. A trigger that cannot start, for example because its project is gone, gives one notice and not one at every due time. A run that Noesis's own stop cut off is reported as failed.
+
+`/resume` and `--continue` offer the sessions you started. Press Tab in the list to see those that triggers started, in every project, by the trigger's name and time. The session of a run that had nothing to say is removed 7 days after its last use, when you never wrote there, nothing was forked from it, and it left nothing unread. What learning or the history cites is kept.
 
 A run may send a message to another of your sessions. It appears there at once and marks that session as unread. It starts no turn, and the next turn there reads it.
 
 A due time is skipped when the server was not running, the computer slept, triggers were paused, or the last run of the same trigger still goes. Skipped runs are not made up for, except a missed [reflection](#reflection). When the clocks go forward, the times they jump over come once, at the end of the jump: `30 2 * * *` and `15,45 2 * * *` both run once at 03:00. When they go back, a schedule with one time a day runs once, and one with several minutes or steps also runs in the repeated hour.
 
-At most two runs work at the same time, and they never hold up a turn you start. What you send to a session that runs of a trigger share goes ahead of the ones that wait there. Otherwise the run that waits longest is next. The same limits, and `/pause`, hold for every turn that no person started, such as one that a message from another session or from a subagent woke while its session was idle. The background server does not start by itself after a restart of the computer. Opening `noesis` starts it.
+At most two runs work at the same time, and they never hold up a turn you start. What you send to a session that runs of a trigger share goes ahead of the ones that wait there. Otherwise the run that waits longest is next. The same limits, and `/pause`, hold for every turn that no person started, such as one that a message from another session or from a subagent woke while its session was idle. After a restart of the computer, opening `noesis` starts the background server. `noesis server install` makes it [start at login](#the-background-server) instead.
 
 `unattended.maxDollarsPerHour` is the most that triggers and the work they cause may spend in any hour. The default is $5, which is about 10 to 25 ordinary runs. Reaching it does what `/pause` does and says why, and resuming starts a new hour. Some models have no known price, such as those of a subscription. Their tokens count toward `unattended.maxTokensPerHour` instead, 5,000,000 by default. Calls of the action reviewer and of MCP servers that ask for a model count too, also when they fail. The amount is checked after each model call, so the last call can go over it.
 
@@ -219,25 +249,29 @@ If you find none, answer exactly [silent].
 
 A line compares one text, number, or true and false. It never matches a list or an object in the event: `labels: skip` does not match `"labels": ["skip"]`. Name a place in the list instead, such as `labels.0`.
 
-`session`, `project`, and `enabled` work as above.
+`description`, `notify`, `session`, `project`, and `enabled` work as above.
 
 Three steps are left to you:
 
 1. Run `noesis triggers secret github` on the computer that runs Noesis. It asks for the secret without showing it, or reads it from standard input. Enter the same secret at the sender. Noesis keeps it in `~/.noesis/webhook-secrets.json`, which only your user can read. `--remove` deletes it. The environment variable `NOESIS_WEBHOOK_SECRET_GITHUB` of the server counts first, with the name in capitals and `_` for every other character.
-2. Run `noesis config set --webhooks 127.0.0.1:7790`, then `noesis server stop`. From its next start on, the server takes webhooks at that address. `noesis serve --webhooks 127.0.0.1:7790` does it for one server, and `off` turns it off. `noesis server status` shows the address.
+2. Run `noesis config set --webhooks 127.0.0.1:7790`, then `noesis server restart`. From then on, the server takes webhooks at that address. `noesis serve --webhooks 127.0.0.1:7790` does it for one server, and `off` turns it off. `noesis server status` shows the address.
 3. Make the port reachable with [Tailscale Funnel](https://tailscale.com/kb/1223/funnel): `tailscale funnel 7790`. At the sender, enter `https://YOUR-MACHINE.YOUR-TAILNET.ts.net/hooks/review-pr`. The last part is the name of the file. On GitHub, choose the content type `application/json`.
+
+Then run `noesis triggers check review-pr`. It looks at the file, the secret, and the listener, and sends one signed test event through the listener. The test shows that the signature is accepted. It starts no run and leaves no entry in the history. It does not go through the internet, so it cannot tell whether Funnel and the sender are set up.
+
+When the sender's events do not arrive, look at the trigger in `/triggers` or `noesis triggers`. The line `refused`, such as "last 2m ago, wrong signature", means that they reach Noesis and that it refuses them. Noesis keeps the time, the reason, and the number of refused events for 30 days, and nothing of what was sent.
 
 The listener takes `POST /hooks/NAME` and nothing else. It is not the address for your other devices, and nothing of Noesis can be read or controlled through it. Every request needs a valid signature, so it may listen on any address. Use `127.0.0.1` all the same: Funnel reaches it there and nothing else has to.
 
-| Answer | When                                                                                                                                    |
-| ------ | --------------------------------------------------------------------------------------------------------------------------------------- |
-| `202`  | The event is stored and gets a run.                                                                                                     |
-| `200`  | Nothing to do: a ping or test of the address, an event that `filter` or `ignore` dropped, one that came before, or triggers are paused. |
-| `400`  | The signature is right and the body is not JSON, or has no id.                                                                          |
-| `401`  | The signature is wrong. For `slack` and `standard`, also when it is more than 5 minutes old. Nothing is stored.                         |
-| `404`  | No such trigger, it is turned off, its file has a mistake, or its secret is not set or cannot be read. `/triggers` shows which.         |
-| `413`  | The body is larger than 5 MiB.                                                                                                          |
-| `503`  | 100 events of this trigger already wait.                                                                                                |
+| Answer | When                                                                                                                                       |
+| ------ | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `202`  | The event is stored and gets a run.                                                                                                        |
+| `200`  | Nothing to do: a ping or test of the address, an event that `filter` or `ignore` dropped, one that came before, or triggers are paused.    |
+| `400`  | The signature is right and the body is not JSON, or has no id.                                                                             |
+| `401`  | The signature is wrong. For `slack` and `standard`, also when it is more than 5 minutes old. Nothing of it is stored.                      |
+| `404`  | No such trigger, it is turned off, its file has a mistake, or its secret is not set or cannot be read. `noesis triggers check` says which. |
+| `413`  | The body is larger than 5 MiB.                                                                                                             |
+| `503`  | 100 events of this trigger already wait.                                                                                                   |
 
 The different answers for a wrong signature and a wrong name help you find a mistake at the sender. They also tell anyone who can reach the address whether a name they guess is a webhook that is turned on. They learn nothing else and can start nothing.
 
@@ -267,12 +301,13 @@ Run a reflection pass. Load the `noesis` skill and follow its Reflection section
 
 Change the schedule to have it more or less often, set `enabled: false` to turn it off, or delete the file. Noesis does not write it again. A new schedule counts from its next time on, so changing the file never starts a pass by itself. A pass that is due while Noesis does not run happens once Noesis is back. When nothing is new, it makes no model call. A pass that fails or is stopped covers nothing, so the next one reads the same turns, and is told what the stopped one had already changed. One that ends before it read everything covers only what it read.
 
-| Command                                       | What it does                                                                                         |
-| --------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| `/reflect` or `noesis reflect`                | Runs a pass now, also when the file is off or gone, and says where to watch it.                      |
-| `noesis reflect --dry-run`                    | Runs the same pass without carrying out its decisions. Prints what they were.                        |
-| `noesis reflect --dry-run --since 2026-01-31` | The same over all turns since that day.                                                              |
-| `/learning` or `noesis learning report`       | Show when the last pass ran, how many turns it read, what it reported, and when the next one is due. |
+| Command                                       | What it does                                                                                                                                     |
+| --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `/reflect` or `noesis reflect`                | Runs a pass now, also when the file is off or gone, and says where to watch it.                                                                  |
+| `noesis reflect --last`                       | Prints the whole report of the last pass: what it changed, and what it decided not to change.                                                    |
+| `noesis reflect --dry-run`                    | Runs the same pass without carrying out its decisions. Prints what they were.                                                                    |
+| `noesis reflect --dry-run --since 2026-01-31` | The same over all turns since that day.                                                                                                          |
+| `/learning` or `noesis learning report`       | Show when the last pass ran, how many turns it read, what it reported, and when the next one is due. In `/learning`, `l` opens the whole report. |
 
 A dry run also prints what reflection after each turn recorded for the same turns, so that you can compare the two. The first part says how many of the turns the pass read. Then it lists its Capability decisions, each with the number of turns it cites, the ones a real pass would have been refused, the trigger files it would have written, and what else it would have done. The second part lists what was recorded at the time. The third compares the judgments of Capabilities: where both judged and differ, and what only one of them judged. Capabilities made since the window began are hidden from the pass, so it decides as if they did not exist. One that was changed since then is shown as it is today. A dry run spends money like a real pass.
 
@@ -323,12 +358,20 @@ If the turn needs an answer from a person, an open `noesis` of the same home sho
 
 `noesis` and `noesis run` start a server in the background when none is running for their home, and attach to it. A home has one server, which holds all its projects and sessions, so a session goes on when you close its terminal. When the server crashes, an open terminal starts it again. A question from Noesis appears in every attached terminal, and the first answer counts.
 
-| Command                | What it does                                                                                                  |
-| ---------------------- | ------------------------------------------------------------------------------------------------------------- |
-| `noesis server status` | Shows whether a server runs. It exits with 1 when none does.                                                  |
-| `noesis server stop`   | Stops it and ends its running turns. The next `noesis`, or the next message in an open one, starts a new one. |
-| `noesis serve`         | Runs the server in this terminal instead, until Ctrl+C or SIGTERM.                                            |
-| `noesis --standalone`  | Runs everything in this process, without a server. Closing it stops work.                                     |
+| Command                 | What it does                                                                                                                                                                                                                        |
+| ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `noesis server start`   | Starts it when none runs, and waits until it answers. Takes `--listen`, `--webhooks`, and `--allow-any-address`, as `serve` does.                                                                                                   |
+| `noesis server stop`    | Stops it and ends its running turns. The next `noesis`, or the next message in an open one, starts a new one.                                                                                                                       |
+| `noesis server restart` | Stops it and starts it again, with the listeners it was started with. Running turns end.                                                                                                                                            |
+| `noesis server status`  | Shows what it does now: its addresses, who is attached, the turns that run, the triggers, what they spent this hour, and the actions that wait for approval. `--json` prints the same as data. It exits with 1 when no server runs. |
+| `noesis server logs`    | Prints the last 50 lines of its log. `-n LINES` prints more or fewer, and `-f` goes on with new lines.                                                                                                                              |
+| `noesis server install` | Starts it at login, and again when it dies. `noesis server uninstall` takes that back.                                                                                                                                              |
+| `noesis serve`          | Runs the server in this terminal instead, until Ctrl+C or SIGTERM.                                                                                                                                                                  |
+| `noesis --standalone`   | Runs everything in this process, without a server. Closing it stops work.                                                                                                                                                           |
+
+`noesis server install` uses launchd on macOS and a user service of systemd on Linux. Triggers then run after a reboot without anybody opening `noesis`. `noesis server stop` still stops the server, and it stays stopped until you start it or log in again. The service does not see the environment variables of your terminal, and its file holds no secrets, so keep your provider keys with `noesis auth login`. It takes its addresses from `config.json`. On Linux, such services start when you log in. `loginctl enable-linger` makes them start with the computer.
+
+These commands are for the server on this computer. With `--server URL`, only `noesis server status` works.
 
 A session belongs to the directory it was started from. Its files, shell, project Programs, project Capabilities, project skills, and project MCP servers come from there, whichever terminal opens it. Sessions created before Noesis recorded this belong to the directory of their last turn. A session without a directory works in `<home>/workspace`. Older sessions whose directory Noesis can't tell also run there. Open them with `noesis --resume SESSION_ID`.
 
@@ -336,11 +379,11 @@ Global MCP servers are started once and shared by every project. A global server
 
 The server outlives the terminal that started it, so some things come from the server and some from your terminal:
 
-- **Environment variables** come from the terminal that started the server. This includes provider keys and the `PATH` of shell commands. If you export a key later, `noesis` tells you that the server doesn't have it. Run `noesis server stop` and start `noesis` again, or store the key with `noesis auth login`, which a running server picks up.
+- **Environment variables** come from the terminal that started the server. This includes provider keys and the `PATH` of shell commands. If you export a key later, `noesis` tells you that the server doesn't have it. Run `noesis server restart` in a terminal that has it, or store the key with `noesis auth login`, which a running server picks up.
 - **`--provider`, `--model`, `--thinking-level`** and their `NOESIS_*` variables apply to the new sessions of the terminal you set them in.
-- **`config.json`** is read by the server once, when it starts. New sessions still follow the `agent` settings in the file as it is when you open `noesis`. Changes you ask Noesis to make apply without a restart, as described above. For anything else you edit by hand, run `noesis server stop`.
+- **`config.json`** is read by the server once, when it starts. New sessions still follow the `agent` settings in the file as it is when you open `noesis`. Changes you ask Noesis to make apply without a restart, as described above. For anything else you edit by hand, run `noesis server restart`.
 - **`--trust-workspace`** trusts the directory you start `noesis` in until the server stops. Other directories are not affected.
-- **Updates** reach the server when it starts again. After `noesis update`, run `noesis server stop`. `noesis` tells you when the server runs another version.
+- **Updates** reach the server when it starts again. After `noesis update`, run `noesis server restart`. `noesis` tells you when the server runs another version.
 
 The server listens on `<home>/run/noesis.sock`, which only your user can open. It writes starts, stops, and the names of failed calls to `<home>/logs/server.log`, and never what was sent. Servers are not supported on Windows, where `noesis` always runs everything in its own process.
 
@@ -351,17 +394,16 @@ Your other devices can use the same server over [Tailscale](https://tailscale.co
 ```sh
 tailscale ip -4                                    # prints an address such as 100.101.102.103
 noesis config set --listen 100.101.102.103:4710
-noesis server stop                                 # the next noesis starts one that listens
-noesis
-noesis server token                                # in another terminal: prints the token
+noesis server restart
+noesis server invite                               # prints what to run on the other device, and the token
 ```
 
 Every server start reads this setting, also one in the background. `noesis config set --listen off` removes it. `noesis serve --listen` listens on an address once, without changing the setting.
 
-On the other device, sign in once and then use the server:
+On the other device, sign in once with the command that `invite` printed, and then use the server:
 
 ```sh
-noesis server login http://100.101.102.103:4710   # asks for the token
+noesis server login http://100.101.102.103:4710   # asks for the token, so it is not in the shell's history
 noesis --server http://100.101.102.103:4710
 ```
 
@@ -439,7 +481,7 @@ Upgrade your global npm installation:
 noesis update
 ```
 
-The command installs from the current release channel: `latest` for stable versions and `beta` for prereleases. It uses npm's configured global prefix and reports installation errors. Afterwards run `noesis server stop` and start `noesis` again. For older versions without this command, use `npm install --global noesisai@latest`.
+The command installs from the current release channel: `latest` for stable versions and `beta` for prereleases. It uses npm's configured global prefix and reports installation errors. Afterwards run `noesis server restart`. For older versions without this command, use `npm install --global noesisai@latest`.
 
 If you upgrade from Noesis 0.0.5 or earlier, the upgrade resets your learned Capabilities and keeps their text on disk. [Bring back your Capabilities](migrating-capabilities.md) explains how to recreate them.
 

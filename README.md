@@ -131,10 +131,27 @@ If you used Capabilities in Noesis 0.0.5 or earlier, see [bring back your Capabi
 | `/fork`                                               | Create a new session from the current session.                                               |
 | `/queue resume`                                       | Resume a queue that you paused.                                                              |
 | `/reflect`                                            | Reflect now on the turns since the last reflection.                                          |
-| `/triggers`                                           | See and run what starts on a schedule or a webhook, turn it on or off, open its session.     |
+| `/triggers`                                           | See what starts on a schedule or a webhook, read its past runs, run it, or turn it off.      |
 | `/pause`, `/unpause`                                  | Stop everything that triggers started, or let them run again.                                |
+| `/back`                                               | Return to your conversation from the session of a trigger.                                   |
 
 Press `?` in the terminal for the full command and keyboard reference.
+
+These run in your shell:
+
+| Command                                   | Result                                                                              |
+| ----------------------------------------- | ----------------------------------------------------------------------------------- |
+| `noesis server start`, `stop`, `restart`  | Look after the server that works in the background.                                 |
+| `noesis server status`, `logs`            | Show what it does now, or the end of its log.                                       |
+| `noesis server install`, `uninstall`      | Start it at login, so that triggers go on after a reboot.                           |
+| `noesis server invite`                    | Print what to run on another device to use this Noesis.                             |
+| `noesis triggers`, `triggers runs NAME`   | List the triggers, or the past runs of one.                                         |
+| `noesis triggers check NAME`              | Find out what keeps a trigger from running.                                         |
+| `noesis pause`, `noesis resume`           | Stop everything that triggers started, or let them run again.                       |
+| `noesis reflect`, `noesis reflect --last` | Reflect now, or print the last report.                                              |
+| `noesis help SUBJECT`                     | Describe every command and option of one subject. `noesis help` lists the subjects. |
+
+[The background server](docs/configuration.md#the-background-server) and [Run work on a schedule](docs/configuration.md#run-work-on-a-schedule) explain them.
 
 ## Public beta and trust
 

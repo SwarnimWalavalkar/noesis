@@ -14,4 +14,10 @@ export * from "./safe-editor.ts";
 export type { TuiServer } from "./server-link.ts";
 export * from "./session-picker.ts";
 export * from "./state.ts";
-export { describeTrigger } from "./triggers.ts";
+export {
+  describeCheck,
+  describeTrigger,
+  describeTriggerRun,
+  durationInWords,
+  localTime,
+} from "./triggers.ts";

@@ -1,4 +1,4 @@
-import { mkdir, readdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
 import { basename, isAbsolute, join } from "node:path";
 import { frontmatterValue, readFrontmatter } from "@noesis/domain";
 import { REFLECTION_TRIGGER } from "@noesis/workspace";
@@ -14,6 +14,7 @@ export async function prepareTriggersDirectory(home: string): Promise<string> {
 
 const PROMPT_CHARACTERS = 64_000;
 const NAME = /^[a-z0-9][a-z0-9_-]{0,63}$/u;
+const NAME_RULE = "A trigger's name may hold only lowercase letters, digits, - and _, up to 64 of them";
 
 const isTimezone = (timezone: string): boolean => {
   try {
@@ -49,7 +50,14 @@ const ConditionsSchema = z
   .refine((conditions) => Object.keys(conditions).length > 0, "needs an entry on its own line below it");
 export type WebhookConditions = z.output<typeof ConditionsSchema>;
 
+/** Which runs of a trigger make an unread result and a notice. */
+export const TriggerNotifySchema = z.enum(["always", "failures", "never"]);
+export const MAX_DESCRIPTION_CHARACTERS = 200;
+
 const common = {
+  /** One line about what the trigger is for. */
+  description: z.string().trim().exactOptional(),
+  notify: TriggerNotifySchema.default("always"),
   /** `fresh` gives every run its own session. Any other name is one session that they share. */
   session: z.string().trim().min(1).max(100).default("fresh"),
   project: z.string().refine(isAbsolute, "must be an absolute directory").exactOptional(),
@@ -212,8 +220,7 @@ function settingsOf(fields: ReadonlyMap<string, string>) {
 export function parseTriggerFile(path: string, text: string): TriggerFile {
   const name = basename(path, ".md");
   const invalid = (error: string): TriggerFile => Object.freeze({ name, path, ok: false, error });
-  if (!NAME.test(name))
-    return invalid("The file name may hold only lowercase letters, digits, - and _, up to 64 of them");
+  if (!NAME.test(name)) return invalid(NAME_RULE);
   const document = readFrontmatter(text);
   if (!document.ok) return invalid(document.error);
   if (document.repeated !== undefined)
@@ -276,24 +283,47 @@ export function createTriggerFolder(directory: string) {
     if (!trigger.ok) throw new Error(`${trigger.path} has an error: ${trigger.error}.`);
     return trigger;
   };
-  /** Writes `enabled` in the file and leaves every other byte as it is. */
-  const setEnabled = async (name: string, enabled: boolean): Promise<void> => {
+  /** Writes one setting in the file, or takes it out, and leaves every other line as it is. */
+  const setSetting = async (
+    name: string,
+    setting: "enabled" | "description" | "notify",
+    value: string | undefined,
+  ): Promise<void> => {
     const trigger = await readOne(name);
     const text = await readFile(trigger.path, "utf8");
     const close = text.search(/\r?\n---\r?\n/u);
-    const head = text.slice(0, close);
-    const line = `enabled: ${String(enabled)}`;
-    const changed = /^enabled:.*$/mu.test(head)
-      ? head.replace(/^enabled:.*?(\r?)$/mu, `${line}$1`)
-      : `${head}\n${line}`;
+    const end = text.startsWith("---\r\n") ? "\r\n" : "\n";
+    const lines = text.slice(0, close).split(end);
+    const at = lines.findIndex((line) => !/^\s/u.test(line) && line.split(":", 1)[0]?.trim() === setting);
+    const written = value === undefined ? [] : [`${setting}: ${value}`];
+    lines.splice(at < 0 ? lines.length : at, at < 0 ? 0 : 1, ...written);
     const temporary = `${trigger.path}.${String(process.pid)}.tmp`;
-    await writeFile(temporary, changed + text.slice(close));
+    await writeFile(temporary, lines.join(end) + text.slice(close));
     await rename(temporary, trigger.path);
+  };
+  /** Gives the file another name, also one with a mistake in it. */
+  const renameFile = async (name: string, to: string): Promise<void> => {
+    const files = await read();
+    const file = files.find((candidate) => candidate.name === name);
+    if (!file) throw new Error(`There is no trigger ${name}.`);
+    if (name === REFLECTION_TRIGGER || to === REFLECTION_TRIGGER)
+      throw new Error(
+        `${REFLECTION_TRIGGER} is the trigger that Noesis made, and only that one has the name.`,
+      );
+    if (!NAME.test(to)) throw new Error(NAME_RULE);
+    const path = join(directory, `${to}.md`);
+    const taken = await lstat(path).then(
+      () => true,
+      () => false,
+    );
+    if (taken) throw new Error(`There is already a trigger ${to}.`);
+    await rename(file.path, path);
   };
   return Object.freeze({
     read,
     /** Throws when there is no such file, and when it has an error. */
     readOne,
-    setEnabled,
+    setSetting,
+    rename: renameFile,
   });
 }

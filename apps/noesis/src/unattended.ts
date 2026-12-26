@@ -2,14 +2,24 @@ import type { AgentUsage } from "@noesis/agent-types";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { type ArtifactFileRef, createConditionalObject } from "@noesis/domain";
-import type {
-  InteractionSnapshot,
-  NoesisClientPort,
-  TriggerSummary,
-  UnattendedState,
+import {
+  type InteractionSnapshot,
+  MAX_TRIGGER_RUNS,
+  type NoesisClientPort,
+  TRIGGER_RUNS_LIMIT,
+  type TriggerCheckStep,
+  type TriggerRun,
+  type TriggerSummary,
+  type UnattendedState,
+  type UnreadResult,
 } from "@noesis/protocol";
 import type { TurnInputOrigin, TurnInteractionController } from "@noesis/runtime";
-import type { NoesisWorkspaceStore, ReceivedDeliveryRecord, TriggerRunRecord } from "@noesis/workspace";
+import type {
+  NoesisWorkspaceStore,
+  ReceivedDeliveryRecord,
+  TriggerHistoryRecord,
+  TriggerRunRecord,
+} from "@noesis/workspace";
 import {
   createTriggerFolder,
   type CronSettings,
@@ -18,7 +28,7 @@ import {
   type TriggerFile,
   type TriggerSettings,
 } from "./trigger-files.ts";
-import { type WebhookDelivery, webhookPath, type WebhookReceiver } from "./webhooks.ts";
+import { sendTestDelivery, type WebhookDelivery, webhookPath, type WebhookReceiver } from "./webhooks.ts";
 
 /** How many turns may run that no person started. A turn a person started never waits for them. */
 const MAX_RUNNING = 2;
@@ -29,11 +39,16 @@ const HOUR_MS = 60 * 60_000;
 const DAY_MS = 24 * HOUR_MS;
 const PREVIEW_CHARACTERS = 300;
 const PROMPT_PREVIEW_CHARACTERS = 600;
+/** Why a run failed is kept whole up to here, and its last message is shown up to here. */
+const REASON_CHARACTERS = 4_000;
+const RESULT_CHARACTERS = 20_000;
+const CHECKED_DUE_TIMES = 3;
 /** How many deliveries of one webhook may wait. The sender tries again later with the rest. */
 const MAX_WAITING_DELIVERIES = 100;
 /** What a turn says to say nothing. The prompt of every triggered turn names it. */
 export const SILENT = "[silent]";
 const STOPPED = "Noesis stopped during this run.";
+const NOTHING_TO_REPORT = "Nothing to report.";
 const PAUSED = "Triggers were paused.";
 const SESSION_PAUSED = "Messages you queued in its session are paused.";
 /** Follows the prompt of a webhook's trigger when a person starts it, because no event came with it. */
@@ -48,6 +63,20 @@ const ITEM_ID = /^trigger:(now:)?([^:@]+)@/u;
 /** The trigger of an item. Undefined for one that was moved to another session. */
 const triggerOf = (intentId: string): string | undefined => ITEM_ID.exec(intentId)?.[2];
 const isRunNow = (intentId: string): boolean => ITEM_ID.exec(intentId)?.[1] !== undefined;
+
+/** What a run left to read, whole unless it is very long. */
+const runText = ({ state, detail, reply }: TriggerHistoryRecord): string | undefined => {
+  if (state === "queued" || state === "running") return undefined;
+  if (state === "stopped") return "It was stopped before it finished.";
+  if (state === "failed") return detail ?? "It failed, and no reason was recorded.";
+  if (state === "skipped") return detail;
+  const said = reply?.trim();
+  if (said === undefined) return detail;
+  if (said === "" || said === SILENT) return NOTHING_TO_REPORT;
+  return said.length > RESULT_CHARACTERS
+    ? `${said.slice(0, RESULT_CHARACTERS)}\n\n[The rest is in its session.]`
+    : said;
+};
 
 const oneLine = (text: string): string => text.replace(/\s+/gu, " ").trim().slice(0, PREVIEW_CHARACTERS);
 
@@ -102,8 +131,12 @@ export interface UnattendedWorkOptions {
     readonly since: () => Promise<string | undefined>;
     readonly reasonNotToRun: () => Promise<string | undefined>;
   };
-  /** Deletes what has been kept long enough. Runs once a day. */
-  readonly tidy: (now: string) => Promise<void>;
+  /** Where the running server takes webhooks, when it does. */
+  readonly webhooksUrl: () => string | undefined;
+  /** A trigger has another name now, and so do the sessions it started. */
+  readonly renamed: (from: string, to: string) => void;
+  /** Deletes what has been kept long enough. Runs once a day, with the names of all triggers. */
+  readonly tidy: (now: string, triggers: readonly string[]) => Promise<void>;
 }
 
 /**
@@ -139,6 +172,15 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
     }
   };
   const refreshUnread = async (): Promise<void> => change({ ...state, unread: await records.listUnread() });
+
+  const clear = async ({ sessionId, trigger }: UnreadResult): Promise<void> => {
+    await records.clearUnread(
+      createConditionalObject({})
+        .addOptional(sessionId === undefined ? undefined : { sessionId })
+        .addOptional(trigger === undefined ? undefined : { trigger })
+        .finish(),
+    );
+  };
 
   /** The sessions whose latest turn no person started, with the trigger behind it if there is one. */
   const unattended = new Map<string, string | undefined>();
@@ -180,24 +222,28 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
     const { phase, queuePaused, pending } = await options.inspect(sessionId);
     return phase === "idle" && queuePaused && pending.length > 0;
   };
+  /** Leaves a result for the user, unless its trigger's file says that they do not want it. */
+  const tell = async (result: Omit<UnreadResult, "sessionTitle">): Promise<void> => {
+    const { trigger, outcome } = result;
+    const file = (await folder.read()).find(({ name }) => name === trigger);
+    const notify = file?.ok ? file.settings.notify : "always";
+    if (notify === "never" || (notify === "failures" && outcome === "completed")) return;
+    await records.putUnread(result);
+    await refreshUnread();
+  };
   /** A trigger that cannot start says so once, and not again every time. */
   const recordFailedStart = async (
     name: string,
+    startedBy: TriggerRun["startedBy"],
     scheduledAt: string,
     run: TriggerRunRecord | undefined,
     cause: unknown,
   ): Promise<void> => {
     const reason = cause instanceof Error ? cause.message : String(cause);
-    await records.recordSkip({ name, scheduledAt, reason });
+    await records.recordSkip({ name, startedBy, scheduledAt, reason });
     const { skipped, fired } = run ?? {};
     if (skipped?.reason === reason && !(fired && fired.at > skipped.at)) return;
-    await records.putUnread({
-      trigger: name,
-      outcome: "failed",
-      preview: oneLine(reason),
-      finishedAt: timestamp(),
-    });
-    await refreshUnread();
+    await tell({ trigger: name, outcome: "failed", preview: oneLine(reason), finishedAt: timestamp() });
   };
 
   const fire = async (
@@ -210,7 +256,7 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
     const { name, settings, prompt } = trigger;
     const scheduledAt = due.toISOString();
     const skip = async (reason: string): Promise<void> =>
-      await records.recordSkip({ name, scheduledAt, reason });
+      await records.recordSkip({ name, startedBy: "schedule", scheduledAt, reason });
     const isReflection = name === options.reflection.name;
     if (!isReflection && options.now().getTime() - due.getTime() > LATE_MS)
       return await skip("The computer was asleep.");
@@ -223,10 +269,17 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
       if (await waitsForUser(sessionId)) return await skip(SESSION_PAUSED);
       const intentId = itemId(name, scheduledAt);
       await options.queue.dispatch(sessionId, { type: "enqueue", intentId, text: prompt }, {}, "trigger");
-      await records.recordFire({ name, scheduledAt, intentId, sessionId, firedAt: timestamp() });
+      await records.recordFire({
+        name,
+        startedBy: "schedule",
+        scheduledAt,
+        intentId,
+        sessionId,
+        firedAt: timestamp(),
+      });
       if (await records.clearUnread({ trigger: name })) await refreshUnread();
     } catch (cause) {
-      await recordFailedStart(name, scheduledAt, run, cause);
+      await recordFailedStart(name, "schedule", scheduledAt, run, cause);
     }
   };
 
@@ -242,7 +295,7 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
   }: ReceivedDeliveryRecord): Promise<void> => {
     const skip = async (reason: string): Promise<void> => {
       await records.settleDelivery(intentId, "skipped");
-      await records.recordSkip({ name, scheduledAt: receivedAt, reason });
+      await records.recordSkip({ name, startedBy: "webhook", scheduledAt: receivedAt, reason });
     };
     if (state.paused) return await skip(PAUSED);
     const trigger = (await folder.read()).find((candidate) => candidate.name === name);
@@ -261,10 +314,17 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
       );
     } catch (cause) {
       await records.settleDelivery(intentId, "skipped");
-      return await recordFailedStart(name, receivedAt, run, cause);
+      return await recordFailedStart(name, "webhook", receivedAt, run, cause);
     }
     await records.settleDelivery(intentId, "admitted");
-    await records.recordFire({ name, scheduledAt: receivedAt, intentId, sessionId, firedAt: timestamp() });
+    await records.recordFire({
+      name,
+      startedBy: "webhook",
+      scheduledAt: receivedAt,
+      intentId,
+      sessionId,
+      firedAt: timestamp(),
+    });
     if (await records.clearUnread({ trigger: name })) await refreshUnread();
   };
   const admitReceived = async (): Promise<void> => {
@@ -288,10 +348,10 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
   };
 
   /** Takes an item back that did not start. Its sender may send it again. */
-  const takeBack = async (sessionId: string, intentId: string): Promise<boolean> => {
-    if (!(await options.queue.withdraw(sessionId, intentId))) return false;
+  const takeBack = async (sessionId: string, intentId: string, reason: string): Promise<void> => {
+    if (!(await options.queue.withdraw(sessionId, intentId))) return;
     await records.settleDelivery(intentId, "skipped");
-    return true;
+    await records.recordTakenBack({ intentId, at: timestamp(), reason });
   };
   type OpenItems = Awaited<ReturnType<typeof records.listOpenItems>>;
   /** A trigger that was turned off or deleted starts nothing more, also not what already waits. */
@@ -302,12 +362,7 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
       if (status !== "pending" || name === undefined || isRunNow(intentId)) continue;
       const file = files.get(name);
       if (file && (!file.ok || file.settings.enabled)) continue;
-      if (await takeBack(sessionId, intentId))
-        await records.recordSkip({
-          name,
-          scheduledAt: timestamp(),
-          reason: file ? "The trigger was turned off." : "The trigger was deleted.",
-        });
+      await takeBack(sessionId, intentId, file ? "The trigger was turned off." : "The trigger was deleted.");
     }
   };
 
@@ -349,6 +404,23 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
     if (running.delete(sessionId)) startQueuedSoon();
   };
 
+  /**
+   * What the runs of a trigger left stops being new once its file is gone. Reflection can run without
+   * its file, and an action or a message still needs the user.
+   */
+  const forgetDeleted = async (): Promise<void> => {
+    const names = new Set((await folder.read()).map(({ name }) => name));
+    const lost = state.unread.filter(
+      ({ trigger, outcome }) =>
+        trigger !== undefined &&
+        trigger !== options.reflection.name &&
+        !names.has(trigger) &&
+        (outcome === "completed" || outcome === "failed"),
+    );
+    for (const result of lost) await clear(result);
+    if (lost.length > 0) await refreshUnread();
+  };
+
   let checkedAt = options.now();
   let tidiedAt: Date | undefined;
   const check = async (): Promise<void> => {
@@ -358,8 +430,10 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
     if (closed) return;
     if (!tidiedAt || now.getTime() - tidiedAt.getTime() >= DAY_MS) {
       tidiedAt = now;
-      await options.tidy(now.toISOString()).catch(() => undefined);
+      const names = (await folder.read()).map(({ name }) => name);
+      await options.tidy(now.toISOString(), names).catch(() => undefined);
     }
+    await forgetDeleted();
     await admitReceived();
     if (state.paused) return;
     const runs = new Map((await records.listRuns()).map((run) => [run.name, run]));
@@ -392,7 +466,7 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
     const finishedAt = timestamp();
     const trigger = triggerOf(intentId);
     await records.recordResult({ intentId, result: "failed", detail: STOPPED, finishedAt });
-    await records.putUnread(
+    await tell(
       createConditionalObject({
         sessionId,
         outcome: "failed" as const,
@@ -407,7 +481,7 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
   const recover = async (): Promise<void> => {
     for (const { intentId, sessionId, status } of await records.listOpenItems()) {
       await options.inspect(sessionId);
-      if (state.paused) await takeBack(sessionId, intentId);
+      if (state.paused) await takeBack(sessionId, intentId, PAUSED);
       if (status === "pending") continue;
       if ((await records.listOpenItems()).some((item) => item.intentId === intentId)) continue;
       await reportStopped(intentId, sessionId);
@@ -430,7 +504,7 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
     }
     await serialize(async () => {
       for (const { intentId, sessionId, status } of await records.listOpenItems())
-        if (status === "pending") await takeBack(sessionId, intentId);
+        if (status === "pending") await takeBack(sessionId, intentId, PAUSED);
       await Promise.all(Array.from(unattended.keys(), stopSession));
     });
   };
@@ -482,16 +556,35 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
       .finish();
   };
 
+  /** What a trigger did last, which its file does not say. */
+  const describeLast = (run: TriggerRunRecord | undefined): Pick<TriggerSummary, "lastRun" | "skipped"> => {
+    const { fired, skipped } = run ?? {};
+    return createConditionalObject({})
+      .addOptional(
+        fired && {
+          lastRun: createConditionalObject({ at: fired.at, state: fired.state })
+            .addOptional(fired.sessionId === undefined ? undefined : { sessionId: fired.sessionId })
+            .addOptional(fired.detail === undefined ? undefined : { detail: oneLine(fired.detail) })
+            .finish(),
+        },
+      )
+      .addOptional(skipped && (!fired || skipped.at > fired.at) ? { skipped } : undefined)
+      .finish();
+  };
+
   const describe = async (
     trigger: TriggerFile,
     run: TriggerRunRecord | undefined,
+    refused: TriggerSummary["refused"],
   ): Promise<TriggerSummary> => {
     const { name, path } = trigger;
     const settings = trigger.ok ? trigger.settings : undefined;
-    const fired = run?.fired;
-    const skipped = run?.skipped;
+    const { notify } = settings ?? {};
     return Object.freeze(
       createConditionalObject({ name, path, enabled: settings?.enabled ?? false })
+        .addOptional(name === options.reflection.name ? { builtIn: true as const } : undefined)
+        .addOptional(settings?.description ? { description: settings.description } : undefined)
+        .addOptional(notify === undefined || notify === "always" ? undefined : { notify })
         .addOptional(
           trigger.ok
             ? { prompt: trigger.prompt.slice(0, PROMPT_PREVIEW_CHARACTERS) }
@@ -500,54 +593,178 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
         .addOptional(settings && (await describeStart(name, settings)))
         .addOptional(settings && settings.session !== "fresh" ? { session: settings.session } : undefined)
         .addOptional(settings?.project === undefined ? undefined : { project: settings.project })
-        .addOptional(
-          fired && {
-            lastRun: createConditionalObject({ at: fired.at, state: fired.state })
-              .addOptional(fired.sessionId === undefined ? undefined : { sessionId: fired.sessionId })
-              .addOptional(fired.detail === undefined ? undefined : { detail: fired.detail })
-              .finish(),
-          },
-        )
-        .addOptional(skipped && (!fired || skipped.at > fired.at) ? { skipped } : undefined)
+        .add(describeLast(run))
+        .addOptional(refused && { refused })
         .finish(),
     );
   };
 
+  const lastRuns = async () => new Map((await records.listRuns()).map((run) => [run.name, run]));
+
   const describeTriggers: NoesisClientPort["listTriggers"] = async () => {
-    const runs = new Map((await records.listRuns()).map((run) => [run.name, run]));
+    const runs = await lastRuns();
+    const refusals = await records.listRefusals();
     return Object.freeze(
       await Promise.all(
-        (await folder.read()).map(async (trigger) => await describe(trigger, runs.get(trigger.name))),
+        (await folder.read()).map(async (trigger) => {
+          const refusal = refusals.find((candidate) => candidate.trigger === trigger.name);
+          const refused = refusal && { at: refusal.at, reason: refusal.reason, count: refusal.count };
+          return await describe(trigger, runs.get(trigger.name), refused);
+        }),
       ),
     );
   };
 
   const listTriggers: NoesisClientPort["listTriggers"] = async () => {
     const triggers = await describeTriggers();
-    // Nobody can open a trigger that is gone to read why it did not start.
-    const lost = new Set(
-      state.unread.flatMap(({ sessionId, trigger }) =>
-        sessionId === undefined && trigger !== undefined && !triggers.some(({ name }) => name === trigger)
-          ? [trigger]
-          : [],
-      ),
+    const runs = await lastRuns();
+    for (const { name } of triggers) runs.delete(name);
+    const deleted = Array.from(runs.values(), (run) =>
+      Object.freeze({
+        name: run.name,
+        path: join(options.directory, `${run.name}.md`),
+        enabled: false,
+        deleted: true as const,
+        ...describeLast(run),
+      }),
     );
-    for (const trigger of lost) await records.clearUnread({ trigger });
-    if (lost.size > 0) await refreshUnread();
-    return triggers;
+    return Object.freeze([...triggers, ...deleted]);
   };
 
-  const markTriggerRead: NoesisClientPort["markTriggerRead"] = async (name) => {
-    const ended = state.unread.filter(
-      ({ trigger, outcome }) => trigger === name && (outcome === "completed" || outcome === "failed"),
+  /** A session keeps only its newest result unread, so that belongs to the newest run there. */
+  const unreadOfRuns = (
+    name: string,
+    runs: readonly TriggerHistoryRecord[],
+  ): ReadonlyMap<number, UnreadResult> => {
+    const found = new Map<number, UnreadResult>();
+    for (const result of state.unread) {
+      if (result.trigger !== name || result.outcome === "message") continue;
+      const run = runs.find(({ sessionId }) => sessionId === result.sessionId);
+      if (run) found.set(run.runId, result);
+    }
+    return found;
+  };
+
+  const listTriggerRuns: NoesisClientPort["listTriggerRuns"] = async (name, limit = TRIGGER_RUNS_LIMIT) => {
+    const runs = await records.listHistory(name, Math.min(limit, MAX_TRIGGER_RUNS));
+    const unread = unreadOfRuns(name, runs);
+    const waiting = await options.waiting();
+    return Object.freeze(
+      runs.map((run): TriggerRun => {
+        const { runId, at, startedBy, sessionId, startedAt, finishedAt } = run;
+        const waits = run.state === "running" && sessionId !== undefined && waiting.has(sessionId);
+        const text = runText(run);
+        return Object.freeze(
+          createConditionalObject({
+            runId,
+            at,
+            startedBy,
+            state: waits ? ("approval" as const) : run.state,
+          })
+            .addOptional(sessionId === undefined ? undefined : { sessionId })
+            .addOptional(startedAt === undefined ? undefined : { startedAt })
+            .addOptional(finishedAt === undefined ? undefined : { finishedAt })
+            .addOptional(text === undefined ? undefined : { text })
+            .addOptional(unread.has(runId) ? { unread: true as const } : undefined)
+            .finish(),
+        );
+      }),
     );
-    for (const { sessionId } of ended)
-      await records.clearUnread(
-        createConditionalObject({ trigger: name })
-          .addOptional(sessionId === undefined ? undefined : { sessionId })
-          .finish(),
+  };
+
+  const markTriggerRead: NoesisClientPort["markTriggerRead"] = async (name, runId) => {
+    const waiting = await options.waiting();
+    /** One that waits for the user stays, and so does a message when only results are read. */
+    const isOver = ({ outcome, sessionId }: UnreadResult): boolean =>
+      outcome === "message"
+        ? name === undefined
+        : outcome !== "approval" || sessionId === undefined || !waiting.has(sessionId);
+    const left = state.unread.filter(
+      (result) =>
+        result.trigger !== undefined && (name === undefined || result.trigger === name) && isOver(result),
+    );
+    if (name === undefined) for (const result of left) await clear(result);
+    else {
+      const ofRun =
+        runId === undefined
+          ? left[0]
+          : unreadOfRuns(name, await records.listHistory(name, MAX_TRIGGER_RUNS)).get(runId);
+      if (!ofRun || !left.includes(ofRun)) return;
+      await clear(ofRun);
+    }
+    if (left.length > 0) await refreshUnread();
+  };
+
+  const rename = async (from: string, to: string): Promise<void> => {
+    const run = (await lastRuns()).get(from);
+    // The item of a run names its trigger for good.
+    if (await stillGoing(from, run?.fired?.sessionId))
+      throw new Error(`${from} is running. Rename it when its run is over.`);
+    await folder.rename(from, to);
+    await records.rename(from, to);
+    for (const [sessionId, trigger] of unattended) if (trigger === from) unattended.set(sessionId, to);
+    options.renamed(from, to);
+    await refreshUnread();
+  };
+  const updateTrigger: NoesisClientPort["updateTrigger"] = async (name, change) => {
+    if ("name" in change) return await serialize(async () => await rename(name, change.name));
+    if ("notify" in change) return await folder.setSetting(name, "notify", change.notify);
+    const description = change.description.replace(/\s+/gu, " ").trim();
+    await folder.setSetting(name, "description", description ? JSON.stringify(description) : undefined);
+  };
+
+  const checkTrigger: NoesisClientPort["checkTrigger"] = async (name) => {
+    const steps: TriggerCheckStep[] = [];
+    const passed = (text: string): void => void steps.push({ ok: true, text });
+    const failed = (text: string, fix?: string): readonly TriggerCheckStep[] => {
+      steps.push(fix === undefined ? { ok: false, text } : { ok: false, text, fix });
+      return Object.freeze(steps);
+    };
+    const trigger = (await folder.read()).find((candidate) => candidate.name === name);
+    if (!trigger) throw new Error(`There is no trigger ${name}.`);
+    if (!trigger.ok) return failed(`The file has an error: ${trigger.error}`, `Edit ${trigger.path}`);
+    const { settings } = trigger;
+    passed("The file can be read.");
+    if (!settings.enabled)
+      return failed(
+        "The trigger is off.",
+        `Turn it on in /triggers, or set enabled: true in ${trigger.path}`,
       );
-    if (ended.length > 0) await refreshUnread();
+    if (state.paused)
+      return failed(`All triggers are paused. ${state.paused.reason}`, `noesis resume${homeOption}`);
+    passed("The trigger is on.");
+    if (settings.source === "cron") {
+      let due: Date | undefined = options.now();
+      for (let count = 0; due && count < CHECKED_DUE_TIMES; count += 1) {
+        due = nextDue(settings, due);
+        const shown = due?.toLocaleString("sv-SE", {
+          timeZone: settings.timezone,
+          dateStyle: "short",
+          timeStyle: "short",
+        });
+        if (shown) passed(`${count === 0 ? "It runs next at" : "Then at"} ${shown} (${settings.timezone}).`);
+      }
+      return Object.freeze(steps);
+    }
+    const { scheme, secret: secretName } = settings;
+    const read = await readSecret(secretName);
+    if ("error" in read)
+      return failed(
+        `The secret ${secretName} is not set or cannot be read.`,
+        `noesis triggers secret ${secretName}${homeOption}`,
+      );
+    passed(`The secret ${secretName} is set.`);
+    const listener = options.webhooksUrl();
+    if (listener === undefined)
+      return failed(
+        "The running server takes no webhooks.",
+        `noesis config set --webhooks 127.0.0.1:PORT${homeOption}, then noesis server restart${homeOption} --webhooks 127.0.0.1:PORT`,
+      );
+    passed(`The server takes webhooks at ${listener}${webhookPath(name)}.`);
+    const { ok, answer } = await sendTestDelivery(listener, name, scheme, read.secret);
+    if (!ok) return failed(`A signed test delivery was not taken. The answer was: ${answer}`);
+    passed("A signed test delivery arrived and was checked. It started no run.");
+    return Object.freeze(steps);
   };
 
   /**
@@ -571,13 +788,24 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
       const scheduledAt = timestamp();
       const intentId = runNowItemId(name, scheduledAt);
       await options.queue.dispatch(sessionId, { type: "enqueue", intentId, text: prompt }, {}, "trigger");
-      if (!trial) await records.recordFire({ name, scheduledAt, intentId, sessionId, firedAt: scheduledAt });
+      if (!trial)
+        await records.recordFire({
+          name,
+          startedBy: "user",
+          scheduledAt,
+          intentId,
+          sessionId,
+          firedAt: scheduledAt,
+        });
       await startQueued();
     });
     return sessionId;
   };
 
   const webhooks = Object.freeze<WebhookReceiver>({
+    refused: async (trigger, reason) => {
+      if (!closed) await records.recordRefusal({ trigger, reason, at: timestamp() });
+    },
     find: async (name) => {
       const trigger = (await folder.read()).find((candidate) => candidate.name === name);
       if (!trigger?.ok || !trigger.settings.enabled || trigger.settings.source !== "webhook")
@@ -595,7 +823,12 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
       if (state.paused) {
         const refusal = await records.recordDelivery({ ...item, receivedAt, maxWaiting: Infinity });
         if (refusal) return refusal;
-        await records.recordSkip({ name: trigger, scheduledAt: receivedAt, reason: PAUSED });
+        await records.recordSkip({
+          name: trigger,
+          startedBy: "webhook",
+          scheduledAt: receivedAt,
+          reason: PAUSED,
+        });
         return "paused";
       }
       const limit = { ...item, maxWaiting: MAX_WAITING_DELIVERIES };
@@ -617,8 +850,26 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
     },
   });
 
+  const hourAgo = (): string => new Date(options.now().getTime() - HOUR_MS).toISOString();
+
   let timer: NodeJS.Timeout | undefined;
   return Object.freeze({
+    /** What a server says about this work. */
+    status: async () => {
+      const { dollars, unpricedTokens } = await records.getSpend(hourAgo());
+      const { maxDollarsPerHour, maxTokensPerHour } = options.limits();
+      return createConditionalObject({
+        queued: (await records.listOpenItems()).filter(({ status }) => status === "pending").length,
+        spending: {
+          dollars,
+          maxDollars: maxDollarsPerHour,
+          tokens: unpricedTokens,
+          maxTokens: maxTokensPerHour,
+        },
+      })
+        .addOptional(state.paused && { paused: state.paused })
+        .finish();
+    },
     webhooks,
     describeTriggers,
     /** A trigger as its file says it now, when that is there and has no error. */
@@ -630,7 +881,10 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
     unread: () => state.unread,
     port: Object.freeze({
       listTriggers,
-      setTriggerEnabled: folder.setEnabled,
+      listTriggerRuns,
+      updateTrigger,
+      checkTrigger,
+      setTriggerEnabled: async (name, enabled) => await folder.setSetting(name, "enabled", String(enabled)),
       markTriggerRead,
       pauseUnattended: async () => await pause("You paused it."),
       resumeUnattended: resume,
@@ -681,6 +935,7 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
       if (!state.paused) return true;
       // The pause came just before. The queue takes the item back.
       await records.settleDelivery(intentId, "skipped");
+      await records.recordTakenBack({ intentId, at: timestamp(), reason: PAUSED });
       return false;
     },
     leavePlace,
@@ -742,7 +997,7 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
       if (options.followed(sessionId)) return;
       const trigger = unattended.get(sessionId);
       const did = action.state === "waiting" ? "waits for you" : "did not run";
-      await records.putUnread(
+      await tell(
         createConditionalObject({
           sessionId,
           outcome: "approval" as const,
@@ -752,27 +1007,34 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
           .addOptional(trigger === undefined ? undefined : { trigger })
           .finish(),
       );
-      await refreshUnread();
     },
     turnFinished: async (
       sessionId: string,
       intentId: string,
-      end: { readonly outcome: "completed" | "failed"; readonly text: string },
+      end: {
+        readonly turnId: string;
+        readonly outcome: "completed" | "failed";
+        readonly text: string;
+      },
     ): Promise<void> => {
       if (!unattended.has(sessionId)) return;
       const trigger = unattended.get(sessionId);
       const text = end.text.trim();
       const silent = end.outcome === "completed" && (text === "" || text === SILENT);
-      const detail = silent ? "Nothing to report." : oneLine(text);
+      const preview = silent ? NOTHING_TO_REPORT : oneLine(text);
       const finishedAt = timestamp();
-      await records.recordResult({ intentId, result: end.outcome, detail, finishedAt });
+      const { turnId, outcome: result } = end;
+      const detail = result === "failed" ? text.slice(0, REASON_CHARACTERS) : preview;
+      const isItsRun = await records.recordResult({ intentId, turnId, result, detail, finishedAt });
+      // Such as the turn that the results of its agents started.
+      if (!isItsRun && !silent && trigger !== undefined)
+        await records.recordLaterResult({ sessionId, trigger, turnId, result, detail, finishedAt });
       if (silent || options.followed(sessionId)) return;
-      await records.putUnread(
-        createConditionalObject({ sessionId, outcome: end.outcome, preview: detail, finishedAt })
+      await tell(
+        createConditionalObject({ sessionId, outcome: result, preview, finishedAt })
           .addOptional(trigger === undefined ? undefined : { trigger })
           .finish(),
       );
-      await refreshUnread();
     },
     /** The session leaves memory. What its agents still do stays known as unattended work. */
     forget: async (sessionId: string): Promise<void> => {
@@ -788,7 +1050,7 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
         // A model without a known price costs nothing on paper, so its tokens are counted instead.
         unpricedTokens: estimatedCost > 0 ? 0 : totalTokens,
         at: now.toISOString(),
-        since: new Date(now.getTime() - HOUR_MS).toISOString(),
+        since: hourAgo(),
       });
       const { maxDollarsPerHour, maxTokensPerHour } = options.limits();
       const reason =

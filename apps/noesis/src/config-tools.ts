@@ -37,7 +37,7 @@ const FOREGROUND_ROUTE_TIMING =
 const NEXT_TURN = "Applies from the next turn.";
 const NEXT_LAUNCH = "Applies when Noesis next starts.";
 const NEXT_ACTION = "Applies from the next action.";
-const NEXT_SERVER = "Applies when the server next starts, after `noesis server stop`.";
+const NEXT_SERVER = "Applies when the server next starts, after `noesis server restart`.";
 const NEXT_SESSION_TITLE =
   "Applies to the next session's first message; existing titles stay. session.update renames the current session.";
 

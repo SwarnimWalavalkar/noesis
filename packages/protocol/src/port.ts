@@ -32,7 +32,7 @@ import type {
   McpServerSummary,
 } from "./mcp.ts";
 import type { ModelRoute, ProviderAuthStatus } from "./models.ts";
-import type { ClientRequest, RequestAnswer, RequestAnswerResult } from "./requests.ts";
+import type { ClientRequest, RequestAnswer, RequestAnswerResult, ReviewRuleProposal } from "./requests.ts";
 import type {
   ListTrailsInput,
   RuntimeTranscriptEntry,
@@ -41,7 +41,15 @@ import type {
   TrailSummary,
 } from "./sessions.ts";
 import type { SignInFrame, SignInTarget } from "./sign-in.ts";
-import type { RunTriggerResult, TriggerSummary, UnattendedState } from "./triggers.ts";
+import type {
+  RunTriggerResult,
+  TriggerChange,
+  TriggerCheckStep,
+  TriggerRun,
+  TriggerSummary,
+  UnattendedState,
+} from "./triggers.ts";
+import type { ServerState } from "./wire.ts";
 
 /** The members that send frames until stopped. Every other member besides the handshake is a request. */
 export type ClientPortStream =
@@ -160,6 +168,11 @@ export interface NoesisClientPort {
     answer: RequestAnswer,
     clientId?: string,
   ) => Promise<RequestAnswerResult>;
+  /**
+   * Asks for the sentence that would let the trigger behind a waiting action do this again without
+   * asking. It changes nothing. The same request gets the same sentence.
+   */
+  readonly proposeReviewRule: (requestId: string) => Promise<ReviewRuleProposal>;
 
   /** Reads the subagents of the session's project, with the sequence number to follow them from. */
   readonly readSubAgents: (sessionId: string) => Promise<SubAgentView>;
@@ -180,8 +193,23 @@ export interface NoesisClientPort {
     after?: number,
   ) => () => void;
 
-  /** Every file in the home's `triggers` folder, also those that cannot run, by name. */
+  /** What the server does now. It fails for a runtime that is no server. */
+  readonly readServerState: () => Promise<ServerState>;
+
+  /**
+   * Every file in the home's `triggers` folder, also those that cannot run, by name. After them come
+   * the ones whose file is gone, for as long as there is a record of their runs.
+   */
   readonly listTriggers: () => Promise<readonly TriggerSummary[]>;
+  /** The last runs of one trigger, newest first, also of one whose file is gone. */
+  readonly listTriggerRuns: (name: string, limit?: number) => Promise<readonly TriggerRun[]>;
+  /** Changes one thing in the trigger's file. */
+  readonly updateTrigger: (name: string, change: TriggerChange) => Promise<void>;
+  /**
+   * Looks at everything a trigger needs to run, without running it. A webhook gets a signed delivery
+   * that it checks and drops.
+   */
+  readonly checkTrigger: (name: string) => Promise<readonly TriggerCheckStep[]>;
   /** Writes `enabled` in the trigger's file. */
   readonly setTriggerEnabled: (name: string, enabled: boolean) => Promise<void>;
   /**
@@ -189,8 +217,11 @@ export interface NoesisClientPort {
    * while the trigger's last run still goes.
    */
   readonly runTrigger: (name: string) => Promise<RunTriggerResult>;
-  /** Marks how the trigger's runs ended as read. A message or a waiting action of theirs stays. */
-  readonly markTriggerRead: (name: string) => Promise<void>;
+  /**
+   * Marks the newest result of a trigger as read, or the one of a run, or without a name everything
+   * that triggers left. An action that waits for the user stays.
+   */
+  readonly markTriggerRead: (name?: string, runId?: number) => Promise<void>;
   /** Stops every running turn that nobody started by hand, drops the queued ones, and starts no more. */
   readonly pauseUnattended: () => Promise<void>;
   /** Lets triggers fire again. What was due in between is not made up for. */

@@ -464,12 +464,17 @@ export async function connectToServer(address: ServerAddress): Promise<NoesisCon
     followRequests: (listener, clientId) =>
       followWhole<readonly ClientRequest[]>("followRequests", [clientId], listener),
     answerRequest: request("answerRequest"),
+    proposeReviewRule: request("proposeReviewRule"),
     readSubAgents: request("readSubAgents"),
     inspectSubAgent: request("inspectSubAgent"),
     getSubAgentTranscript: request("getSubAgentTranscript"),
     followSubAgents: (sessionId, listener, after) =>
       follow("followSubAgents", (sequence) => [sessionId, sequence], listener, after),
+    readServerState: request("readServerState"),
     listTriggers: request("listTriggers"),
+    listTriggerRuns: request("listTriggerRuns"),
+    updateTrigger: request("updateTrigger"),
+    checkTrigger: request("checkTrigger"),
     setTriggerEnabled: request("setTriggerEnabled"),
     runTrigger: request("runTrigger"),
     markTriggerRead: request("markTriggerRead"),

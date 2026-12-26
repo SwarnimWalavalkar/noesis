@@ -1070,6 +1070,103 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
     ]);
   }, 30_000);
 
+  test("what a trigger did stays readable after a rename and after its file is gone, and can be allowed for good", async () => {
+    const answer = "The note is written.\n\nIt has two parts:\n- one\n- two";
+    const rule = "The trigger `wiper` may empty first.txt without asking.";
+    const { home, listen, connect } = await startServer(
+      async ({ context, lastUserText }) =>
+        lastUserText.includes("Wipe") && context.messages.at(-1)?.role !== "toolResult"
+          ? controlledToolCallResponse("shell", { command: "echo wiped > first.txt" }, randomUUID())
+          : answer,
+      {
+        review: ({ lastUserText }) =>
+          JSON.stringify(
+            lastUserText.includes("write_rule")
+              ? { rule }
+              : { verdict: "flag", reason: "It overwrites a file." },
+          ),
+        triggers: { checkMs: 5, now: () => new Date() },
+      },
+    );
+    await listen();
+    const { port } = await connect();
+    let state: UnattendedState = { unread: [] };
+    port.followUnattended((next) => (state = next));
+    const until = async (expectation: () => Promise<void> | void) =>
+      await vi.waitFor(expectation, { timeout: 10_000 });
+    const pathOf = (name: string) => join(home, "triggers", `${name}.md`);
+    const trigger = async (name: string, prompt: string, ...lines: readonly string[]) =>
+      await writeFile(
+        pathOf(name),
+        ["---", "source: cron", 'schedule: "0 0 1 1 *"', ...lines, "---", prompt, ""].join("\n"),
+      );
+    const newest = async (name: string) => (await port.listTriggerRuns(name))[0];
+    const run = async (name: string, expected: string) => {
+      await port.runTrigger(name);
+      await until(async () => expect(await newest(name)).toMatchObject({ state: expected }));
+    };
+    const unread = () => state.unread.map((result) => `${String(result.trigger)} ${result.outcome}`);
+    await trigger("note", "Write the note.");
+    await trigger("quiet", "Write it quietly.", "notify: failures");
+    await trigger("wiper", "Wipe the file.");
+
+    await run("quiet", "completed");
+    await run("note", "completed");
+    await until(() => expect(unread()).toEqual(["note completed"]));
+    expect(await port.listTriggerRuns("note")).toEqual([
+      {
+        runId: expect.any(Number),
+        at: expect.any(String),
+        startedBy: "user",
+        state: "completed",
+        sessionId: expect.any(String),
+        startedAt: expect.any(String),
+        finishedAt: expect.any(String),
+        text: answer,
+        unread: true,
+      },
+    ]);
+
+    await port.updateTrigger("note", { description: "Keeps the notes" });
+    for (const [name, to] of [
+      ["note", "quiet"],
+      ["note", "../note"],
+      ["reflect", "mirror"],
+    ] as const)
+      await expect(port.updateTrigger(name, { name: to })).rejects.toThrow();
+    await port.updateTrigger("note", { name: "notes" });
+    expect(await readFile(pathOf("notes"), "utf8")).toMatch(/Keeps the notes[^]*Write the note\.\n$/u);
+    await expect(stat(pathOf("note"))).rejects.toThrow("ENOENT");
+    expect(await newest("notes")).toMatchObject({ text: answer, unread: true });
+    await until(() => expect(unread()).toEqual(["notes completed"]));
+
+    // The rule is shown first, and only the user's decision writes it.
+    await run("wiper", "approval");
+    const [request] = await port.listRequests();
+    expect(request).toMatchObject({ trigger: "wiper", sessionTitle: "wiper" });
+    const requestId = request?.requestId ?? "";
+    expect(await port.proposeReviewRule(requestId)).toEqual({ status: "proposed", rule });
+    const rules = async () => await readFile(join(home, "review-rules.md"), "utf8");
+    expect(await rules()).not.toContain(rule);
+    await port.answerRequest(requestId, { kind: "action", result: { action: "approve", keepRule: true } });
+    await until(async () => expect(await newest("wiper")).toMatchObject({ state: "completed" }));
+    expect(await rules()).toMatch(/## My own rules[^]*\n- The trigger `wiper` may empty first\.txt/u);
+
+    await until(() => expect(unread().toSorted()).toEqual(["notes completed", "wiper completed"]));
+    await port.markTriggerRead();
+    await until(() => expect(unread()).toEqual([]));
+    await run("notes", "completed");
+    await until(() => expect(unread()).toEqual(["notes completed"]));
+    await rm(pathOf("notes"));
+    await until(() => expect(unread()).toEqual([]));
+    expect((await port.listTriggers()).at(-1)).toMatchObject({
+      name: "notes",
+      deleted: true,
+      lastRun: { state: "completed" },
+    });
+    expect((await port.listTriggerRuns("notes")).map(({ text }) => text)).toEqual([answer, answer]);
+  }, 30_000);
+
   test("a signed webhook starts a turn that sees it as data, once, and every other request starts nothing", async () => {
     const prompts: ControlledPiPrompt[] = [];
     const reviewed: string[] = [];
@@ -1197,7 +1294,9 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
       prompt: "Look at the event of pr.",
       enabled: true,
       webhook: { path: "/hooks/pr", scheme: "github", secret: "gh", secretIsSet: true },
+      refused: { at: expect.any(String), reason: "size", count: 1 },
     });
+    expect((await summary("chat"))?.refused).toMatchObject({ reason: "timestamp", count: 1 });
     expect(await summary("unset")).toMatchObject({
       error: expect.stringContaining("noesis triggers secret unset"),
       webhook: { secretIsSet: false },

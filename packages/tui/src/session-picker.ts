@@ -15,9 +15,13 @@ import {
   type OverlayHandle,
   type SelectListTheme,
   type TUI,
+  visibleWidth,
+  wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
+import { overlayRow, overlayRule, pad } from "./overlay-frame.ts";
 import type { TuiServer } from "./server-link.ts";
 import { ANSI, elideText, safeTerminalText, styled } from "./theme.ts";
+import { localTime, oneLine, since } from "./triggers.ts";
 
 export interface TuiStartOptions {
   /** Where new sessions work, and whose sessions are offered. Without it, the home's own workspace and every session. */
@@ -85,22 +89,15 @@ const shortTrailId = (trailId: string): string => {
   return `${trailId.slice(0, separator + 1)}${trailId.slice(separator + 1, separator + 9)}`;
 };
 
-const singleLine = (text: string): string => safeTerminalText(text).replace(/\s+/g, " ").trim();
-
 export function createSessionPickerItems(summaries: readonly TrailSummary[]): readonly SessionPickerItem[] {
   return [...summaries].sort(compareTrailRecency).map((summary) => {
     const timestamp = `${summary.updatedAt.slice(0, 10)} ${summary.updatedAt.slice(11, 16)}Z`;
     const model = `${summary.provider}/${summary.model}`;
     // A generated or chosen title names the session better than its latest message.
-    const title = singleLine(
+    const title = oneLine(
       (summary.titled ? summary.title : undefined) || summary.preview || summary.title || "Untitled session",
     );
-    const preview = [
-      ...(summary.unread ? ["unread"] : []),
-      ...(summary.trigger === undefined ? [] : [`trigger ${singleLine(summary.trigger)}`]),
-      // The session of a trigger is called after it, so what it did says more.
-      summary.trigger === undefined ? title : singleLine(summary.preview) || title,
-    ].join(" · ");
+    const preview = [...(summary.unread ? ["unread"] : []), title].join(" · ");
     return {
       value: summary.trailId,
       label: `${shortTrailId(summary.trailId)}  ${timestamp}  ${summary.status}  ${model}  ${summary.turnCount}t/${summary.messageCount}m`,
@@ -108,6 +105,32 @@ export function createSessionPickerItems(summaries: readonly TrailSummary[]): re
     };
   });
 }
+
+const MAX_TRIGGER_WIDTH = 32;
+/** The sessions of triggers, by the trigger and the time. Their titles only repeat the trigger. */
+export function createTriggerSessionItems(
+  summaries: readonly TrailSummary[],
+  now: number,
+): readonly SessionPickerItem[] {
+  const sorted = [...summaries].sort(compareTrailRecency);
+  const names = sorted.map(({ trigger, title }) => elideText(oneLine(trigger ?? title), MAX_TRIGGER_WIDTH));
+  const ages = sorted.map(({ updatedAt }) => since(updatedAt, now));
+  const widest = (texts: readonly string[]): number =>
+    Math.max(0, ...texts.map((text) => visibleWidth(text)));
+  const [nameWidth, ageWidth] = [widest(names), widest(ages)];
+  return sorted.map((summary, index) => ({
+    value: summary.trailId,
+    label: `${pad(names[index] ?? "", nameWidth)}  ${pad(ages[index] ?? "", ageWidth)}  ${localTime(summary.updatedAt)}`,
+    description: elideText(
+      [...(summary.unread ? ["new"] : []), oneLine(summary.preview) || "nothing said yet"].join(" · "),
+      120,
+    ),
+  }));
+}
+
+/** The frame, the heading, and the rule below it. */
+const PICKER_FRAME_LINES = 4;
+const PICKER_HEIGHT_SHARE = 0.9;
 
 export function sessionPickerVisibleCount(height: number): number {
   // Two heading rows plus a possible SelectList scroll indicator must always fit.
@@ -135,11 +158,11 @@ export function createTuiSessionPickerOrchestration(input: {
   readonly currentTrailId?: () => string | undefined;
   readonly directory?: string | undefined;
 }): TuiSessionPickerOrchestration {
-  const listSessions = async (startedBy?: "trigger"): Promise<readonly TrailSummary[]> =>
-    await input.runtime.listTrailSummaries({
-      ...inDirectory(input.directory),
-      ...(startedBy && { startedBy }),
-    });
+  /** Triggers belong to the home, so their sessions are listed for every project. */
+  const listSessions = async (startedBy?: "trigger"): Promise<readonly SessionPickerItem[]> =>
+    startedBy
+      ? createTriggerSessionItems(await input.runtime.listTrailSummaries({ startedBy }), Date.now())
+      : createSessionPickerItems(await input.runtime.listTrailSummaries(inDirectory(input.directory)));
   let handle: OverlayHandle | undefined;
   let finish: ((trailId: string | undefined) => void) | undefined;
   let active: Promise<string | undefined> | undefined;
@@ -154,7 +177,13 @@ export function createTuiSessionPickerOrchestration(input: {
     resolve?.(trailId);
   };
   const open = async (options: { readonly startTui?: boolean }): Promise<string | undefined> => {
-    let items = createSessionPickerItems(await listSessions());
+    /** The sessions of triggers are a list of their own, so they never push the user's away. */
+    let startedBy: "trigger" | undefined;
+    let items = await listSessions();
+    if (items.length === 0) {
+      startedBy = "trigger";
+      items = await listSessions(startedBy);
+    }
     if (items.length === 0) throw noSavedSessions(input.runtime, input.directory);
     if (disposed) return undefined;
     const selection = new Promise<string | undefined>((resolve) => {
@@ -163,14 +192,28 @@ export function createTuiSessionPickerOrchestration(input: {
     let confirmation: SessionPickerItem | undefined;
     let notice: string | undefined;
     let deleting = false;
-    /** The sessions of triggers are a list of their own, so they never push the user's away. */
-    let startedBy: "trigger" | undefined;
+    /** The columns inside the frame, known once it is drawn. */
+    let columns = Number.POSITIVE_INFINITY;
+    const guidance = (): readonly string[] =>
+      (confirmation
+        ? [
+            confirmation.label,
+            "Delete this session? Learning and audit records are kept.",
+            deleting ? "Deleting…" : "d again to delete · esc keep",
+          ]
+        : [
+            ...(notice ? [notice] : []),
+            `↑/↓ move · enter resume · d delete · tab ${startedBy ? "yours" : "triggers"} · esc cancel`,
+          ]
+      ).flatMap((line) => wrapTextWithAnsi(line, columns));
+    /** What fits inside the frame, with the two rows the list reserves for itself. */
+    const listHeight = (): number => {
+      const height = input.height();
+      const outer = Math.min(height - 2, Math.floor(height * PICKER_HEIGHT_SHARE));
+      return Math.max(1, outer - PICKER_FRAME_LINES - guidance().length) + 2;
+    };
     const createPicker = (): ResponsiveSessionPicker => {
-      const next = createResponsiveSessionPicker(
-        items,
-        () => Math.max(1, input.height() - (confirmation || notice ? 5 : 2)),
-        input.theme,
-      );
+      const next = createResponsiveSessionPicker(items, listHeight, input.theme);
       next.onSelect = (item) => settle(item.value);
       next.onCancel = () => settle(undefined);
       return next;
@@ -179,9 +222,10 @@ export function createTuiSessionPickerOrchestration(input: {
     const switchList = (): void => {
       const next = startedBy ? undefined : "trigger";
       void listSessions(next).then(
-        (summaries) => {
+        (listed) => {
           startedBy = next;
-          items = createSessionPickerItems(summaries);
+          items = listed;
+          notice = undefined;
           picker = createPicker();
           input.tui.requestRender();
         },
@@ -212,10 +256,10 @@ export function createTuiSessionPickerOrchestration(input: {
         .deleteTrail(selected.value)
         .then(async () => await listSessions(startedBy));
       void deletion.then(
-        (summaries) => {
+        (listed) => {
           deleting = false;
           confirmation = undefined;
-          items = createSessionPickerItems(summaries);
+          items = listed;
           if (items.length === 0 && !startedBy) {
             settle(undefined);
             return;
@@ -241,20 +285,26 @@ export function createTuiSessionPickerOrchestration(input: {
         focused = value;
       },
       render(width) {
-        const guidance = confirmation
-          ? [
-              confirmation.label,
-              "Delete this session? Learning and audit records are kept.",
-              deleting ? "Deleting…" : "d again to delete · esc keep",
-            ]
-          : [
-              `↑/↓ move · enter resume · d delete · tab ${startedBy ? "yours" : "triggers"} · esc cancel`,
-              ...(notice ? [notice] : []),
-            ];
+        columns = Math.max(1, width - 4);
+        const row = (line: string): string => overlayRow(line, width, input.colorEnabled);
+        const dim = (line: string): string => styled(input.colorEnabled, ANSI.dim, line);
+        const list =
+          items.length === 0
+            ? [
+                startedBy
+                  ? "Triggers have not started any session yet."
+                  : "You have no saved session here yet.",
+              ]
+            : undefined;
         return [
-          `${styled(input.colorEnabled, `${ANSI.bold}${ANSI.cyan}`, "NOESIS")}  ${styled(input.colorEnabled, ANSI.dim, startedBy ? "sessions that triggers started" : "resume a session")}`,
-          ...guidance.map((line) => styled(input.colorEnabled, ANSI.dim, elideText(line, width))),
-          ...(items.length === 0 ? ["Triggers have not started any session."] : picker.render(width)),
+          overlayRule(width, input.colorEnabled, "╭", "╮"),
+          row(
+            `${styled(input.colorEnabled, `${ANSI.bold}${ANSI.cyan}`, "NOESIS")}  ${dim(startedBy ? "sessions that triggers started, in every project" : "resume a session")}`,
+          ),
+          ...(list ?? picker.render(columns)).map(row),
+          overlayRule(width, input.colorEnabled, "├", "┤"),
+          ...guidance().map((line) => row(dim(line))),
+          overlayRule(width, input.colorEnabled, "╰", "╯"),
         ];
       },
       handleInput(data) {
@@ -283,8 +333,8 @@ export function createTuiSessionPickerOrchestration(input: {
     };
     handle = input.tui.showOverlay(overlay, {
       anchor: "center",
-      width: "92%",
-      maxHeight: "90%",
+      width: "100%",
+      maxHeight: `${PICKER_HEIGHT_SHARE * 100}%`,
       margin: 1,
     });
     handle.focus();

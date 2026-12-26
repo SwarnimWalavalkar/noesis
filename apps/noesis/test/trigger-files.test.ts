@@ -1,17 +1,18 @@
 import { expect, test } from "vitest";
 import { nextDue, parseTriggerFile, scheduleInWords } from "../src/trigger-files.ts";
-import { isSignedBy } from "../src/webhooks.ts";
+import { refusalOf } from "../src/webhooks.ts";
 
 test("signatures match the examples that GitHub, Slack, and Standard Webhooks publish", () => {
   const check = (
-    scheme: Parameters<typeof isSignedBy>[0],
+    scheme: Parameters<typeof refusalOf>[0],
     secret: string,
     at: number,
     text: string,
     headers: Record<string, string>,
   ) =>
-    [text, `${text} `].map((body) =>
-      isSignedBy(scheme, { headers, body: Buffer.from(body) }, secret, new Date(at * 1_000)),
+    [text, `${text} `].map(
+      (body) =>
+        refusalOf(scheme, { headers, body: Buffer.from(body) }, secret, new Date(at * 1_000)) === undefined,
     );
   expect(
     check("github", "It's a Secret to Everybody", 0, "Hello, World!", {

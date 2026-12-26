@@ -155,20 +155,30 @@ describe("Noesis CLI grammar", { timeout: CLI_TEST_TIMEOUT_MS }, () => {
     }
   });
 
-  test("documents continue ordering and strict non-interactive semantics in help", async () => {
-    const result = await runCli(["--help"]);
-
-    expect(result.code).toBe(0);
-    expect(result.output).toContain("Defaults to ~/.noesis");
-    expect(result.output).toContain("--home PATH overrides NOESIS_HOME");
-    expect(result.output).toContain("Codex default: gpt-5.6-sol");
-    expect(result.output).toContain("Pair with --model when changing providers");
-    expect(result.output).toContain("Reasoning level (default: high)");
-    expect(result.output).toContain("noesis --continue");
-    expect(result.output).toContain("most recently active session of this directory");
-    expect(result.output).toContain("full trail ID ascending on ties");
-    expect(result.output).toContain("still marked running is not recovered or resumed automatically");
-    expect(result.output).toContain("--trust-workspace");
+  test("help is short, and each subject says the rest", async () => {
+    const short = await runCli(["--help"]);
+    expect(short.code).toBe(0);
+    expect(short.output.split("\n").length).toBeLessThan(32);
+    for (const [args, parts] of [
+      [
+        ["help", "sessions"],
+        ["most recently active session of this directory", "full trail ID ascending on ties"],
+      ],
+      [["server"], ["noesis server restart", "noesis server install"]],
+      [
+        ["triggers", "--help"],
+        ["noesis triggers runs NAME", "noesis triggers check NAME"],
+      ],
+      [
+        ["agent", "--help"],
+        ["Codex default: gpt-5.6-sol", "Reasoning level (default: high)"],
+      ],
+      [["config", "--help"], ["--home PATH overrides NOESIS_HOME"]],
+    ] as const) {
+      const result = await runCli(args);
+      expect(result.code, result.output).toBe(0);
+      for (const part of parts) expect(result.output).toContain(part);
+    }
   });
 
   test("defaults to the current OS user's global Noesis home", async () => {

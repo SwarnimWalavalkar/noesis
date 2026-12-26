@@ -61,7 +61,7 @@ describe("CLI argument grammar", () => {
       message: "Unexpected onboard argument unexpected",
     },
     {
-      args: ["help", "unexpected"],
+      args: ["help", "server", "unexpected"],
       message: "Unexpected help argument unexpected",
     },
     {

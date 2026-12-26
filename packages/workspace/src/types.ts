@@ -125,6 +125,33 @@ export interface TriggerRunRecord {
   readonly skipped?: { readonly at: string; readonly reason: string };
 }
 
+/** One run of a trigger, or one time it did not run. */
+export interface TriggerHistoryRecord {
+  /** Counts up in the order in which they were recorded. */
+  readonly runId: number;
+  readonly at: string;
+  readonly startedBy: "schedule" | "webhook" | "user";
+  readonly state: "queued" | "running" | "completed" | "failed" | "stopped" | "skipped";
+  /** Missing when it opened none, and when that session was deleted. */
+  readonly sessionId?: string;
+  readonly startedAt?: string;
+  readonly finishedAt?: string;
+  /** A line about how it ended, or why it was skipped. */
+  readonly detail?: string;
+  /** The last message of a completed run, whole. */
+  readonly reply?: string;
+}
+
+/** Why a webhook request was not taken. Nothing of the request itself is kept. */
+export type WebhookRefusal = "signature" | "timestamp" | "id" | "size";
+export interface WebhookRefusalRecord {
+  readonly trigger: string;
+  readonly reason: WebhookRefusal;
+  readonly count: number;
+  /** When it happened last. */
+  readonly at: string;
+}
+
 /** A webhook delivery that was acknowledged and has no inbox item yet. */
 export interface ReceivedDeliveryRecord {
   readonly trigger: string;
@@ -715,8 +742,11 @@ export interface OperationalRepositories {
   };
   readonly triggers: {
     readonly listRuns: () => Promise<readonly TriggerRunRecord[]>;
+    /** The runs and skips of one trigger, newest first. */
+    readonly listHistory: (name: string, limit: number) => Promise<readonly TriggerHistoryRecord[]>;
     readonly recordFire: (fire: {
       readonly name: string;
+      readonly startedBy: TriggerHistoryRecord["startedBy"];
       readonly scheduledAt: string;
       readonly intentId: string;
       readonly sessionId: string;
@@ -724,15 +754,43 @@ export interface OperationalRepositories {
     }) => Promise<void>;
     readonly recordSkip: (skip: {
       readonly name: string;
+      readonly startedBy: TriggerHistoryRecord["startedBy"];
       readonly scheduledAt: string;
       readonly reason: string;
     }) => Promise<void>;
+    /** The item of a run was taken back before its turn began. */
+    readonly recordTakenBack: (run: {
+      readonly intentId: string;
+      readonly at: string;
+      readonly reason: string;
+    }) => Promise<void>;
+    /** Resolves to false when the item is of no recorded run. */
     readonly recordResult: (result: {
       readonly intentId: string;
+      readonly turnId?: string;
       readonly result: "completed" | "failed";
       readonly detail?: string;
       readonly finishedAt: string;
+    }) => Promise<boolean>;
+    /** Work that followed from the last run in a session ended, and says more than the run's own turn. */
+    readonly recordLaterResult: (result: {
+      readonly sessionId: string;
+      readonly trigger: string;
+      readonly turnId: string;
+      readonly result: "completed" | "failed";
+      readonly detail: string;
+      readonly finishedAt: string;
     }) => Promise<void>;
+    /** Everything that is recorded under one name, and the sessions it started, goes to another. */
+    readonly rename: (from: string, to: string) => Promise<void>;
+    /** Forgets runs from before a time, but not the last ones of the triggers to keep. */
+    readonly deleteRuns: (request: {
+      readonly before: string;
+      readonly keep: readonly string[];
+    }) => Promise<void>;
+    readonly recordRefusal: (refusal: Omit<WebhookRefusalRecord, "count">) => Promise<void>;
+    /** Newest first. */
+    readonly listRefusals: () => Promise<readonly WebhookRefusalRecord[]>;
     /** The queued and running items that triggers put in any session, oldest first. */
     readonly listOpenItems: () => Promise<
       readonly {
@@ -781,6 +839,10 @@ export interface OperationalRepositories {
     readonly pause: (pause: { readonly reason: string; readonly at: string }) => Promise<void>;
     /** Ends the pause and starts counting what is spent from zero. */
     readonly resume: () => Promise<void>;
+    /** What was spent since a time, as far as it is still counted. */
+    readonly getSpend: (
+      since: string,
+    ) => Promise<{ readonly dollars: number; readonly unpricedTokens: number }>;
     /** Adds one model call, forgets everything before `since`, and resolves to the sum that is left. */
     readonly recordSpend: (spend: {
       readonly dollars: number;

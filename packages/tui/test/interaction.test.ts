@@ -356,8 +356,21 @@ describe("TUI elicitation requests", () => {
     };
     const requests = createClientRequestStore();
     const terminal = createTestTerminal();
+    const runtime = createInMemoryTestRuntime(agent, requests);
+    const rule = "The trigger `toucher` may run `make clean` without asking.";
     const running = startNoesisTui(
-      createInMemoryTestRuntime(agent, requests),
+      {
+        ...runtime,
+        followRequests: (listener) =>
+          runtime.followRequests((pending) =>
+            listener(
+              pending.map((request) =>
+                request.sessionId === "trail_toucher" ? { ...request, trigger: "toucher" } : request,
+              ),
+            ),
+          ),
+        proposeReviewRule: async () => ({ status: "proposed", rule }),
+      },
       { onShutdown: async () => requests.shutdown() },
       terminal,
     );
@@ -371,7 +384,7 @@ describe("TUI elicitation requests", () => {
     };
     const [review, approve, deny] = ["\u0012", "\u0019", "\u000e"];
     const nested = Array.from({ length: 60 }).reduce<JsonValue>((inner) => [inner], "deepest");
-    const ask = (command: string) =>
+    const ask = (command: string, sessionId = "trail_elsewhere") =>
       requests.ask.approveAction(
         {
           tool: "shell.run",
@@ -383,12 +396,12 @@ describe("TUI elicitation requests", () => {
           reason: "It deletes a directory.",
         },
         new AbortController().signal,
-        { sessionId: "trail_elsewhere", turnId: "turn" },
+        { sessionId, turnId: "turn" },
       );
     const filler = Array.from({ length: 80 }, (_, index) => `echo ${String(index)}`);
     const first = ask(["echo a\u202eb\u200b", ...filler, "rm -rf ./data"].join("\n"));
-    const second = ask("make clean");
-    await shows("2 actions wait for your approval · ctrl+r review · oldest in another session");
+    const second = ask("make clean", "trail_toucher");
+    await shows("2 actions wait for your approval · ctrl+r review · oldest from another session");
 
     // Recalling and sending the last prompt, and every other key of the composer, leaves them waiting.
     for (const key of ["\u001b[A", ENTER, approve, deny, "y", ENTER]) terminal.send(key);
@@ -402,7 +415,7 @@ describe("TUI elicitation requests", () => {
       "An action waits for your approval",
       "Tool: shell.run",
       "Working directory: /work/app",
-      "Session: another session, trail_elsewhere",
+      "Session: another session",
       "The reviewer model's opinion: It deletes a directory.",
       // Characters that could disguise the command are written out.
       "echo a\\u{202e}b\\u{200b}",
@@ -437,14 +450,19 @@ describe("TUI elicitation requests", () => {
 
     // The next one opens only when asked for, so a held key cannot decide it too.
     terminal.send(approve);
-    await shows("1 action waits for your approval");
+    await shows("1 action from trigger toucher waits for your approval");
     expect(await requests.listRequests()).toHaveLength(1);
     press(review);
     await shows("make clean");
     press(" ");
     await shows("ctrl+y approve and run it");
+    // The rule is read in full on a screen of its own before the same key keeps it.
+    press("\u0014");
+    await shows("The trigger `toucher` may run `make clean` without asking.");
+    await shows("ctrl+y approve, run it, and keep the rule");
+    for (const key of [ENTER, "y"]) terminal.send(key);
     press(approve);
-    await expect(second).resolves.toEqual({ action: "approve" });
+    await expect(second).resolves.toEqual({ action: "approve", keepRule: true });
     await vi.waitFor(async () => expect(await requests.listRequests()).toHaveLength(0));
     terminal.send("\u0015");
     terminal.type("/quit\n");
@@ -463,6 +481,8 @@ describe("TUI elicitation requests", () => {
     );
     const { trailId } = await base.startTrail({ title: "morning" });
     let enabled = true;
+    const longName = "a-name-as-long-as-a-trigger-file-may-have-".padEnd(64, "x");
+    let name = longName;
     let state: UnattendedState = {
       unread: [
         {
@@ -481,7 +501,6 @@ describe("TUI elicitation requests", () => {
     };
     const read: string[] = [];
     const actions: string[] = [];
-    const longName = "a-name-as-long-as-a-trigger-file-may-have-".padEnd(64, "x");
     const terminal = createTestTerminal();
     const running = startNoesisTui(
       {
@@ -509,7 +528,7 @@ describe("TUI elicitation requests", () => {
             lastRun: { at: "2026-03-02T08:00:00.000Z", state: "completed", sessionId: trailId },
           },
           {
-            name: longName,
+            name,
             path: `/home/triggers/${longName}.md`,
             enabled: true,
             prompt: "Say what changed. ".repeat(30),
@@ -521,12 +540,40 @@ describe("TUI elicitation requests", () => {
             },
           },
         ],
+        listTriggerRuns: async () => [
+          {
+            runId: 3,
+            at: "2026-03-02T08:00:00.000Z",
+            startedBy: "schedule",
+            state: "completed",
+            sessionId: trailId,
+            startedAt: "2026-03-02T08:00:00.000Z",
+            finishedAt: "2026-03-02T08:01:00.000Z",
+            text: [
+              "The whole answer with wide text 変更.",
+              ...Array.from({ length: 60 }, (_, index) => `Line ${String(index)} of the answer.`),
+              "That was the last line.",
+            ].join("\n"),
+          },
+          {
+            runId: 2,
+            at: "2026-03-01T08:00:00.000Z",
+            startedBy: "webhook",
+            state: "skipped",
+            text: "Its last run was still going.",
+            unread: true,
+          },
+        ],
+        updateTrigger: async (from, change) => {
+          actions.push(`${from} ${JSON.stringify(change)}`);
+          if ("name" in change) name = change.name;
+        },
         runTrigger: async (name) => {
           actions.push(`run ${name}`);
           return { status: "started", sessionId: trailId };
         },
-        markTriggerRead: async (name) => {
-          actions.push(`read ${name}`);
+        markTriggerRead: async (name, runId) => {
+          actions.push(["read", name, runId].filter((part) => part !== undefined).join(" "));
           change({ ...state, unread: state.unread.filter(({ trigger }) => trigger !== name) });
         },
         setTriggerEnabled: async (_name, next) => void (enabled = next),
@@ -569,23 +616,44 @@ describe("TUI elicitation requests", () => {
     await shows("morning runs now", seen);
     expect(actions).toEqual(["read morning", "run morning"]);
 
-    terminal.send("\u001b[B");
-    for (const columns of [80, 120]) {
-      seen = terminal.output.length;
-      terminal.resize(columns, 40);
-      await shows("A long result", seen);
-      const panel = stripVTControlCharacters(terminal.output.slice(seen))
-        .split(/\r?\n/u)
-        .filter((line) => /^[╭├│╰]/u.test(line));
-      expect(panel.length).toBeGreaterThan(15);
-      for (const line of panel) {
-        expect(visibleWidth(line)).toBe(columns);
-        expect(line).toMatch(/[╮┤│╯]$/u);
+    /** Draws again in both widths. Every row ends in the frame. */
+    const fits = async (text: string): Promise<void> => {
+      for (const columns of [80, 120]) {
+        seen = terminal.output.length;
+        terminal.resize(columns, 40);
+        await shows(text, seen);
+        const panel = stripVTControlCharacters(terminal.output.slice(seen))
+          .split(/\r?\n/u)
+          .filter((line) => /^[╭├│╰]/u.test(line));
+        expect(panel.length).toBeGreaterThan(15);
+        for (const line of panel) {
+          expect(visibleWidth(line)).toBe(columns);
+          expect(line).toMatch(/[╮┤│╯]$/u);
+        }
       }
-    }
+    };
+    terminal.send("\u001b[B");
+    await fits("A long result");
+    terminal.type("n");
+    await fits("New name: ");
+    terminal.send("\u0015");
+    terminal.type("short");
+    terminal.send(ENTER);
+    await vi.waitFor(() => expect(actions.at(-1)).toBe(`${longName} {"name":"short"}`));
+
+    // The runs of a trigger stay in the panel. Reaching one reads it, and only `o` opens its session.
+    seen = terminal.output.length;
+    terminal.send(ENTER);
+    await fits("The whole answer with wide text 変更.");
+    expect(terminal.output).not.toContain("That was the last line.");
+    for (let page = 0; page < 5; page += 1) terminal.send(" ");
+    await shows("That was the last line.");
+    terminal.send("\u001b[B");
+    await fits("Its last run was still going.");
+    expect(actions.at(-1)).toBe("read short 2");
     terminal.send("\u001b[A");
     seen = read.length;
-    terminal.send(ENTER);
+    terminal.type("o");
     await vi.waitFor(() => expect(read.slice(seen)).toEqual([trailId]));
     terminal.type("/quit\n");
     await running;

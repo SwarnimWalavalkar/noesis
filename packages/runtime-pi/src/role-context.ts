@@ -10,7 +10,15 @@ const DEFAULT_EVIDENCE_REFS = 64;
 const isolatedRoleMessageNames = {
   session_compactor: ["compaction_input"],
   session_titler: ["first_message"],
-  action_reviewer: ["review_rules", "turn", "instruction", "denied_actions", "recent_actions", "action"],
+  action_reviewer: [
+    "review_rules",
+    "turn",
+    "instruction",
+    "denied_actions",
+    "recent_actions",
+    "task",
+    "action",
+  ],
   reflector: [
     "settled_turn",
     "current_capabilities",
