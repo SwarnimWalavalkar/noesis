@@ -38,6 +38,8 @@ return { readme, status };
 
 ## Searching session history
 
+To go through everything that happened since a time, or since the last run of a trigger, use `tools.history.digest`. The `noesis` skill explains it. To find one thing, search:
+
 `tools.history.search_sessions` is a stemmed keyword search ranked by BM25. It does not match by meaning, and no model reranks its results. You are the semantic layer:
 
 - Write the words the evidence would contain, not a description of it. Any term may match, and documents matching more terms rank higher.

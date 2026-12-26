@@ -227,7 +227,7 @@ export function createTriggerStateStore(database: WorkspaceDatabase): Operationa
       database.transaction(() => {
         db.prepare("UPDATE trigger_runs SET trigger_name = ? WHERE trigger_name = ?").run(to, from);
         // What a deleted trigger of that name left gives way.
-        for (const table of ["webhook_deliveries", "webhook_refusals", "unread_results"])
+        for (const table of ["webhook_deliveries", "webhook_refusals", "unread_results", "turn_reads"])
           db.prepare(`UPDATE OR REPLACE ${table} SET trigger_name = ? WHERE trigger_name = ?`).run(to, from);
         db.prepare(`UPDATE sessions SET
              title = CASE WHEN title = ?2 THEN ?1 ELSE title END,

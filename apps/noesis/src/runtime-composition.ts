@@ -96,11 +96,13 @@ import {
   type SessionToolDefinition,
 } from "@noesis/intelligence";
 import {
+  AMBIENT_REFLECTION_ACTOR_ID,
   type CapabilityProgramLibrary,
   ProgramPromotionDecisionSchema,
   createCapabilityLearningModule,
   createSessionReview,
   createCapabilityPublisher,
+  triggerActorId,
 } from "@noesis/learning";
 import { createMcpToolDefinitions } from "@noesis/mcp";
 import {
@@ -226,13 +228,14 @@ import { createSessionTools, SessionTitleSchema, type SessionPort } from "./sess
 import {
   createReflection,
   dryRunTrigger,
-  isReflection,
+  createOutcomesTool,
   readReflectionStatus,
   recordInsteadOfRunning,
   type Reflection,
   reviewForDryRun,
 } from "./reflection.ts";
 import { compareDryRun } from "./reflection-comparison.ts";
+import { createTurnDigest, type TurnReader } from "./turn-digest.ts";
 import { sessionReviewNotices } from "./session-review-notices.ts";
 import { createMcpManagementTools } from "./mcp-management-tools.ts";
 import { createCapabilityTools } from "./capability-tools.ts";
@@ -729,8 +732,8 @@ const SILENT_RUN_RETENTION_MS = 7 * 24 * 60 * 60_000;
  * triggers goes back as far.
  */
 const DELIVERY_RETENTION_MS = 30 * 24 * 60 * 60_000;
-const REFUSED_IN_PASS =
-  "This action needs the user's decision, so it did not run. A reflection pass does not wait for it: go on without it, and say in your last message what you wanted to do and why.";
+const REFUSED_BY_TRIGGER =
+  "This action needs the user's decision, so it did not run. The trigger file says not to wait for them: go on without it, and say in your last message what you wanted to do and why.";
 const REFUSED_IN_DRY_RUN = "This is a dry run, which asks for no approval, so it did not run.";
 const REFLECTS_PER_TURN = "reflection.mode is per-turn, so Noesis reflects after each turn instead.";
 const SessionTriggerSchema = z.object({
@@ -1573,6 +1576,34 @@ export async function createApplicationRuntimeComposition(
     if (!turn) throw new Error(`Subagent ${agentId} has no recorded origin turn`);
     return { sessionId: turn.sessionId, turnId: turn.turnId };
   };
+  const now = options.triggers?.now ?? (() => new Date());
+  const digest = createTurnDigest({
+    workspace,
+    now,
+    triggers: async () => (await unattended?.describeTriggers()) ?? [],
+    unread: () => unattended?.unread() ?? [],
+  });
+  /** Who started a turn, the trigger behind it, and what it reads past turns as. */
+  const originOf = async ({ sessionId, turnId }: Required<RequestOrigin>) => {
+    const trail = await loadTrail(sessionId);
+    const prompt = await workspace.operational.messages.get(`${turnId}:user`);
+    const startedBy = prompt && turnStartedBy(prompt);
+    // The item of the turn itself, because another trigger may wake the session while an agent still works.
+    const asked = prompt && metadataString(prompt, "sourceIntentId");
+    const behind =
+      startedBy === "user"
+        ? undefined
+        : ((asked && triggerOf(asked)) ?? unattended?.triggerBehind(sessionId) ?? trail.trigger?.name);
+    const dryRun = startedBy === "user" ? undefined : trail.trigger?.dryRun;
+    const reader: TurnReader = {
+      sessionId,
+      turnId,
+      // An agent that writes later goes on with the work, and only the run itself moves its trigger.
+      trigger: startedBy === "trigger" || dryRun ? behind : undefined,
+      dryRun,
+    };
+    return { startedBy, behind, reader };
+  };
   /** One call of the reviewer's model about a session's work, with the route it uses. */
   const askReviewer = async <Answer>(
     sessionId: string,
@@ -1677,24 +1708,19 @@ export async function createApplicationRuntimeComposition(
     const { project } = plan;
     if (!project) throw new Error(`Frozen turn plan ${plan.planId} names no project`);
     const origin = await workOrigin(plan);
-    const originTrail = await loadTrail(origin.sessionId);
-    const prompt = await workspace.operational.messages.get(`${origin.turnId}:user`);
-    const startedBy = prompt && turnStartedBy(prompt);
+    const { startedBy, behind, reader } = await originOf(origin);
     // Only its trigger starts a pass. A turn that the user or another agent starts in its session is an
     // ordinary one, except that in a dry run nothing happens that the user did not ask for there.
-    const isPassTurn = isReflection(originTrail) && startedBy === "trigger";
-    const isDryRun = originTrail.trigger?.dryRun !== undefined && startedBy !== "user";
-    const reflects = isPassTurn || isDryRun;
-    const isPass = reflects && !plan.subAgentActor;
+    const isPassTurn = reader.trigger === REFLECTION_TRIGGER && startedBy === "trigger";
+    const isDryRun = reader.dryRun !== undefined;
     const callsBefore = continuedTurns.get(plan.turnId);
-    // The item of the turn itself, because another trigger may wake the session while an agent still works.
-    const asked = prompt && metadataString(prompt, "sourceIntentId");
-    const behind =
-      startedBy === "user"
-        ? undefined
-        : ((asked && triggerOf(asked)) ??
-          unattended?.triggerBehind(origin.sessionId) ??
-          originTrail.trigger?.name);
+    const dryRun = isDryRun ? { madeBefore: await digest.capabilitiesMadeBefore(reader) } : undefined;
+    const hasRead = async (turnId: string): Promise<boolean> => await digest.hasRead(plan, turnId);
+    const refuseFlagged = isDryRun
+      ? REFUSED_IN_DRY_RUN
+      : behind !== undefined && (await unattended?.refusesFlagged(behind))
+        ? REFUSED_BY_TRIGGER
+        : undefined;
     /** The turn's frozen catalog, once it is built below. Every action is reviewed after that. */
     let reviewedTools: readonly ReviewedTool[] = [];
     const reviewAction = reviewActions(
@@ -1705,14 +1731,8 @@ export async function createApplicationRuntimeComposition(
         tools: () => reviewedTools,
       })
         .addOptional(plan.subAgentActor ? { subAgentId: plan.subAgentActor.agentId } : undefined)
-        .addOptional(
-          reflects
-            ? {
-                reflectionPass: isPassTurn,
-                refuseFlagged: isDryRun ? REFUSED_IN_DRY_RUN : REFUSED_IN_PASS,
-              }
-            : undefined,
-        )
+        .addOptional(isPassTurn || isDryRun ? { reflectionPass: isPassTurn } : undefined)
+        .addOptional(refuseFlagged === undefined ? undefined : { refuseFlagged })
         .addOptional(behind === undefined ? undefined : { trigger: behind })
         .addOptional(
           callsBefore
@@ -2822,23 +2842,27 @@ export async function createApplicationRuntimeComposition(
       publisher: capabilityPublisher,
       programResolver: foregroundCapabilityProgramResolver,
       isSubAgentExecution: (executionId) => subAgentExecutionIds.has(executionId),
-      ...(isPass && {
-        pass: {
-          projectOf: async (sessionIds: ReadonlySet<string>) => {
-            const projects = new Map<string, ProjectRef>();
-            for (const sessionId of sessionIds) {
-              const root = (await workspace.operational.sessions.get(sessionId))?.projectRoot;
-              const worked = root === undefined ? homeProject : projectRef(root);
-              projects.set(worked.projectId, worked);
+      hasRead,
+      lookBack: () =>
+        !plan.subAgentActor && (isPassTurn || isDryRun || digest.looksBack(plan.sessionId))
+          ? {
+              actorId:
+                behind === undefined || behind === REFLECTION_TRIGGER
+                  ? AMBIENT_REFLECTION_ACTOR_ID
+                  : triggerActorId(behind),
+              projectOf: async (sessionIds: ReadonlySet<string>) => {
+                const projects = new Map<string, ProjectRef>();
+                for (const sessionId of sessionIds) {
+                  const root = (await workspace.operational.sessions.get(sessionId))?.projectRoot;
+                  const worked = root === undefined ? homeProject : projectRef(root);
+                  projects.set(worked.projectId, worked);
+                }
+                return projects.size === 1 ? projects.values().next().value : undefined;
+              },
+              wasGiven: (turnId: string) => digest.wasGiven(plan.sessionId, turnId),
             }
-            return projects.size === 1 ? projects.values().next().value : undefined;
-          },
-          wasGiven: (turnId: string) => reflection.wasGiven(plan.sessionId, turnId),
-          ...(isDryRun && {
-            dryRun: { madeBefore: await reflection.capabilitiesMadeBefore(originTrail) },
-          }),
-        },
-      }),
+          : undefined,
+      ...(dryRun && { dryRun }),
     });
     const skillLoadTool = defineTool({
       name: "skills.load",
@@ -3527,7 +3551,16 @@ export async function createApplicationRuntimeComposition(
       ...localWorkTools,
       ...capabilityTools,
       skillLoadTool,
-      ...(reflects ? reflection.tools(plan.sessionId, originTrail, isPass) : []),
+      digest.tool(reader, plan.subAgentActor === undefined),
+      ...(plan.subAgentActor
+        ? []
+        : [
+            createOutcomesTool(
+              createConditionalObject({ workspace, now, hasRead })
+                .addOptional(dryRun && { dryRun })
+                .finish(),
+            ),
+          ]),
       historyOpenSessionTool,
       agentsSpawnTool,
       agentsSendTool,
@@ -4202,7 +4235,9 @@ export async function createApplicationRuntimeComposition(
           ),
         ),
       }),
-      ...(isPass && { shownInFull: (text: string) => reflection.shownInFull(plan.sessionId, text) }),
+      ...(!plan.subAgentActor && {
+        shownInFull: (text: string) => digest.shownInFull(plan.sessionId, text),
+      }),
       saveModelOutput: async (text: string) => {
         const artifact = await workspace.artifacts.writeArtifact({
           path: `model-output/${plan.sessionId}/${plan.turnId}/${sha256(text)}.json`,
@@ -5183,12 +5218,7 @@ export async function createApplicationRuntimeComposition(
     idle: coordinator?.idle ?? nothing,
     stop: coordinator?.stop ?? nothing,
   });
-  const reflection: Reflection = createReflection({
-    workspace,
-    now: options.triggers?.now ?? (() => new Date()),
-    triggers: async () => (await unattended?.describeTriggers()) ?? [],
-    unread: () => unattended?.unread() ?? [],
-  });
+  const reflection: Reflection = createReflection({ workspace, now, digest });
   if (!reflectsPerTurn) await reflection.seed(triggersRoot);
   const homeProject = await prepareHomeProject(options.config.home);
   await workspace.operational.sessions.fillMissingProjects(homeProject.root);
@@ -6555,7 +6585,13 @@ export async function createApplicationRuntimeComposition(
       );
       await recordCapabilityFileEdits(trailId);
       // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
-      const madeBefore = inputOrigin && (await reflection.capabilitiesMadeBefore(running));
+      const madeBefore =
+        inputOrigin &&
+        (await digest.capabilitiesMadeBefore({
+          dryRun: running.trigger?.dryRun,
+          trigger: running.trigger?.name,
+        }));
+      const trigger = unattended?.triggerBehind(trailId);
       const plan = await planner.planAndAdmit(
         createConditionalObject({
           sessionId: trailId,
@@ -6573,8 +6609,11 @@ export async function createApplicationRuntimeComposition(
             requestTokenBudget: contextTokenBudget,
             subAgentDefaults,
             baseSystemPrompt:
-              inputOrigin && unattended?.triggerBehind(trailId) !== undefined
-                ? `${BASE_SYSTEM_PROMPT}\n\n${triggeredTurnPrompt(isReflection(running) && inputOrigin.kind === "trigger")}`
+              inputOrigin && trigger !== undefined
+                ? `${BASE_SYSTEM_PROMPT}\n\n${triggeredTurnPrompt(
+                    running.trigger?.dryRun !== undefined ||
+                      ((await unattended?.refusesFlagged(trigger)) ?? false),
+                  )}`
                 : BASE_SYSTEM_PROMPT,
           } as const)
           .finish(),
@@ -6648,7 +6687,7 @@ export async function createApplicationRuntimeComposition(
     runOptions: RunTurnOptions,
     interactionControl: TurnInteractionControl,
   ): Promise<TurnResult> => {
-    const { trailId, turnId, inputOrigin } = turn;
+    const { trailId, turnId } = turn;
     const trail = await loadTrail(trailId);
     if (trail.runtime !== agent.name)
       throw agentRunNotResumable(`it ran on ${trail.runtime} and Noesis now uses ${agent.name}`);
@@ -6673,7 +6712,7 @@ export async function createApplicationRuntimeComposition(
       (entry) => entry.turnId === turnId,
     );
     continuedTurns.set(turnId, new Map(calls.map((call) => [call.toolCallId, call])));
-    if (inputOrigin?.kind === "trigger" && isReflection(trail)) await reflection.restore(trailId, turnId);
+    await digest.restore((await originOf({ sessionId: trailId, turnId })).reader);
     const running = await serializedTrailWrite(trailId, () =>
       Object.freeze({ ...getTrail(trailId), status: "running" as const }),
     );
@@ -6753,7 +6792,7 @@ export async function createApplicationRuntimeComposition(
   });
   /** The turns from before a restart that have not gone on yet, by session. */
   const continuesLater = new Map<string, string>();
-  let finishPass: (sessionId: string, turnId: string, completed: boolean) => Promise<void>;
+  let finishReading: (sessionId: string, turnId: string, completed: boolean) => Promise<void>;
   const publishInteraction = (event: TurnInteractionEvent): void => {
     sessionEvents.publish(event);
     // Only now is the session idle and the item settled, so the next one may start there too.
@@ -6836,7 +6875,7 @@ export async function createApplicationRuntimeComposition(
         await report("failed", error instanceof Error ? error.message : String(error));
         throw error;
       } finally {
-        if (origin?.kind === "trigger") await finishPass(sessionId, turnId, completed);
+        await finishReading(sessionId, turnId, completed);
       }
     },
     steer: async (sessionId, text, attachments = []) => {
@@ -6922,15 +6961,12 @@ export async function createApplicationRuntimeComposition(
     );
     return running.filter((_, index) => origins[index]?.sessionId === sessionId);
   };
-  /** A pass ends with the turn of its trigger. One that left agents at work did not complete. */
-  finishPass = async (sessionId, turnId, completed) => {
-    const trail = trailStates.get(sessionId);
-    if (!isReflection(trail)) return;
-    await reflection.finish(sessionId, turnId, {
-      completed: completed && (await runningSubAgents(sessionId)).length === 0,
-      dryRun: trail?.trigger?.dryRun !== undefined,
-    });
-  };
+  /** A run ends with the turn of its trigger. One that left agents at work did not complete. */
+  finishReading = async (sessionId, turnId, completed) =>
+    await digest.finish(
+      (await originOf({ sessionId, turnId })).reader,
+      async () => completed && (await runningSubAgents(sessionId)).length === 0,
+    );
   /** A session that a trigger may wake: one a client can open. */
   const wakeableSession = async (sessionId: string) => {
     const session = await workspace.operational.sessions.get(sessionId);
@@ -6999,7 +7035,6 @@ export async function createApplicationRuntimeComposition(
     },
     reflection: {
       name: REFLECTION_TRIGGER,
-      since: reflection.since,
       reasonNotToRun: async () =>
         reflectsPerTurn
           ? REFLECTS_PER_TURN
@@ -7033,6 +7068,7 @@ export async function createApplicationRuntimeComposition(
         silence: SILENT,
         deletedAt: now,
       });
+      await workspace.operational.turnReads.forget(triggers);
     },
     followed: sessionEvents.followed,
     waiting: async () =>
@@ -7142,7 +7178,7 @@ export async function createApplicationRuntimeComposition(
   const reflect: NoesisClientPort["reflect"] = async (request = {}) => {
     const { dryRun } = request;
     if (!dryRun && reflectsPerTurn) throw new Error(REFLECTS_PER_TURN);
-    const turns = await reflection.waitingTurns(dryRun?.since);
+    const turns = await reflection.waitingTurns(dryRun);
     if (turns === 0) return { status: "nothing_new" };
     const file = await unattendedWork.readTrigger(REFLECTION_TRIGGER);
     const sessionId = await unattendedWork.runNow({
@@ -7158,7 +7194,7 @@ export async function createApplicationRuntimeComposition(
             .finish(),
           dryRun ? dryRunTrigger(dryRun.since) : { name: REFLECTION_TRIGGER },
         );
-        if (dryRun) reflection.beginDryRun(trailId, turns);
+        if (dryRun) digest.beginDryRun(trailId, turns);
         return { sessionId: trailId };
       },
     });
@@ -7176,14 +7212,17 @@ export async function createApplicationRuntimeComposition(
     const { phase, pending } = await interactions.inspect(sessionId);
     if (phase !== "idle" || pending.length > 0 || (await runningSubAgents(sessionId)).length > 0)
       return undefined;
-    const read = reflection.readDryRun(sessionId);
+    const read = digest.readDryRun(sessionId);
     if (!read) throw new Error("Noesis restarted since this dry run. Run it again to compare.");
     return await compareDryRun(workspace, {
       sessionId,
       directory: projectOf(trail).root,
       shown: read.shown,
       waiting: read.waiting,
-      madeBefore: await reflection.capabilitiesMadeBefore(trail),
+      madeBefore: await digest.capabilitiesMadeBefore({
+        trigger: trail.trigger.name,
+        dryRun: trail.trigger.dryRun,
+      }),
     });
   };
   const interact: NoesisRuntime["interact"] = async (trailId, command, interactionOptions) => {

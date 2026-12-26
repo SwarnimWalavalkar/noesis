@@ -336,6 +336,11 @@ function proposedActivationMode(
 const evidenceKindLabel = capabilityEvidenceLabel;
 /** The actor ambient reflection publishes as. */
 export const AMBIENT_REFLECTION_ACTOR_ID = "automatic-learning-organ";
+const TRIGGER_ACTOR = "trigger:";
+/** Who publishes when the loop of a trigger looks back at earlier turns. */
+export const triggerActorId = (trigger: string): string => `${TRIGGER_ACTOR}${trigger}`;
+const isLoop = ({ actorId }: ActorRef): boolean =>
+  actorId === AMBIENT_REFLECTION_ACTOR_ID || actorId.startsWith(TRIGGER_ACTOR);
 /** An always-active Capability enters every turn's prompt, so its guidance must stay short. */
 export const ALWAYS_GUIDANCE_MAX_CHARACTERS = 2_000;
 
@@ -675,9 +680,9 @@ export function createCapabilityPublisher(options: CreateCapabilityPublisherOpti
         feedback: decisionFeedback(binding, decision.reason, "restore_request"),
       });
       if (updated.status !== "stale")
-        // Ambient reflection restoring a revision does not override the user's unapplied edits.
+        // A loop that restores a revision does not override the user's unapplied edits.
         await syncWorkingDocument(binding.capabilityId, {
-          userChoseRevision: context.actor.actorId !== AMBIENT_REFLECTION_ACTOR_ID,
+          userChoseRevision: !isLoop(context.actor),
         });
       return Object.freeze({
         status: updated.status === "stale" ? ("stale" as const) : ("restored" as const),

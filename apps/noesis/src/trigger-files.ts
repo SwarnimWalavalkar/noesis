@@ -60,6 +60,8 @@ const common = {
    */
   session: z.string().trim().min(1).max(100).default("fresh"),
   project: z.string().refine(isAbsolute, "must be an absolute directory").exactOptional(),
+  /** Whether an action that needs the user waits for them, or is refused and the run goes on. */
+  flagged: z.enum(["wait", "refuse"]).default("wait"),
   enabled: z
     .enum(["true", "false"])
     .default("true")
@@ -77,6 +79,8 @@ const TriggerSettingsSchema = z.discriminatedUnion("source", [
     source: z.literal("cron"),
     schedule: z.string().min(1),
     timezone,
+    /** What becomes of due times when Noesis did not run or was paused, or the computer slept. */
+    missed: z.enum(["skip", "run-once"]).default("skip"),
     ...common,
   }),
   z.strictObject({ source: z.literal("once"), at: z.string(), timezone, ...common }),
@@ -175,6 +179,20 @@ export function nextDue(settings: CronSettings, after: Date): Date | undefined {
   return new Date(instantOrJumpEnd(timezone, shown.getTime()));
 }
 
+/**
+ * The last due time after `after` and not after `until`. It looks back a longer time only when a shorter
+ * one has none, because a schedule may have been due very often since a time long ago.
+ */
+export function lastDue(settings: CronSettings, after: Date, until: Date): Date | undefined {
+  for (let span = 60 * 60_000; ; span *= 8) {
+    const start = until.getTime() - span;
+    const from = start > after.getTime() ? new Date(start) : after;
+    let last: Date | undefined;
+    for (let due = nextDue(settings, from); due && due <= until; due = nextDue(settings, due)) last = due;
+    if (last || from === after) return last;
+  }
+}
+
 /** Seconds may follow the minute, because a time that was counted from now often has them. */
 const AT = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}(?::\d{2})?)(Z|[+-]\d{2}:\d{2})?$/u;
 /** The one time a trigger is due. Undefined when `at` is no time. Without an offset it is local time. */
@@ -268,7 +286,17 @@ export function parseTriggerFile(path: string, text: string): TriggerFile {
     if (frontmatterValue(value) === undefined)
       return invalid(`${field}: the quotes of its value do not match`);
   }
-  const parsed = TriggerSettingsSchema.safeParse(settingsOf(document.fields));
+  const written = settingsOf(document.fields);
+  // The file of a home from before these two settings has neither.
+  const parsed = TriggerSettingsSchema.safeParse(
+    name === REFLECTION_TRIGGER
+      ? {
+          flagged: "refuse",
+          ...(written["source"] === "cron" ? { missed: "run-once" } : undefined),
+          ...written,
+        }
+      : written,
+  );
   if (!parsed.success)
     return invalid(
       parsed.error.issues

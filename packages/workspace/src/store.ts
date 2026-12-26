@@ -45,7 +45,7 @@ import {
 import { z } from "zod";
 import { createWorkspaceAuthorityBoundary } from "./authority-state.ts";
 import { closeRun, createRunJournalStore } from "./run-journals.ts";
-import { createReflectionStateStore } from "./reflection-state.ts";
+import { createReflectionStateStore, createTurnReadStore } from "./reflection-state.ts";
 import { createTriggerStateStore } from "./trigger-state.ts";
 import { createBackup, inspectWorkspaceIntegrity } from "./backup.ts";
 import { createCapabilityLifecycleStore } from "./capability-lifecycle.ts";
@@ -4392,6 +4392,7 @@ function createOperationalRepositories(
     }),
     triggers: createTriggerStateStore(database),
     reflection: createReflectionStateStore(database),
+    turnReads: createTurnReadStore(database),
     codeExecutions: Object.freeze({
       get: async (executionId: string) =>
         decodeOptional(

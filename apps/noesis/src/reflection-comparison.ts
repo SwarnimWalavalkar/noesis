@@ -7,10 +7,11 @@ import {
 } from "@noesis/learning";
 import { CAPABILITY_REFLECTION_JOB_KIND, SESSION_REVIEW_JOB_KIND } from "@noesis/runtime";
 import { writtenFileContent } from "@noesis/tools";
-import type { NoesisWorkspaceStore, ToolCallRecord } from "@noesis/workspace";
+import { type NoesisWorkspaceStore, REFLECTION_TRIGGER, type ToolCallRecord } from "@noesis/workspace";
 import { z } from "zod";
 import { listJobs } from "./learning-report.ts";
-import { ErrorSchema, OutcomeOutputSchema } from "./reflection.ts";
+import { OutcomeOutputSchema } from "./reflection.ts";
+import { ErrorSchema } from "./turn-digest.ts";
 
 const LINES = 40;
 const WRITTEN_CHARACTERS = 1_500;
@@ -175,9 +176,12 @@ export async function compareDryRun(
       ),
     );
   const byPasses = new Set(
-    (await operational.reflection.listPassCalls({ tool: "capabilities.record_outcomes" })).flatMap(
-      recordedBy,
-    ),
+    (
+      await operational.turnReads.listRunCalls({
+        trigger: REFLECTION_TRIGGER,
+        tool: "capabilities.record_outcomes",
+      })
+    ).flatMap(recordedBy),
   );
   const allRecorded = (
     await Promise.all(Array.from(inWindow, async (turnId) => await capabilities.listTurnOutcomes(turnId)))

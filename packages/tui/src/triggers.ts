@@ -80,6 +80,9 @@ const NOTIFY = {
 export const notifyInWords = ({ notify }: Pick<TriggerSummary, "notify">): string =>
   NOTIFY[notify ?? "always"];
 
+export const MAKES_UP_FOR_MISSED = "runs once for the times it missed";
+export const REFUSES_FLAGGED = "an action that needs you is refused, and the run goes on";
+
 /** Everything there is to say about one trigger, as `noesis triggers` prints it. */
 export function describeTrigger(trigger: TriggerSummary, now = Date.now()): readonly string[] {
   const { error, webhook, project, session, wakes, nextRun, lastRun, skipped, refused, deleted } = trigger;
@@ -109,6 +112,8 @@ export function describeTrigger(trigger: TriggerSummary, now = Date.now()): read
     ),
     ...fact("skipped", skipped && `${localTime(skipped.at)} · ${skipped.reason}`),
     ...fact("alerts", trigger.notify && notifyInWords(trigger)),
+    ...fact("missed", trigger.makesUpForMissed && MAKES_UP_FOR_MISSED),
+    ...fact("flagged", trigger.refusesFlagged && REFUSES_FLAGGED),
     ...fact("project", project),
     ...fact("session", session),
     ...fact("wakes", wakes && wakesInWords(wakes)),

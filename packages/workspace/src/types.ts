@@ -162,12 +162,27 @@ export interface ReceivedDeliveryRecord {
   readonly body: ArtifactFileRef;
 }
 
-/** The name of the trigger that runs reflection. The turns it starts are never part of what it reads. */
+/** The name of the trigger that runs reflection. */
 export const REFLECTION_TRIGGER = "reflect";
 /** Starts the idempotency key of the job that reflects on one turn, before its session and turn. */
 export const PER_TURN_REFLECTION_KEY = "capability-reflection";
 
-/** A turn that ended, in the order reflection reads them. */
+/** Which settled turns to read. */
+export interface TurnWindow {
+  /** Those after this sequence. */
+  readonly after?: number | undefined;
+  /** Those that settled at this time or later. */
+  readonly since?: string | undefined;
+  /** Those of sessions in this project. */
+  readonly project?: string | undefined;
+  /**
+   * The trigger they are read for. Turns that it started itself are left out. For reflection without
+   * `since`, those that reflection after each turn already learned from are left out too.
+   */
+  readonly reader?: string | undefined;
+}
+
+/** A turn that ended, in the order they settled. */
 export interface SettledTurnRecord {
   readonly turnId: string;
   readonly sessionId: string;
@@ -932,34 +947,39 @@ export interface OperationalRepositories {
      * before the first one that reflection after each turn was still to learn from.
      */
     readonly seed: (seededAt: string) => Promise<void>;
-    /**
-     * Settled turns in the order they settled, without those that a pass started. Without `since`,
-     * also without those that reflection after each turn already learned from.
-     */
-    readonly listTurns: (window: {
-      readonly after?: number | undefined;
-      readonly since?: string | undefined;
-      readonly limit: number;
-    }) => Promise<readonly SettledTurnRecord[]>;
-    readonly countTurns: (window: {
-      readonly after?: number | undefined;
-      readonly since?: string | undefined;
-    }) => Promise<number>;
+  };
+  readonly turnReads: {
+    /** Settled turns in the order they settled. */
+    readonly list: (window: TurnWindow & { readonly limit: number }) => Promise<readonly SettledTurnRecord[]>;
+    readonly count: (window: TurnWindow) => Promise<number>;
     readonly turnAt: (sequence: number) => Promise<SettledTurnRecord | undefined>;
     readonly sequenceOf: (turnId: string) => Promise<number | undefined>;
     /** The turn before this one in its session. */
     readonly previousTurn: (turn: SettledTurnRecord) => Promise<SettledTurnRecord | undefined>;
-    /** The completed calls of one tool in the turns of passes that settled after a turn. No dry runs. */
-    readonly listPassCalls: (query: {
+    /** The sequence of the last turn that had settled before a time. 0 is before every turn. */
+    readonly lastBefore: (time: string) => Promise<number>;
+    /**
+     * The completed calls of one tool in the turns that a trigger started and that settled after a
+     * turn. No dry runs.
+     */
+    readonly listRunCalls: (query: {
+      readonly trigger: string;
       readonly tool: string;
       readonly after?: number;
     }) => Promise<readonly ToolCallRecord[]>;
-    readonly completePass: (pass: {
+    /** How far completed runs of a trigger read. Nothing before the first one that read. */
+    readonly readTo: (trigger: string, project?: string) => Promise<number | undefined>;
+    /** Moves that place forward. It never goes back. */
+    readonly complete: (read: {
+      readonly trigger: string;
+      readonly project?: string | undefined;
+      readonly readTo: number;
       readonly turnId: string;
-      readonly covered: number;
       readonly turns: number;
       readonly finishedAt: string;
     }) => Promise<void>;
+    /** Deletes the places of triggers that are gone. */
+    readonly forget: (keep: readonly string[]) => Promise<void>;
   };
   readonly codeExecutions: {
     readonly get: (executionId: string) => Promise<CodeExecutionRecord | undefined>;

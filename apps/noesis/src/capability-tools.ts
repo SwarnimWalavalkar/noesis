@@ -26,7 +26,6 @@ import {
   CapabilityPublicationResultSchema,
   type CapabilityProgramLibrary,
   type CapabilityPublisher,
-  AMBIENT_REFLECTION_ACTOR_ID,
 } from "@noesis/learning";
 import { defineTool, type ToolDefinition } from "@noesis/tools";
 import { folderProgramFilesForExport } from "./program-library.ts";
@@ -325,16 +324,36 @@ export interface CreateCapabilityToolsOptions {
   readonly publisher: CapabilityPublisher;
   readonly programResolver: Pick<CapabilityProgramLibrary, "resolve">;
   readonly isSubAgentExecution: (executionId: string) => boolean;
-  /** Set in a reflection pass, whose decisions rest on earlier turns and not on itself. */
-  readonly pass?: {
-    /** The one project that these sessions worked in, if it is one. */
-    readonly projectOf: (sessionIds: ReadonlySet<string>) => Promise<ProjectRef | undefined>;
-    /** Whether the digest gave the pass this turn. It can cite no other. */
-    readonly wasGiven: (turnId: string) => boolean;
-    /** A decision gets every check and is not published. Capabilities made since then do not exist for it. */
-    readonly dryRun?: { readonly madeBefore: string | undefined };
-  };
+  /** Whether this turn has read another one, which has ended. It can cite no other. */
+  readonly hasRead: (turnId: string) => Promise<boolean>;
+  /**
+   * Set for a turn that looks back at the turns since the last run of its trigger, once it does. Its
+   * decisions rest on those turns and not on itself.
+   */
+  readonly lookBack: () =>
+    | {
+        /** Who publishes. */
+        readonly actorId: string;
+        /** The one project that these sessions worked in, if it is one. */
+        readonly projectOf: (sessionIds: ReadonlySet<string>) => Promise<ProjectRef | undefined>;
+        /** Whether the digest gave it this turn, which leaves out the trigger's own. */
+        readonly wasGiven: (turnId: string) => boolean;
+      }
+    | undefined;
+  /** A decision gets every check and is not published. Capabilities made since then do not exist for it. */
+  readonly dryRun?: { readonly madeBefore: string | undefined };
 }
+
+/** Whether a recorded decision rests on earlier turns, or changes nothing. */
+const citesTurns = (request: unknown): boolean =>
+  z
+    .object({
+      input: z.union([
+        z.object({ evidenceTurns: z.array(z.string()).min(1) }),
+        z.object({ decision: z.literal("no_change") }),
+      ]),
+    })
+    .safeParse(request).success;
 
 function definitionInspection(definition: CapabilityDefinition) {
   return Object.freeze({
@@ -696,7 +715,7 @@ export function createCapabilityTools(options: CreateCapabilityToolsOptions): re
     name: "capabilities.refine",
     label: "Refine Capability",
     description:
-      "Publish one complete foreground Capability decision exactly as authored. The host supplies authoritative turn evidence and performs immutable recording, stale-write checks, gating, and binding updates without another model call. evidenceTurns cites other turns the decision rests on. A reflection pass may publish several decisions and must cite turns for each.",
+      "Publish one complete foreground Capability decision exactly as authored. The host supplies authoritative turn evidence and performs immutable recording, stale-write checks, gating, and binding updates without another model call. evidenceTurns cites earlier turns the decision rests on. Each must have ended, and this turn must have read it, with history.digest or another history tool, or in this session. A turn may publish one decision that rests on itself, and any number that cite earlier turns. A turn that a trigger started and that read on from its last run with history.digest must cite turns from there for each decision.",
     inputSchema: CapabilityRefineInputSchema,
     outputSchema: CapabilityPublicationResultSchema,
     effect: (decision) => ({
@@ -732,23 +751,35 @@ export function createCapabilityTools(options: CreateCapabilityToolsOptions): re
         );
       const { evidenceTurns = [], ...decision } =
         input.decision === "no_change" ? { ...input, evidenceTurns: undefined } : input;
-      const { pass } = options;
-      if (pass) {
-        if (decision.decision !== "no_change" && evidenceTurns.length === 0)
-          throw new Error("A reflection pass must cite the turns its decision rests on in evidenceTurns");
-        const other = evidenceTurns.find((turnId) => !pass.wasGiven(turnId));
-        if (other !== undefined)
+      const lookBack = options.lookBack();
+      for (const turnId of evidenceTurns) {
+        if (lookBack && !lookBack.wasGiven(turnId))
           throw new Error(
-            `Turn ${other} is not one that reflection.digest gave this pass, so it cannot cite it`,
+            `Turn ${turnId} is not one that history.digest gave this turn, so it cannot cite it`,
           );
-        const hiddenSince = pass.dryRun?.madeBefore;
-        if (hiddenSince !== undefined && "capabilityId" in decision) {
-          const definition = await options.workspace.capabilities.getDefinition(decision.capabilityId);
-          if (definition && definition.createdAt >= hiddenSince)
-            throw new Error(`Unknown capability ${decision.capabilityId}`);
-        }
-      } else if (refinementCalls[0]?.toolCallId !== context.callId)
-        throw new Error("Only one foreground Capability decision may be published per turn");
+        if (!(await options.hasRead(turnId)))
+          throw new Error(
+            turnId === options.plan.turnId
+              ? "evidenceTurns is for earlier turns. A decision that rests on this one leaves it out"
+              : `Turn ${turnId} has not ended, or this turn has not read it, so it cannot cite it`,
+          );
+      }
+      if (decision.decision !== "no_change" && evidenceTurns.length === 0) {
+        if (lookBack)
+          throw new Error(
+            "This turn looks back at earlier ones, so it must cite those its decision rests on in evidenceTurns",
+          );
+        if (refinementCalls.find((call) => !citesTurns(call.request))?.toolCallId !== context.callId)
+          throw new Error(
+            "Only one Capability decision of a turn may rest on that turn. Cite earlier turns that you read in evidenceTurns for any other",
+          );
+      }
+      const hiddenSince = options.dryRun?.madeBefore;
+      if (hiddenSince !== undefined && "capabilityId" in decision) {
+        const definition = await options.workspace.capabilities.getDefinition(decision.capabilityId);
+        if (definition && definition.createdAt >= hiddenSince)
+          throw new Error(`Unknown capability ${decision.capabilityId}`);
+      }
       const userMessage = await options.workspace.operational.messages.get(`${options.plan.turnId}:user`);
       if (
         !userMessage ||
@@ -773,7 +804,6 @@ export function createCapabilityTools(options: CreateCapabilityToolsOptions): re
             (left.sequence ?? 0) - (right.sequence ?? 0) || left.createdAt.localeCompare(right.createdAt),
         )
         .slice(-31);
-      const reflects = pass !== undefined;
       const sessionIds = new Set<string>();
       for (const turnId of evidenceTurns) {
         const message = await options.workspace.operational.messages.get(`${turnId}:user`);
@@ -783,7 +813,7 @@ export function createCapabilityTools(options: CreateCapabilityToolsOptions): re
       const evidenceRefs = Object.freeze(
         [
           ...new Set(
-            reflects && evidenceTurns.length > 0 ? evidenceTurns : [options.plan.turnId, ...evidenceTurns],
+            lookBack && evidenceTurns.length > 0 ? evidenceTurns : [options.plan.turnId, ...evidenceTurns],
           ),
         ].map((turnId) => ({
           kind: "database_row" as const,
@@ -791,7 +821,7 @@ export function createCapabilityTools(options: CreateCapabilityToolsOptions): re
           rowId: `${turnId}:user`,
         })),
       );
-      const callRefs = (reflects ? [] : priorCalls).map((call) => ({
+      const callRefs = (lookBack ? [] : priorCalls).map((call) => ({
         kind: "database_row" as const,
         table: "tool_calls" as const,
         rowId: call.toolCallId,
@@ -802,8 +832,8 @@ export function createCapabilityTools(options: CreateCapabilityToolsOptions): re
           : decision.decision === "change_binding"
             ? decision.scope
             : undefined;
-      const reflected = await pass?.projectOf(sessionIds);
-      if (reflects && (scope === "current_session" || (scope === "current_project" && !reflected)))
+      const reflected = await lookBack?.projectOf(sessionIds);
+      if (lookBack && (scope === "current_session" || (scope === "current_project" && !reflected)))
         throw new Error(
           "Cite turns of one project only to publish for that project, and never for one session",
         );
@@ -818,13 +848,13 @@ export function createCapabilityTools(options: CreateCapabilityToolsOptions): re
           sessionId: options.plan.sessionId,
           evidenceRefs: [...evidenceRefs, ...callRefs],
           actor: Object.freeze({
-            actorId: reflects ? AMBIENT_REFLECTION_ACTOR_ID : "foreground-capability-author",
+            actorId: lookBack?.actorId ?? "foreground-capability-author",
             kind: "noesis" as const,
           }),
           interpretation,
-          // A pass looks Programs up in the project its decision is for, not in its own.
-          ...(reflects ? undefined : { programResolver: options.programResolver }),
-          ...(pass?.dryRun && { checkOnly: true }),
+          // A look back finds Programs in the project its decision is for, not in its own.
+          ...(lookBack ? undefined : { programResolver: options.programResolver }),
+          ...(options.dryRun && { checkOnly: true }),
         },
         context.signal,
       );

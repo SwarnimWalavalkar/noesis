@@ -24,7 +24,9 @@ import {
   describeCheck,
   distance,
   localTime,
+  MAKES_UP_FOR_MISSED,
   notifyInWords,
+  REFUSES_FLAGGED,
   onceInWords,
   oneLine,
   refusalInWords,
@@ -300,6 +302,8 @@ export function renderTriggersPanel(
       ...(isReadable
         ? [
             ...field("alerts", `${notifyInWords(trigger)} (notify: ${trigger.notify ?? "always"})`),
+            ...(trigger.makesUpForMissed ? field("missed", MAKES_UP_FOR_MISSED) : []),
+            ...(trigger.refusesFlagged ? field("flagged", REFUSES_FLAGGED) : []),
             ...field(
               "session",
               trigger.wakes !== undefined
