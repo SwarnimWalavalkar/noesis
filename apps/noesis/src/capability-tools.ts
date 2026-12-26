@@ -850,10 +850,7 @@ export function createCapabilityTools(options: CreateCapabilityToolsOptions): re
             kind: "noesis" as const,
           }),
           interpretation,
-          // What a look back decides for another project resolves there. This turn froze only its own.
-          ...(reflected && reflected.projectId !== options.project.projectId
-            ? undefined
-            : { programResolver: options.programResolver }),
+          programResolver: options.programResolver,
           ...(options.dryRun && { checkOnly: true }),
         },
         context.signal,

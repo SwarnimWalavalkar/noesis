@@ -1933,8 +1933,14 @@ export async function createApplicationRuntimeComposition(
     });
     const foregroundCapabilityProgramResolver: Pick<CapabilityProgramLibrary, "resolve"> = Object.freeze({
       resolve: async (mode, name, requestedProject, scope) => {
-        if (requestedProject.projectId !== project.projectId || requestedProject.root !== project.root)
-          throw new Error(`Capability program library cannot cross project ${project.projectId}`);
+        const isOwn =
+          requestedProject.projectId === project.projectId && requestedProject.root === project.root;
+        // A look back may decide for another project. This turn froze the global Programs, not that project's.
+        if (!isOwn && scope !== "global") {
+          const theirs = await capabilityPrograms.resolve(mode, name, requestedProject, "project");
+          if (theirs || scope === "project") return theirs;
+          return await foregroundCapabilityProgramResolver.resolve(mode, name, requestedProject, "global");
+        }
         // Capability effects pin saved Programs. A folder's Programs already belong to its Capability.
         const stored =
           mode === "script"
