@@ -28,6 +28,7 @@ export type {
   SessionRecord,
   SessionStatus,
   SettledTurnRecord,
+  TurnWindow,
   AgentMailboxMessageRecord,
   SubAgentModelCallRecord,
   SubAgentRecord,

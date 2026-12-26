@@ -1029,6 +1029,24 @@ export function createCapabilityLifecycleStore(
           capabilityRevisionId: requiredString(row, "capability_revision_id"),
         }),
       );
+  const listLearnedFromTurn: CapabilityLifecycleStore["listLearnedFromTurn"] = async (turnId) =>
+    db
+      // The search in the text only keeps most revisions from being parsed.
+      .prepare(`SELECT DISTINCT capability_id FROM capability_revisions
+        WHERE instr(revision_json, ?1) > 0 AND EXISTS (
+          SELECT 1 FROM json_each(revision_json, '$.revision.evidenceRefs')
+          WHERE json_extract(value, '$.table') = 'messages' AND json_extract(value, '$.rowId') = ?1
+        ) ORDER BY capability_id`)
+      .all(`${turnId}:user`)
+      .map((row) => requiredString(row, "capability_id"));
+  const listPublishedSince: CapabilityLifecycleStore["listPublishedSince"] = async (since) =>
+    db
+      .prepare(`SELECT bindings.* FROM capability_bindings AS bindings
+        JOIN capability_revisions AS revisions
+          ON revisions.capability_revision_id = json_extract(bindings.revision_json, '$.capabilityRevisionId')
+        WHERE revisions.created_at >= ? ORDER BY revisions.created_at, revisions.capability_revision_id`)
+      .all(since)
+      .flatMap((row) => decodeBinding(row) ?? []);
   const listTurnOutcomes: CapabilityLifecycleStore["listTurnOutcomes"] = async (turnId) =>
     db
       .prepare("SELECT * FROM capability_outcomes WHERE turn_id = ? ORDER BY created_at, outcome_id")
@@ -1101,6 +1119,8 @@ export function createCapabilityLifecycleStore(
     recordLoads,
     loadCounts,
     listTurnLoads,
+    listLearnedFromTurn,
+    listPublishedSince,
     listTurnOutcomes,
     trackRecords,
     listOutcomes,

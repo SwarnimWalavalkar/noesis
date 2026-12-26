@@ -172,6 +172,8 @@ If no check fails, answer exactly [silent].
 | `timezone`    | An IANA time zone. The default is the one of the computer that runs Noesis.                                                                                                                                                                                                                                                                                          |
 | `session`     | `fresh`, the default, gives every run a new session. The ID of one of your sessions [wakes that session](#wait-and-go-on-in-the-same-conversation). Any other name is one session that the runs of this trigger share.                                                                                                                                               |
 | `project`     | The absolute directory the run works in. The default is `<home>/workspace`.                                                                                                                                                                                                                                                                                          |
+| `missed`      | What becomes of due times when the server was not running, triggers were paused, or the computer slept. `skip`, the default, drops them. `run-once` runs once for all of them as soon as it can. Only for `source: cron`.                                                                                                                                            |
+| `flagged`     | What becomes of an action that needs your approval. `wait`, the default, holds the run until you decide. `refuse` turns it down at once, and the run goes on without it. You get a notice either way.                                                                                                                                                                |
 | `enabled`     | `false` turns the trigger off and takes back its runs that wait. The default is `true`.                                                                                                                                                                                                                                                                              |
 
 The text below is the prompt. A change counts from the next second on. A file with a mistake, such as a setting that is there twice, does not run. You get a notice after a minute, and `/triggers` shows what is wrong. Noesis itself cannot write such a file. Files in a project folder are never triggers, so cloning a repository cannot schedule anything.
@@ -206,13 +208,13 @@ Noesis keeps the history for 30 days, and the last run of each trigger for as lo
 
 When you open the session of a trigger, Noesis says so. You can write there. `/back` returns to the conversation you came from.
 
-A run is an ordinary turn with the same permissions and the same [review of its actions](#review-the-agents-actions). Nobody has to be there. An action that needs your approval waits for you, and you get a notice at once. When a run has something to say or fails, every open `noesis` shows it until you select the trigger in `/triggers` or open its session. Set `notify: failures` for a check that runs often, so that you hear from it only when something is wrong. `r` in `/triggers` also runs a trigger that is off. It starts nothing while triggers are paused or while the last run still goes, and a webhook trigger is told that no delivery came with the run. A run that answers `[silent]` gives no notice. A trigger that cannot start, for example because its project is gone, gives one notice and not one at every due time. A run that Noesis's own stop cut off is reported as failed.
+A run is an ordinary turn with the same permissions and the same [review of its actions](#review-the-agents-actions). Nobody has to be there. An action that needs your approval waits for you, unless the file says `flagged: refuse`, and you get a notice at once. When a run has something to say or fails, every open `noesis` shows it until you select the trigger in `/triggers` or open its session. Set `notify: failures` for a check that runs often, so that you hear from it only when something is wrong. `r` in `/triggers` also runs a trigger that is off. It starts nothing while triggers are paused or while the last run still goes, and a webhook trigger is told that no delivery came with the run. A run that answers `[silent]` gives no notice. A trigger that cannot start, for example because its project is gone, gives one notice and not one at every due time. A run that Noesis's own stop cut off is reported as failed.
 
 `/resume` and `--continue` offer the sessions you started. Press Tab in the list to see those that triggers started, in every project, by the trigger's name and time. The session of a run that had nothing to say is removed 7 days after its last use, when you never wrote there, nothing was forked from it, and it left nothing unread. What learning or the history cites is kept.
 
 A run may send a message to another of your sessions. It appears there at once and marks that session as unread. It starts no turn, and the next turn there reads it.
 
-A due time of a schedule is skipped when the server was not running, the computer slept, triggers were paused, or the last run of the same trigger still goes. Skipped runs are not made up for, except a missed [reflection](#reflection). When the clocks go forward, the times they jump over come once, at the end of the jump: `30 2 * * *` and `15,45 2 * * *` both run once at 03:00. When they go back, a schedule with one time a day runs once, and one with several minutes or steps also runs in the repeated hour.
+A due time of a schedule is skipped when the server was not running, the computer slept, triggers were paused, or the last run of the same trigger still goes. Skipped runs are not made up for, unless the file says `missed: run-once`. Then one run makes up for all the times that passed since the file was last changed. A time that comes while the last run still goes is always skipped. When the clocks go forward, the times they jump over come once, at the end of the jump: `30 2 * * *` and `15,45 2 * * *` both run once at 03:00. When they go back, a schedule with one time a day runs once, and one with several minutes or steps also runs in the repeated hour.
 
 At most ten runs work at the same time, and they never hold up a turn you start. `unattended.maxConcurrent` in the configuration changes that number, from 1 to 100. When you ask Noesis to change it, the new number applies at once, without a restart. When you edit the file yourself, it applies when the server next starts. A lower number stops no run that already works: the next ones wait until there is a place. What you send to a session that runs of a trigger share goes ahead of the ones that wait there. Otherwise the run that waits longest is next. The same limits, and `/pause`, hold for every turn that no person started, such as one that a message from another session or from a subagent woke while its session was idle. After a restart of the computer, opening `noesis` starts the background server. `noesis server install` makes it [start at login](#the-background-server) instead.
 
@@ -332,25 +334,37 @@ The agent sees your prompt and, in a block of its own that is marked as data fro
 
 **A trigger can start itself.** When a run comments on a pull request, GitHub sends an event for that comment too. Noesis cannot tell that the event came from its own action. Use `ignore` with the account it acts as, such as `sender.login: my-bot`, or a `filter` for events that the run does not cause. Nothing else stops such a loop by itself. `noesis server status` shows what triggers spent in the last hour, and `/pause` stops a loop that runs.
 
+## Let a trigger look back
+
+A run can read what happened in Noesis since the last run of the same trigger, in all projects or in one. So a journal, a weekly review, or your own way of learning from past work is one trigger file. Ask for it: "every Friday at 5, write the weekly review of this project from what we did". Noesis knows how to write the prompt.
+
+Each trigger remembers how far its runs read, so two of them never take turns away from each other. A run that fails or is stopped moves nothing, and the next one reads the same turns again. A run never reads turns that its own trigger started. The first run reads the last 7 days.
+
+Such a run may also create and change Capabilities, when its prompt says so. It must name the turns each change rests on, and those must be turns it read. You see and undo these changes in `/learning` like any others.
+
+You can also ask in a conversation: "what did I work on this week?"
+
 ## Reflection
 
 Once a day Noesis looks back over every turn since the last time, in all your projects, and improves what it does next. It looks for corrections you had to give more than once, judges whether each Capability helped, merges those that overlap, and notices what keeps failing. Most passes change nothing and say nothing. A pass that changed something leaves a notice and a report in its own session. Answer there when you disagree: the next pass reads what you wrote.
 
-A pass does not wait for you. An action that needs your approval is refused at once, you get a notice, and the report says what the pass wanted to do.
+With `flagged: refuse` a pass does not wait for you. An action that needs your approval is refused at once, you get a notice, and the report says what the pass wanted to do.
 
-It is a trigger like any other, in `~/.noesis/triggers/reflect.md`. Noesis writes this file once:
+It is a trigger that [looks back](#let-a-trigger-look-back), in `~/.noesis/triggers/reflect.md`. What only this one has is a dry run, and that it does not run when nothing is new. Noesis writes this file once:
 
 ```markdown
 ---
 source: cron
 schedule: "0 4 * * *"
 session: fresh
+missed: run-once
+flagged: refuse
 ---
 
 Run a reflection pass. Load the `noesis` skill and follow its Reflection section.
 ```
 
-Change the schedule to have it more or less often, set `enabled: false` to turn it off, or delete the file. Noesis does not write it again. A new schedule counts from its next time on, so changing the file never starts a pass by itself. A pass that is due while Noesis does not run happens once Noesis is back. When nothing is new, it makes no model call. A pass that fails or is stopped covers nothing, so the next one reads the same turns, and is told what the stopped one had already changed. One that ends before it read everything covers only what it read.
+Change the schedule to have it more or less often, set `enabled: false` to turn it off, or delete the file. Noesis does not write it again. A new schedule counts from its next time on, so changing the file never starts a pass by itself. A pass that is due while Noesis does not run happens once Noesis is back, unless you set `missed: skip`. A file from an older Noesis has neither `missed` nor `flagged`, and means the same as this one. When nothing is new, it makes no model call. A pass that fails or is stopped covers nothing, so the next one reads the same turns, and is told what the stopped one had already changed. One that ends before it read everything covers only what it read.
 
 | Command                                       | What it does                                                                                                                                     |
 | --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |

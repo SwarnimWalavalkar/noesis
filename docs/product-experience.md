@@ -98,7 +98,7 @@ The reflector or the user may choose project or session scope. The user may also
 
 Reflection runs by itself once a day. One pass reads every turn since the last pass, in all projects, with the user's corrections and with what the user did afterwards. Because it sees many turns together, it notices what one turn cannot show: the same correction in several sessions, two Capabilities that overlap, a command that keeps failing, or a trigger whose results nobody reads. It judges with hindsight whether each Capability helped.
 
-Changing nothing is a normal result, and such a pass says nothing. A pass that changed something leaves a notice and a short report in its own session, with what it changed, why, and how to take it back. The user should not have to run learning commands or manage an experiment pipeline. Who does not want to wait can use `/reflect` for a pass now, or tell Noesis to remember something on the spot. The schedule is an ordinary trigger file that the user can change or turn off.
+Changing nothing is a normal result, and such a pass says nothing. A pass that changed something leaves a notice and a short report in its own session, with what it changed, why, and how to take it back. The user should not have to run learning commands or manage an experiment pipeline. Who does not want to wait can use `/reflect` for a pass now, or tell Noesis to remember something on the spot. The schedule is an ordinary trigger file that the user can change or turn off. Reflection is one use of parts that are open to the user: any trigger can read what happened since its own last run and learn from it, so a journal, a weekly review, or another way of learning is one more file, and not a feature that Noesis has to have.
 
 `/learning` shows how each Capability has done in the turns that used it, when the last pass ran, and when the next one is due.
 
@@ -133,7 +133,7 @@ What gets flagged is up to the user. The rules are a short text in `review-rules
 
 Noesis can act on a schedule, once at a later time, or when another service such as GitHub or Slack sends a webhook, while the user does something else. The user asks for it in their own words, and Noesis writes a trigger: one Markdown file that says when to start and has a prompt. The file is the whole trigger. The user can read it, change it, or delete it like any other file.
 
-A triggered turn is an ordinary turn. It has the same permissions and the same action review, with the file's prompt as the instruction. The reviewer is told that this prompt comes from a file, which the agent may have written, and not from the user. An action that needs the user waits until they come back. Turns the user starts never wait for triggered ones.
+A triggered turn is an ordinary turn. It has the same permissions and the same action review, with the file's prompt as the instruction. The reviewer is told that this prompt comes from a file, which the agent may have written, and not from the user. An action that needs the user waits until they come back, or is refused at once when the file says so. Turns the user starts never wait for triggered ones.
 
 The result stays in the session of the run. Open clients show at most one line for results and one for actions that wait, and the list of sessions marks results nobody has read. A result is news and looks like news. Only a run that failed, an action that waits for the user, and a pause look like a warning. A message that a run sends to another conversation appears there at once, marked as unread, and starts no turn. A run with nothing worth telling says nothing. The user can also ask to hear from a trigger only when it fails, or never. The transcript marks a turn that a trigger started.
 
@@ -145,7 +145,7 @@ Opening a run's session leaves the user's conversation, so the screen says whose
 
 Triggers run only while the server does. `noesis server install` starts it at login, and `noesis server status` says what it does now.
 
-One command stops all of it, also what is running now, until the user lets it go on. Every client shows that it is stopped. Nothing limits what this work spends. The server status shows what it spent in the last hour. Runs that were missed are not made up for, except a missed reflection and work for one time, such as a reminder. That runs late rather than not at all, never twice, and the panel shows it as done afterwards.
+One command stops all of it, also what is running now, until the user lets it go on. Every client shows that it is stopped. Nothing limits what this work spends. The server status shows what it spent in the last hour. Runs that were missed are not made up for, except when the file asks for one run that makes up for them, as reflection does, and except work for one time, such as a reminder. That runs late rather than not at all, never twice, and the panel shows it as done afterwards.
 
 The same limits and the same stop hold for everything a person did not start: a triggered turn, the agents it uses, and a turn that another session's message woke. How many such turns run at the same time is a setting, ten unless the user changes it, and they never hold up a turn the user starts. `noesis --continue` and the list of sessions show the sessions the user started. Those of triggers are in a list of their own. A run that had nothing to say is removed after a week.
 

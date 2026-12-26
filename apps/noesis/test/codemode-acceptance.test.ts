@@ -2739,7 +2739,7 @@ describe("production codemode journey", () => {
             "execute",
             {
               source: [
-                'const attempt = () => tools.capabilities.refine({ decision: "no_change", reason: "One complete decision." });',
+                'const attempt = () => tools.capabilities.refine({ decision: "create", proposal: { name: "Twice", description: "Twice.", applicability: "Never.", summary: "Twice.", rationale: "Asked.", anticipatedEffect: "None.", effects: [{ kind: "instruction", content: "Twice." }], scope: "global", consequence: "ordinary", consequenceDescription: "Only guidance." } });',
                 'return await Promise.all([attempt(), attempt()].map(async (result) => await result.then(() => "accepted", (error) => `rejected: ${error.message}`)));',
               ].join("\n"),
             },
@@ -2902,7 +2902,7 @@ describe("production codemode journey", () => {
     ).filter((call) => call.toolName === "capabilities.refine");
     expect(duplicateCalls.map((call) => call.status).sort()).toEqual(["completed", "failed"]);
     expect(duplicateCalls.find((call) => call.status === "failed")?.response).toMatchObject({
-      error: "Only one foreground Capability decision may be published per turn",
+      error: expect.stringContaining("Only one Capability decision of a turn may rest on that turn"),
     });
     await runtime.shutdown();
   });

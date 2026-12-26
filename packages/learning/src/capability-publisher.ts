@@ -12,6 +12,7 @@ import {
   type CapabilityLifecycleRevision,
   type CapabilityRevision,
   type CapabilityScope,
+  CapabilityScopeSchema,
   CapabilityEvidenceClaimSchema,
   capabilityEvidenceLabel,
   canonicalJson,
@@ -137,6 +138,19 @@ export const ProgramPromotionDecisionSchema = z.strictObject({
 });
 export type ProgramPromotionDecision = Readonly<z.infer<typeof ProgramPromotionDecisionSchema>>;
 
+/** A revision that somebody else published while the author of a new Capability worked. */
+const UnseenCapabilitySchema = z.strictObject({
+  capabilityId: z.string(),
+  capabilityRevisionId: z.string(),
+  bindingRevision: z.number().int().positive(),
+  name: z.string(),
+  applicability: z.string(),
+  guidance: z.string(),
+  state: z.enum(["active", "paused"]),
+  scope: CapabilityScopeSchema,
+});
+export type UnseenCapability = Readonly<z.infer<typeof UnseenCapabilitySchema>>;
+
 export const CapabilityPublicationResultSchema = z.discriminatedUnion("status", [
   z.strictObject({
     status: z.literal("no_change"),
@@ -155,6 +169,18 @@ export const CapabilityPublicationResultSchema = z.discriminatedUnion("status", 
 ]);
 
 export type CapabilityPublicationResult = Readonly<z.infer<typeof CapabilityPublicationResultSchema>>;
+
+/** What became of a decision whose author can be shown what others published meanwhile. */
+export const CapabilityRefinementResultSchema = z.discriminatedUnion("status", [
+  ...CapabilityPublicationResultSchema.options,
+  /** Nothing was created, because the author has not seen these yet. */
+  z.strictObject({
+    status: z.literal("library_changed"),
+    message: z.string(),
+    changed: z.array(UnseenCapabilitySchema).min(1),
+  }),
+]);
+export type CapabilityRefinementResult = Readonly<z.infer<typeof CapabilityRefinementResultSchema>>;
 
 export const ProgramPromotionResultSchema = z.strictObject({
   status: z.literal("program_promoted"),
@@ -228,6 +254,16 @@ export interface CapabilityPublisher {
     context: CapabilityPublicationContext,
     signal: AbortSignal,
   ) => Promise<CapabilityPublicationResult>;
+  /**
+   * Publishes, unless it would create a Capability while there are revisions that its author has not
+   * seen. Those are the answer then, so that the author decides with them in view.
+   */
+  readonly publishWhenSeen: (
+    decision: CapabilityDecision,
+    context: CapabilityPublicationContext,
+    unseen: () => Promise<readonly UnseenCapability[]>,
+    signal: AbortSignal,
+  ) => Promise<CapabilityRefinementResult>;
   /** Copies a project Program to the global library as a new revision that cites its source. */
   readonly promoteProgram: (
     decision: ProgramPromotionDecision,
@@ -336,6 +372,11 @@ function proposedActivationMode(
 const evidenceKindLabel = capabilityEvidenceLabel;
 /** The actor ambient reflection publishes as. */
 export const AMBIENT_REFLECTION_ACTOR_ID = "automatic-learning-organ";
+const TRIGGER_ACTOR = "trigger:";
+/** Who publishes when the loop of a trigger looks back at earlier turns. */
+export const triggerActorId = (trigger: string): string => `${TRIGGER_ACTOR}${trigger}`;
+const isLoop = ({ actorId }: ActorRef): boolean =>
+  actorId === AMBIENT_REFLECTION_ACTOR_ID || actorId.startsWith(TRIGGER_ACTOR);
 /** An always-active Capability enters every turn's prompt, so its guidance must stay short. */
 export const ALWAYS_GUIDANCE_MAX_CHARACTERS = 2_000;
 
@@ -596,8 +637,34 @@ export function createCapabilityPublisher(options: CreateCapabilityPublisherOpti
     });
   };
 
+  /** One creation at a time, so that none misses another that is on its way. */
+  let lastCreation: Promise<unknown> = Promise.resolve();
+  const creatingOneByOne = async <Result>(
+    { decision }: CapabilityDecision,
+    run: () => Promise<Result>,
+  ): Promise<Result> => {
+    if (decision !== "create") return await run();
+    const creation = lastCreation.then(run);
+    lastCreation = creation.catch(() => undefined);
+    return await creation;
+  };
   const publish: CapabilityPublisher["publish"] = async (decision, context, signal) =>
-    await publishWithFolder(decision, context, signal, undefined);
+    await creatingOneByOne(
+      decision,
+      async () => await publishWithFolder(decision, context, signal, undefined),
+    );
+  const publishWhenSeen: CapabilityPublisher["publishWhenSeen"] = async (decision, context, unseen, signal) =>
+    await creatingOneByOne(decision, async (): Promise<CapabilityRefinementResult> => {
+      const changed = decision.decision === "create" ? await unseen() : [];
+      return changed.length > 0
+        ? Object.freeze({
+            status: "library_changed" as const,
+            message:
+              "Nothing was created. These Capabilities are new or changed since this turn began. Return `changed` from execute to read them, or they come back. Then, in a later execute call, revise the one that covers this, leave it, or create yours again.",
+            changed: [...changed],
+          })
+        : await publishWithFolder(decision, context, signal, undefined);
+    });
   const publishWithFolder = async (
     decision: CapabilityDecision,
     context: CapabilityPublicationContext,
@@ -675,9 +742,9 @@ export function createCapabilityPublisher(options: CreateCapabilityPublisherOpti
         feedback: decisionFeedback(binding, decision.reason, "restore_request"),
       });
       if (updated.status !== "stale")
-        // Ambient reflection restoring a revision does not override the user's unapplied edits.
+        // A loop that restores a revision does not override the user's unapplied edits.
         await syncWorkingDocument(binding.capabilityId, {
-          userChoseRevision: context.actor.actorId !== AMBIENT_REFLECTION_ACTOR_ID,
+          userChoseRevision: !isLoop(context.actor),
         });
       return Object.freeze({
         status: updated.status === "stale" ? ("stale" as const) : ("restored" as const),
@@ -1381,6 +1448,7 @@ export function createCapabilityPublisher(options: CreateCapabilityPublisherOpti
 
   return Object.freeze({
     publish,
+    publishWhenSeen,
     promoteProgram,
     replacePendingGate,
     assertCurrentGuidanceFitsAlways,

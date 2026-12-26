@@ -24,6 +24,10 @@ export interface TriggerSummary {
   readonly description?: string;
   /** Missing when it is `always`. */
   readonly notify?: Exclude<TriggerNotify, "always">;
+  /** An action that needs the user is refused, so that no run waits for them. */
+  readonly refusesFlagged?: true;
+  /** A due time that passed while Noesis could not run it is made up for once. */
+  readonly makesUpForMissed?: true;
   /** The start of its prompt. */
   readonly prompt?: string;
   /** When it fires, as the file says it and in words. Missing when something else than time starts it. */

@@ -3,14 +3,16 @@ import { resolve } from "node:path";
 import {
   CapabilityDecisionSchema,
   CapabilityPublicationResultSchema,
+  CapabilityRefinementResultSchema,
   ProgramPromotionResultSchema,
 } from "@noesis/learning";
 import { CAPABILITY_REFLECTION_JOB_KIND, SESSION_REVIEW_JOB_KIND } from "@noesis/runtime";
 import { writtenFileContent } from "@noesis/tools";
-import type { NoesisWorkspaceStore, ToolCallRecord } from "@noesis/workspace";
+import { type NoesisWorkspaceStore, REFLECTION_TRIGGER, type ToolCallRecord } from "@noesis/workspace";
 import { z } from "zod";
 import { listJobs } from "./learning-report.ts";
-import { ErrorSchema, OutcomeOutputSchema } from "./reflection.ts";
+import { OutcomeOutputSchema } from "./reflection.ts";
+import { ErrorSchema } from "./turn-digest.ts";
 
 const LINES = 40;
 const WRITTEN_CHARACTERS = 1_500;
@@ -117,12 +119,12 @@ export async function compareDryRun(
   for (const call of callsOf("capabilities.refine", "completed", "failed")) {
     const described = describeDecision(inputOf(call));
     if (described === undefined) continue;
-    const result = z.object({ output: CapabilityPublicationResultSchema }).safeParse(call.response)
+    const result = z.object({ output: CapabilityRefinementResultSchema }).safeParse(call.response)
       .data?.output;
     const problem =
       call.status === "failed"
         ? ErrorSchema.parse(call.response)
-        : result?.status === "stale"
+        : result?.status === "stale" || result?.status === "library_changed"
           ? result.message
           : undefined;
     if (problem === undefined) decisions.push(described);
@@ -167,17 +169,20 @@ export async function compareDryRun(
   const published = (source: string, found: readonly DurableJobRecord[]): readonly string[] =>
     found.flatMap((job) =>
       (JobResultSchema.safeParse(job.result).data ?? []).flatMap((result) =>
-        result.status === "no_change" || result.status === "stale"
+        !("capabilityId" in result) || result.status === "stale"
           ? []
           : [
-              `${result.status}${"capabilityId" in result ? ` “${nameOf(result.capabilityId)}”` : ""}: ${oneLine(result.message)} (${source}, ${job.completedAt?.slice(0, 16) ?? ""})`,
+              `${result.status} “${nameOf(result.capabilityId)}”: ${oneLine(result.message)} (${source}, ${job.completedAt?.slice(0, 16) ?? ""})`,
             ],
       ),
     );
   const byPasses = new Set(
-    (await operational.reflection.listPassCalls({ tool: "capabilities.record_outcomes" })).flatMap(
-      recordedBy,
-    ),
+    (
+      await operational.turnReads.listRunCalls({
+        trigger: REFLECTION_TRIGGER,
+        tool: "capabilities.record_outcomes",
+      })
+    ).flatMap(recordedBy),
   );
   const allRecorded = (
     await Promise.all(Array.from(inWindow, async (turnId) => await capabilities.listTurnOutcomes(turnId)))

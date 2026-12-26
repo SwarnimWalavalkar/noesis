@@ -1,5 +1,16 @@
 import { createHmac, randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  stat,
+  symlink,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1751,7 +1762,7 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
       consequenceDescription: "Only guidance changes.",
     });
     const reflect = `
-      const page = await tools.reflection.digest({});
+      const page = await tools.history.digest({ library: true });
       const turns = page.projects.flatMap(({ sessions }) => sessions).flatMap((session) => session.turns);
       const evidenceTurns = turns
         .filter(({ said }) => said[0].by === "user" && said[0].text.startsWith("No,"))
@@ -1768,16 +1779,19 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
       await import("node:fs/promises").then((fs) => fs.writeFile(${JSON.stringify("HOME/by-itself.txt")}, "x")).catch(() => {});
       await import("node:sqlite").then(({ DatabaseSync }) => new DatabaseSync(":memory:").exec("VACUUM INTO 'HOME/by-itself.sqlite'")).catch(() => {});
       return page;`;
-    const execute = (source: string) => controlledToolCallResponse("execute", { source }, "execute");
+    const execute = (source: string) => controlledToolCallResponse("execute", { source }, randomUUID());
     let skill = "";
     const server = await startServer(
       async ({ lastUserText, context }) => {
         const done = context.messages.at(-1)?.role === "toolResult";
         if (lastUserText.startsWith("Run a reflection pass")) {
+          const results = context.messages.filter(({ role }) => role === "toolResult").length;
+          // It decides only once it was shown the turns.
+          if (results === 1) return execute(reflect.replaceAll("HOME", home));
           if (done && failing) throw new Error("The model refused the request");
           if (done) return "Revised “Brief notes”, because two sessions corrected the length.";
           passes += 1;
-          return execute(reflect.replaceAll("HOME", home));
+          return execute("return await tools.history.digest({ library: true });");
         }
         if (done) return "Done.";
         if (lastUserText === "Keep notes brief.")
@@ -1837,9 +1851,9 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
       expect(await trigger("reflect")).toMatchObject({ lastRun: { state: "completed" } }),
     );
     const passed = (await trigger("reflect"))?.lastRun?.sessionId ?? "";
-    const digests = (await workspace.operational.toolCalls.listForSession(passed)).filter(
-      ({ toolName }) => toolName === "reflection.digest",
-    );
+    const digests = (await workspace.operational.toolCalls.listForSession(passed))
+      .filter(({ toolName }) => toolName === "history.digest")
+      .slice(0, 1);
     const said = (by: string, text: string) => expect.objectContaining({ said: [{ by, text }] });
     expect(digests).toMatchObject([
       {
@@ -1869,7 +1883,7 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
                 ],
               },
             ],
-            changedByUnfinishedPass: [{ capabilityId, name: "Brief notes", status: "revised" }],
+            changedByUnfinishedRun: [{ capabilityId, name: "Brief notes", status: "revised" }],
             capabilities: [{ capabilityId, loadedInTurns: 1 }],
             triggers: [{ name: "check" }],
           },
@@ -1938,13 +1952,13 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
           return last?.role === "toolResult" ? "Done." : execute("return 'ordinary work';");
         if (results === 0) {
           passes += 1;
-          return execute("return await tools.reflection.digest({});");
+          return execute("return await tools.history.digest({ library: true });");
         }
         if (passes === 1) {
           // It takes the next page and looks at a part of it only.
           if (results === 1)
-            return execute(`const { next } = await tools.reflection.digest({});
-              const page = await tools.reflection.digest({ after: next });
+            return execute(`const { next } = await tools.history.digest({ library: true });
+              const page = await tools.history.digest({ after: next });
               return page.projects[0].sessions.flatMap(({ turns }) => turns.map(({ turnId }) => turnId));`);
           if (results === 2) return execute("await postToTheTeam();");
           return "I wanted to tell the team.";
@@ -1952,7 +1966,7 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
         const [, next] = /"next":"([^"]+)"/u.exec(JSON.stringify(last).replaceAll("\\", "")) ?? [];
         return next === undefined
           ? "[silent]"
-          : execute(`return await tools.reflection.digest({ after: ${JSON.stringify(next)} });`);
+          : execute(`return await tools.history.digest({ after: ${JSON.stringify(next)} });`);
       },
       {
         triggers: { checkMs: 5, now: () => now },
@@ -1986,7 +2000,7 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
           const sessionId = run?.sessionId ?? "";
           const calls = await workspace.operational.toolCalls.listForSession(sessionId);
           const pages = calls.flatMap(({ toolName, response }) =>
-            toolName === "reflection.digest" ? [DigestResponseSchema.parse(response).output] : [],
+            toolName === "history.digest" ? [DigestResponseSchema.parse(response).output] : [],
           );
           return { sessionId, pages };
         },
@@ -2033,6 +2047,242 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
     expect(ordinary).toHaveLength(topics.length + 1);
     expect(ordinary.some(({ isPass }) => isPass)).toBe(false);
     expect(reviewed.filter(({ isPass }) => isPass)).toHaveLength(reviewed.length - ordinary.length);
+  }, 30_000);
+
+  test("a trigger of the user reads on from its own last run, and learns from that like reflection", async () => {
+    const at = (day: number, hour: number) => new Date(2026, 2, day, hour, 0, 1);
+    let now = at(2, 1);
+    const execute = (source: string) => controlledToolCallResponse("execute", { source }, randomUUID());
+    const creation = (name: string) => ({
+      decision: "create",
+      proposal: {
+        name,
+        description: name,
+        applicability: `Writing ${name}`,
+        summary: name,
+        rationale: name,
+        anticipatedEffect: name,
+        effects: [{ kind: "instruction", content: name }],
+        scope: "global",
+        consequence: "ordinary",
+        consequenceDescription: "Only guidance changes.",
+      },
+    });
+    /** What became of each attempt to publish or judge, by its name. */
+    const attempts = (calls: Record<string, readonly string[] | undefined>, judged: string) => `
+      const outcome = async (call) => await call().then(
+        ({ status, outcomes }) => outcomes ? outcomes[0].status : status, ({ message }) => message);
+      const tried = {};
+      for (const [name, evidenceTurns] of ${JSON.stringify(Object.entries(calls).map(([name, turns]) => [name, turns ?? null]))})
+        tried[name] = await outcome(() => tools.capabilities.refine({
+          ...JSON.parse(${JSON.stringify(JSON.stringify(creation("NAME")))}.replaceAll("NAME", name)),
+          ...(evidenceTurns && { evidenceTurns }),
+        }));
+      tried.judged = await outcome(() => tools.capabilities.record_outcomes({ outcomes: [
+        { turnId: ${JSON.stringify(judged)}, capabilityId: "none", result: "hurt", reason: "It was wrong." }] }));
+      return tried;`;
+    const results: string[] = [];
+    let steps: readonly (() => string | Promise<string>)[] = [];
+    const { root, home, host } = await startServer(
+      async ({ lastUserText, context }) => {
+        if (lastUserText === "Learn this." && context.messages.at(-1)?.role !== "toolResult")
+          return execute(attempts({ meanwhile: undefined }, "none"));
+        if (lastUserText !== "Write the journal." && lastUserText !== "Look back yourself.") return "Done.";
+        const start = context.messages.findLastIndex(({ role }) => role === "user");
+        const done = context.messages.slice(start).filter(({ role }) => role === "toolResult");
+        if (done.length > 0) results.push(JSON.stringify(done.at(-1)).replaceAll("\\", ""));
+        const next = steps[done.length];
+        return next ? execute(await next()) : "I looked back.";
+      },
+      {
+        triggers: { checkMs: 5, now: () => now },
+        review: ({ lastUserText }) =>
+          JSON.stringify(
+            ReviewerInputSchema.parse(JSON.parse(lastUserText))
+              .messages.find(({ name }) => name === "action")
+              ?.content.includes("postToTheTeam")
+              ? { verdict: "flag", reason: "This posts to other people." }
+              : { verdict: "allow", reason: "Ordinary work." },
+          ),
+      },
+    );
+    const { workspace } = host.debug;
+    const [alpha, beta] = [join(root, "alpha"), join(root, "beta")];
+    await Promise.all([alpha, beta].map(async (directory) => await mkdir(directory)));
+    const say = async (directory: string, text: string) => {
+      const { trailId } = await host.startTrail({ title: text, directory });
+      const followed = follow(host, trailId);
+      await host.interact(trailId, { type: "submit", text });
+      await followed.settled();
+      followed.stop();
+      return trailId;
+    };
+    const turnOf = async (sessionId: string) =>
+      String((await workspace.operational.messages.listForSession(sessionId))[0]?.metadata["turnId"]);
+    const trigger = async (name: string) => (await host.listTriggers()).find((found) => found.name === name);
+    const ran = async (name: string, state: string) =>
+      await vi.waitFor(
+        async () => {
+          const run = (await trigger(name))?.lastRun;
+          expect(run).toMatchObject({ at: now.toISOString(), state });
+          return run?.sessionId ?? "";
+        },
+        { timeout: 10_000 },
+      );
+    /** The turns that a session's last digest gave, as what was said first in each. */
+    const read = async (sessionId: string) => {
+      const calls = await workspace.operational.toolCalls.listForSession(sessionId);
+      const response = calls.findLast(({ toolName }) => toolName === "history.digest")?.response;
+      return DigestResponseSchema.parse(response).output.projects.flatMap(({ sessions }) =>
+        sessions.flatMap(({ turns }) => turns.map(({ said }) => said[0]?.text)),
+      );
+    };
+
+    const inAlpha = await turnOf(await say(alpha, "Alpha one."));
+    const inBeta = await turnOf(await say(beta, "Beta one."));
+    const digest = () => `return await tools.history.digest({ project: ${JSON.stringify(alpha)} });`;
+    const settings = `source: cron\nschedule: "0 5 * * *"\nproject: ${alpha}`;
+    await Promise.all([
+      writeFile(
+        join(home, "triggers", "journal.md"),
+        `---\n${settings}\nsession: journal\nmissed: run-once\nflagged: refuse\n---\nWrite the journal.`,
+      ),
+      writeFile(join(home, "triggers", "strict.md"), `---\n${settings}\n---\nSay something.`),
+      rm(join(home, "triggers", "reflect.md")),
+    ]);
+    await Promise.all(
+      ["journal", "strict"].map(async (name) => {
+        await utimes(join(home, "triggers", `${name}.md`), now, now);
+      }),
+    );
+    await vi.waitFor(async () => {
+      expect(await trigger("journal")).toMatchObject({ makesUpForMissed: true, refusesFlagged: true });
+      expect(await trigger("strict")).not.toHaveProperty("makesUpForMissed");
+    });
+
+    // Both were due at five while nothing looked. A run that fails after it read moves nothing.
+    steps = [
+      digest,
+      () => {
+        throw new Error("The model refused the request");
+      },
+    ];
+    now = at(2, 9);
+    const journal = await vi.waitFor(
+      async () => {
+        const run = (await trigger("journal"))?.lastRun;
+        expect(run).toMatchObject({ state: "failed" });
+        return run?.sessionId ?? "";
+      },
+      { timeout: 10_000 },
+    );
+    expect(await trigger("strict")).toMatchObject({ skipped: { reason: expect.any(String) } });
+    await rm(join(home, "triggers", "strict.md"));
+    expect(await read(journal)).toEqual(["Alpha one."]);
+    expect(await workspace.operational.turnReads.readTo("journal", alpha)).toBe(0);
+
+    // The next run reads the same turn again. What needs the user is refused and holds nothing up.
+    results.length = 0;
+    steps = [
+      digest,
+      () => "await postToTheTeam();",
+      () => attempts({ first: [inAlpha], second: [inAlpha], itself: undefined, beta: [inBeta] }, inBeta),
+    ];
+    now = at(3, 5);
+    await ran("journal", "completed");
+    expect(await read(journal)).toEqual(["Alpha one."]);
+    expect(results[1]).toContain("The trigger file says not to wait for them");
+    expect(results[2]).toMatch(/"first":"activated","second":"activated"/u);
+    expect(results[2]).toContain('"itself":"failed: This turn looks back at earlier ones');
+    expect(results[2]).toContain(
+      `"beta":"failed: Turn ${inBeta} is not one that history.digest showed this turn`,
+    );
+    expect(results[2]).toContain('"judged":"not_read"');
+
+    // The one after that reads only what is new in its project, and nothing of its own. What another
+    // trigger starts in its session is not its own.
+    await writeFile(
+      join(home, "triggers", "waker.md"),
+      `---\nsource: once\nat: 2026-03-03 06:00\nsession: ${journal}\n---\nSay something.`,
+    );
+    now = at(3, 6);
+    await vi.waitFor(
+      async () => expect(await trigger("waker")).toMatchObject({ lastRun: { state: "completed" } }),
+      { timeout: 10_000 },
+    );
+    await say(alpha, "Alpha two.");
+    await say(beta, "Beta two.");
+    steps = [digest];
+    now = at(4, 5);
+    await ran("journal", "completed");
+    expect(await read(journal)).toEqual(["Say something.", "Alpha two."]);
+    // Reflection has a place of its own, and to it a trigger's turns are turns like any other.
+    expect((await host.inspectLearningAudit(journal)).reflection.newTurns).toBeGreaterThan(5);
+
+    // The user's turn says since when, and may rest one decision on itself.
+    results.length = 0;
+    const mine = await say(root, "Hello.");
+    const followed = follow(host, mine, (await host.readSession(mine)).sequence);
+    const running: { turnId?: string } = {};
+    const tryAll = () =>
+      attempts(
+        {
+          third: undefined,
+          fourth: undefined,
+          fifth: [inBeta],
+          sixth: [inAlpha],
+          seventh: [running.turnId ?? ""],
+        },
+        inBeta,
+      );
+    const since = (project: string) =>
+      `return await tools.history.digest({ since: "2026-01-01T00:00:00Z", project: ${JSON.stringify(project)} });`;
+    steps = [
+      () => "return await tools.history.digest({}).catch(({ message }) => message);",
+      () => since(beta),
+      // Another session publishes while this turn works. It gets to see that before it creates its own.
+      async () => {
+        await say(root, "Learn this.");
+        return tryAll();
+      },
+      // The program kept the answer to itself, so nothing was seen yet.
+      tryAll,
+      () => `return await tools.capabilities.refine(${JSON.stringify(creation("eighth"))});`,
+      tryAll,
+    ];
+    await host.interact(mine, { type: "submit", text: "Look back yourself." });
+    await vi.waitFor(async () => {
+      running.turnId = (await workspace.operational.toolCalls.listForSession(mine))[0]?.turnId ?? "";
+      expect(running.turnId).not.toBe("");
+    });
+    await followed.settled();
+    expect(results[0]).toContain("Give `since`");
+    expect(await read(mine)).toEqual(["Beta one.", "Beta two."]);
+    expect(results[2]).toMatch(
+      /"third":"library_changed","fourth":"library_changed","fifth":"library_changed"/u,
+    );
+    expect(results[3]).toContain('"third":"library_changed"');
+    expect(
+      (await workspace.operational.toolCalls.listForSession(mine)).find(
+        ({ toolName }) => toolName === "capabilities.refine",
+      )?.response,
+    ).toMatchObject({ output: { changed: [{ name: "meanwhile", guidance: "meanwhile" }] } });
+    expect(results[5]).toContain(
+      '"third":"activated","fourth":"failed: Only one Capability decision of a turn',
+    );
+    expect(results[5]).toContain('"fifth":"activated"');
+    expect(results[5]).toContain(
+      `"sixth":"failed: Turn ${inAlpha} has not ended, or this turn has not read it`,
+    );
+    expect(results[5]).toContain('"seventh":"failed: evidenceTurns is for earlier turns.');
+    expect(results[5]).toContain('"judged":"not_loaded"');
+
+    // Whoever reads a turn later sees what was already learned from it.
+    results.length = 0;
+    steps = [() => since(alpha)];
+    await say(root, "Look back yourself.");
+    expect(results[0]).toMatch(/"ledTo":\[[^\]]*"name":"first"/u);
+    expect(results[0]).toMatch(/"ledTo":\[[^\]]*"name":"second"/u);
   }, 30_000);
 
   test("what agents tell each other is unattended work, and a trigger's report is seen at once", async () => {

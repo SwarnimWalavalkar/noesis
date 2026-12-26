@@ -1982,7 +1982,7 @@ describe("WorkspaceStore", () => {
     const inspection = new DatabaseSync(databasePath, { readOnly: true });
     expect(
       inspection.prepare("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get(),
-    ).toEqual({ version: 73 });
+    ).toEqual({ version: 74 });
     inspection.close();
   });
   test("aborts migration 33 when an older workspace contains a malformed workflow dependency digest", async () => {
@@ -2612,7 +2612,7 @@ describe("WorkspaceStore", () => {
     store.close();
     const upgraded = new DatabaseSync(join(root, "database", "noesis.sqlite"), { readOnly: true });
     expect(upgraded.prepare("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
-      version: 73,
+      version: 74,
     });
     expect(upgraded.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(
@@ -2842,11 +2842,11 @@ describe("WorkspaceStore", () => {
     expect(await store.capabilities.loadCounts()).toEqual(
       new Map(["always", "loaded"].map((name) => [name, { turns: 1, lastAt: at }])),
     );
-    const { reflection } = store.operational;
+    const { reflection, turnReads } = store.operational;
     expect(await reflection.get()).toBeUndefined();
     await reflection.seed(at);
-    expect(await reflection.listTurns({ limit: 10 })).toMatchObject([{ turnId: "settled-2" }]);
-    expect(await reflection.countTurns({})).toBe(1);
+    expect(await turnReads.list({ reader: "reflect", limit: 10 })).toMatchObject([{ turnId: "settled-2" }]);
+    expect(await turnReads.count({ reader: "reflect" })).toBe(1);
     store.close();
   });
   test("removes old trigger runs that had nothing to say, and keeps every other session", async () => {
@@ -2958,7 +2958,7 @@ describe("WorkspaceStore", () => {
     store.close();
     const upgraded = new DatabaseSync(join(root, "database", "noesis.sqlite"), { readOnly: true });
     expect(upgraded.prepare("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
-      version: 73,
+      version: 74,
     });
     expect(upgraded.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(
@@ -3109,7 +3109,7 @@ describe("WorkspaceStore", () => {
     store.close();
     const upgraded = new DatabaseSync(join(root, "database", "noesis.sqlite"));
     expect(upgraded.prepare("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
-      version: 73,
+      version: 74,
     });
     expect(upgraded.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     for (const table of [
@@ -3181,7 +3181,7 @@ describe("WorkspaceStore", () => {
     store.close();
     const upgraded = new DatabaseSync(join(root, "database", "noesis.sqlite"), { readOnly: true });
     expect(upgraded.prepare("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
-      version: 73,
+      version: 74,
     });
     expect(upgraded.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(
@@ -3350,7 +3350,7 @@ describe("WorkspaceStore", () => {
         ),
     ).toThrow(/action sequence is required/iu);
     database.close();
-    expect(versions.at(-1)).toBe(73);
+    expect(versions.at(-1)).toBe(74);
     expect(ownerTable).toBeDefined();
     expect(lineageTrigger).toMatchObject({
       name: "codemode_execution_lineage_immutable",
