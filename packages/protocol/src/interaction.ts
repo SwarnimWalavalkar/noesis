@@ -1,0 +1,128 @@
+import type { AgentRuntimeEvent, AgentThinkingLevel } from "@noesis/agent-types";
+import type { ComposerAttachment, ComposerDraftAttachment } from "@noesis/domain";
+
+export type InteractionCommand =
+  | {
+      readonly type: "submit";
+      readonly text: string;
+      readonly attachments?: readonly ComposerDraftAttachment[];
+    }
+  | {
+      readonly type: "enqueue";
+      readonly text: string;
+      readonly attachments?: readonly ComposerDraftAttachment[];
+    }
+  | {
+      readonly type: "reroute-pending";
+      readonly sourceSessionId: string;
+      readonly intentIds: readonly string[];
+    }
+  | {
+      readonly type: "steer";
+      readonly text?: string;
+      readonly attachments?: readonly ComposerDraftAttachment[];
+    }
+  | {
+      readonly type: "restore-newest";
+    }
+  | {
+      readonly type: "resume-queue";
+    }
+  | {
+      readonly type: "pause-queue";
+    }
+  | {
+      readonly type: "interrupt";
+      readonly turnId: string;
+    };
+
+export interface InteractionPendingIntent {
+  readonly intentId: string;
+  readonly text: string;
+  readonly attachments?: readonly ComposerAttachment[];
+  readonly mode: "turn" | "steer";
+  readonly status: "pending" | "held" | "dispatching";
+  readonly createdAt: string;
+}
+
+export interface InteractionActiveTurn {
+  readonly intentId: string;
+  readonly turnId: string;
+  readonly text: string;
+  readonly attachments?: readonly ComposerAttachment[];
+  readonly mode: "turn" | "steer";
+  /** Present when the turn was woken by collaboration reminders rather than a user intent. */
+  readonly origin?: "collaboration";
+}
+
+export interface InteractionSnapshot {
+  readonly sessionId: string;
+  readonly phase: "idle" | "running" | "interrupting";
+  readonly queuePaused: boolean;
+  readonly active?: InteractionActiveTurn;
+  readonly pending: readonly InteractionPendingIntent[];
+}
+
+export type TurnInteractionEvent =
+  | {
+      readonly type: "state";
+      readonly snapshot: InteractionSnapshot;
+    }
+  | {
+      readonly type: "turn-started";
+      readonly sessionId: string;
+      readonly intentId: string;
+      readonly turnId: string;
+      readonly text: string;
+      readonly attachments?: readonly ComposerAttachment[];
+      readonly origin?: "collaboration";
+    }
+  | {
+      readonly type: "agent";
+      readonly sessionId: string;
+      readonly turnId: string;
+      readonly event: AgentRuntimeEvent;
+    }
+  | {
+      readonly type: "steer-delivered";
+      readonly sessionId: string;
+      readonly intentId: string;
+      readonly turnId: string;
+      readonly text: string;
+      readonly attachments?: readonly ComposerAttachment[];
+      readonly deliveredAt: string;
+    }
+  | {
+      readonly type: "turn-settled";
+      readonly sessionId: string;
+      readonly intentId: string;
+      readonly turnId: string;
+      readonly outcome: "completed" | "aborted" | "failed";
+      readonly error?: string;
+    }
+  | {
+      readonly type: "interaction-failed";
+      readonly sessionId: string;
+      readonly error: string;
+    };
+
+export interface InteractionDispatchOptions {
+  readonly thinkingLevel?: AgentThinkingLevel;
+}
+
+export interface InteractionDispatchResult {
+  readonly effect:
+    | "queued"
+    | "rerouted"
+    | "steered"
+    | "unresolved"
+    | "restored"
+    | "resumed"
+    | "interrupted"
+    | "idle";
+  readonly snapshot: InteractionSnapshot;
+  readonly intentId?: string;
+  readonly restoredText?: string;
+  readonly restoredAttachments?: readonly ComposerAttachment[];
+  readonly queueWasHeld?: boolean;
+}

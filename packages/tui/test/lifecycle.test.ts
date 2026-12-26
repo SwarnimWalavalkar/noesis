@@ -1,5 +1,5 @@
+import type { LearningActivitySummary, NoesisClientPort, RuntimeTranscriptEntry } from "@noesis/protocol";
 import type { NoesisAgentRuntime } from "@noesis/agent-types";
-import type { RuntimeTranscriptEntry } from "@noesis/runtime";
 import { describe, expect, test, vi } from "vitest";
 import {
   actionIdentityForView,
@@ -7,9 +7,7 @@ import {
   INSPECTOR_PREVIEW_CHARACTERS,
   paginateInspectorText,
   startNoesisTui as startTui,
-  type NoesisTuiRuntime,
 } from "../src/index.ts";
-import type { TuiLearningActivitySummary } from "../src/runtime-port.ts";
 import { createInMemoryTestRuntime, type TestNoesisRuntime } from "./support/in-memory-runtime.ts";
 import { createTestTerminal } from "./support/test-terminal.ts";
 
@@ -245,7 +243,7 @@ describe("Noesis TUI lifecycle", () => {
       }),
       authenticateProvider: async (
         provider: string,
-        callbacks: Parameters<NonNullable<NoesisTuiRuntime["authenticateProvider"]>>[1],
+        callbacks: Parameters<NonNullable<NoesisClientPort["authenticateProvider"]>>[1],
       ) => {
         storedSecret = await callbacks.prompt({
           type: "secret",
@@ -814,7 +812,7 @@ describe("Noesis TUI lifecycle", () => {
       steer: consumeSteer,
       async abort() {},
     });
-    const delayedInteract: NoesisTuiRuntime["interact"] = async (trailId, command, options) => {
+    const delayedInteract: NoesisClientPort["interact"] = async (trailId, command, options) => {
       if (command.type === "submit") await admissionGate;
       return await base.interact(trailId, command, options);
     };
@@ -1179,8 +1177,8 @@ describe("Noesis TUI lifecycle", () => {
       steer: consumeSteer,
       async abort() {},
     });
-    let resolveLateActivity: ((activity: TuiLearningActivitySummary | undefined) => void) | undefined;
-    const lateActivity = new Promise<TuiLearningActivitySummary | undefined>((resolve) => {
+    let resolveLateActivity: ((activity: LearningActivitySummary | undefined) => void) | undefined;
+    const lateActivity = new Promise<LearningActivitySummary | undefined>((resolve) => {
       resolveLateActivity = resolve;
     });
     let learningReads = 0;
@@ -1674,8 +1672,8 @@ describe("Noesis TUI lifecycle", () => {
       ["agent-a", "Map the capability lifecycle."],
       ["agent-b", "Inspect the capability runtime."],
     ]);
-    let listener: Parameters<NoesisTuiRuntime["subscribeSubAgents"]>[0] | undefined;
-    const runtime: NoesisTuiRuntime = Object.freeze({
+    let listener: Parameters<NoesisClientPort["subscribeSubAgents"]>[0] | undefined;
+    const runtime: NoesisClientPort = Object.freeze({
       ...base,
       listSubAgents: async () => agents,
       inspectSubAgent: async (agentId: string) => {
@@ -1698,7 +1696,7 @@ describe("Noesis TUI lifecycle", () => {
           createdAt: "2026-08-31T00:00:00.000Z",
         },
       ],
-      subscribeSubAgents: (next: Parameters<NoesisTuiRuntime["subscribeSubAgents"]>[0]) => {
+      subscribeSubAgents: (next: Parameters<NoesisClientPort["subscribeSubAgents"]>[0]) => {
         listener = next;
         return () => {
           listener = undefined;
@@ -1823,7 +1821,7 @@ describe("Noesis TUI lifecycle", () => {
         ],
       ],
     ]);
-    const runtime: NoesisTuiRuntime = Object.freeze({
+    const runtime: NoesisClientPort = Object.freeze({
       ...base,
       listSubAgents: async () => agents,
       inspectSubAgent: async (agentId: string) => {

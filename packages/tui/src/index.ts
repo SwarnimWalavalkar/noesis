@@ -1,3 +1,12 @@
+import {
+  type InteractionCommand,
+  type InteractionDispatchResult,
+  type InteractionSnapshot,
+  type NoesisClientPort,
+  type RuntimeTranscriptEntry,
+  type TrailState,
+  type TurnInteractionEvent,
+} from "@noesis/protocol";
 import { tuiUserInputAction } from "./timeline-adapter.ts";
 import { createConditionalObject } from "@noesis/domain";
 import {
@@ -8,7 +17,6 @@ import {
   type Terminal,
   TuiMainScreen,
 } from "@earendil-works/pi-tui";
-import type { RuntimeTranscriptEntry, TrailState } from "@noesis/runtime";
 import { tuiActionForAgentEvent } from "./agent-event.ts";
 import { runSlashCommand, steerFeedback } from "./commands.ts";
 import { routeSubmission } from "./submission-routing.ts";
@@ -35,14 +43,6 @@ import {
   createStatusView,
   createSubagentsView,
 } from "./rendering.ts";
-import {
-  type NoesisTuiRuntime,
-  stopVisibleInteraction,
-  type TuiInteractionCommand,
-  type TuiInteractionEvent,
-  type TuiInteractionResult,
-  type TuiInteractionSnapshot,
-} from "./runtime-port.ts";
 import { createSafeEditor, createSelectTheme, enrichEditorSkills } from "./safe-editor.ts";
 import { createTuiSelectionOrchestration } from "./selection-orchestration.ts";
 import { resolveTuiSessionRequest, resumableTrail, type TuiStartOptions } from "./session-picker.ts";
@@ -61,8 +61,10 @@ import { createTranscriptInputHandler } from "./transcript-input.ts";
 import { createTuiStreamBuffers } from "./turn-stream-buffers.ts";
 import { startWorkingAnimation } from "./working-animation.ts";
 export * from "./public-surface.ts";
+const stopVisibleInteraction = (turnId?: string): InteractionCommand =>
+  turnId ? { type: "interrupt", turnId } : { type: "pause-queue" };
 export async function startNoesisTui(
-  runtime: NoesisTuiRuntime,
+  runtime: NoesisClientPort,
   options: TuiStartOptions = {},
   terminal: Terminal = new ProcessTerminal(),
   waitForClosingFeedback: () => Promise<void> = () =>
@@ -167,12 +169,12 @@ export async function startNoesisTui(
   });
   const interactions = createTuiInteractionOrchestration(
     createConditionalObject({
+      runtime,
       tui,
       colorEnabled,
       height: () => terminal.rows,
       authenticateProvider: selection.presentProviderAuthentication,
     } as const)
-      .addOptional(options.interactionBridge ? { bridge: options.interactionBridge } : undefined)
       .addOptional(options.openUrl ? { openUrl: options.openUrl } : undefined)
       .finish(),
   );
@@ -255,6 +257,7 @@ export async function startNoesisTui(
       editor.onSubmit = (): void => undefined;
       removeExitInputListener();
       removeSubAgentListener();
+      followed?.stop();
       notifications.dispose();
       tui.requestRender();
       await waitForClosingFeedback();
@@ -334,7 +337,7 @@ export async function startNoesisTui(
     Boolean(
       view.state.actionCursor || view.state.subAgentCursor || view.state.inspector || view.state.agentView,
     );
-  const applyInteractionSnapshot = (snapshot: TuiInteractionSnapshot): void => {
+  const applyInteractionSnapshot = (snapshot: InteractionSnapshot): void => {
     if (view.state.trailId !== snapshot.sessionId) return;
     view.dispatch({
       type: "interaction-changed",
@@ -367,7 +370,7 @@ export async function startNoesisTui(
       },
     );
   };
-  const onInteractionEvent = (interactionEvent: TuiInteractionEvent): void => {
+  const onInteractionEvent = (interactionEvent: TurnInteractionEvent): void => {
     if (phase !== "main") return;
     if (interactionEvent.type === "state") {
       applyInteractionSnapshot(interactionEvent.snapshot);
@@ -456,22 +459,33 @@ export async function startNoesisTui(
     if (action) view.dispatch(action);
     tui.requestRender();
   };
+  let followed: { readonly sessionId: string; readonly stop: () => void } | undefined;
+  /** Only the visible session's events are shown, so the TUI follows one session at a time. */
+  const followSession = (sessionId: string): void => {
+    if (followed?.sessionId === sessionId) return;
+    followed?.stop();
+    followed = undefined;
+    const stop = runtime.followSession(sessionId, (frame) => {
+      if (frame.type === "event") onInteractionEvent(frame.event);
+    });
+    followed = { sessionId, stop };
+  };
   const interactWithSession = async (
     trailId: string,
-    command: TuiInteractionCommand,
-  ): Promise<TuiInteractionResult> => {
-    // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
+    command: InteractionCommand,
+  ): Promise<InteractionDispatchResult> => {
     // The session owns its reasoning level; the runtime reads it when the turn starts.
-    const result = await runtime.interact(trailId, command, { onEvent: onInteractionEvent });
+    followSession(trailId);
+    const result = await runtime.interact(trailId, command);
     applyInteractionSnapshot(result.snapshot);
     return result;
   };
-  const interact = async (command: TuiInteractionCommand): Promise<TuiInteractionResult> => {
+  const interact = async (command: InteractionCommand): Promise<InteractionDispatchResult> => {
     const trailId = view.state.trailId;
     if (!trailId) throw new Error("No active session is available for this interaction.");
     return await interactWithSession(trailId, command);
   };
-  const submitPrompt = async (command: Extract<TuiInteractionCommand, { type: "submit" }>): Promise<void> => {
+  const submitPrompt = async (command: Extract<InteractionCommand, { type: "submit" }>): Promise<void> => {
     const trailId = view.state.trailId;
     if (!trailId) throw new Error("No active session is available for this interaction.");
     const optimisticId = optimisticPrompts.echoIfIdle(
@@ -494,7 +508,7 @@ export async function startNoesisTui(
     onPromptFailure: reportFailure,
     discardSessionIfEmpty: runtime.discardTrailIfEmpty,
   });
-  const interruptActiveTurn = async (): Promise<TuiInteractionResult> => {
+  const interruptActiveTurn = async (): Promise<InteractionDispatchResult> => {
     const visibleTurnId = view.state.interaction.active?.turnId;
     if (view.state.interaction.phase !== "idle") {
       view.dispatch({ type: "execution-changed", execution: "aborting" });
@@ -708,6 +722,7 @@ export async function startNoesisTui(
       if (handled) {
         const selectedTrailId = ownedTrailId;
         if (selectedTrailId && selectedTrailId !== submittedTrailId) {
+          followSession(selectedTrailId);
           const [transcript, interaction] = await Promise.all([
             runtime.getTranscript(selectedTrailId),
             runtime.inspectInteraction(selectedTrailId),
@@ -752,13 +767,14 @@ export async function startNoesisTui(
   const mountMain = (
     trail: TrailState,
     transcript: readonly RuntimeTranscriptEntry[],
-    interaction: TuiInteractionSnapshot,
+    interaction: InteractionSnapshot,
   ): void => {
     phase = "main";
     inspector.hideOverlay();
     subAgents.hideOverlay();
     optimisticPrompts.clear();
     view.dispatch({ type: "trail-selected", trail });
+    followSession(trail.trailId);
     view.dispatch({
       type: "transcript-hydrated",
       trailId: trail.trailId,

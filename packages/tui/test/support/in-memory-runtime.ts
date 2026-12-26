@@ -1,20 +1,25 @@
+import {
+  PROTOCOL_HANDSHAKE,
+  SESSION_PICKER_LIMIT,
+  compareTrailRecency,
+  type InteractionCommand,
+  type InteractionDispatchResult,
+  type InteractionPendingIntent,
+  type InteractionSnapshot,
+  type RuntimeTranscriptAction,
+  type RuntimeTranscriptEntry,
+  type TrailState,
+  type TrailSummary,
+} from "@noesis/protocol";
 import { createConditionalObject } from "@noesis/domain";
 import type { AgentActionEvent, NoesisAgentRuntime } from "@noesis/agent-types";
 import { compileContext } from "@noesis/context";
 import {
-  compareTrailRecency,
-  type InteractionCommand,
-  type InteractionDispatchOptions,
-  type InteractionDispatchResult,
-  type InteractionPendingIntent,
-  type InteractionSnapshot,
+  type ClientRequestPort,
+  createClientRequestStore,
+  createSessionEventLog,
   type NoesisRuntime,
   type RunTurnOptions,
-  type RuntimeTranscriptAction,
-  type RuntimeTranscriptEntry,
-  SESSION_PICKER_LIMIT,
-  type TrailState,
-  type TrailSummary,
   type TurnResult,
 } from "@noesis/runtime";
 export interface TestNoesisRuntime extends NoesisRuntime {
@@ -32,7 +37,6 @@ interface TestInteractionState {
     readonly mode: "turn" | "steer";
   };
   readonly pending: InteractionPendingIntent[];
-  observer?: NonNullable<InteractionDispatchOptions["onEvent"]>;
   drain?: Promise<void>;
 }
 interface StoredTrail {
@@ -40,7 +44,11 @@ interface StoredTrail {
   readonly createdAt: string;
   updatedAt: string;
 }
-export function createInMemoryTestRuntime(agent: NoesisAgentRuntime): TestNoesisRuntime {
+export function createInMemoryTestRuntime(
+  agent: NoesisAgentRuntime,
+  requests: ClientRequestPort = createClientRequestStore(),
+): TestNoesisRuntime {
+  const events = createSessionEventLog();
   const trails = new Map<string, StoredTrail>();
   const resumedTrailIds: string[] = [];
   let sequence = 0;
@@ -310,7 +318,7 @@ export function createInMemoryTestRuntime(agent: NoesisAgentRuntime): TestNoesis
         .finish(),
     );
   const emitInteractionState = (trailId: string, state: TestInteractionState): void => {
-    state.observer?.({
+    events.publish({
       type: "state",
       snapshot: interactionSnapshot(trailId, state),
     });
@@ -410,7 +418,7 @@ export function createInMemoryTestRuntime(agent: NoesisAgentRuntime): TestNoesis
         };
         state.phase = "running";
         emitInteractionState(trailId, state);
-        state.observer?.({
+        events.publish({
           type: "turn-started",
           sessionId: trailId,
           intentId: intent.intentId,
@@ -424,7 +432,7 @@ export function createInMemoryTestRuntime(agent: NoesisAgentRuntime): TestNoesis
                 event.type === "tool-start" || event.type === "tool-update" || event.type === "tool-end"
                   ? persistAction(trailId, turnId, event)
                   : event;
-              state.observer?.({
+              events.publish({
                 type: "agent",
                 sessionId: trailId,
                 turnId,
@@ -444,7 +452,7 @@ export function createInMemoryTestRuntime(agent: NoesisAgentRuntime): TestNoesis
                 mode: "turn",
               }),
             );
-          state.observer?.({
+          events.publish({
             type: "turn-settled",
             sessionId: trailId,
             intentId: intent.intentId,
@@ -452,7 +460,7 @@ export function createInMemoryTestRuntime(agent: NoesisAgentRuntime): TestNoesis
             outcome: result.outcome === "aborted" ? "aborted" : "completed",
           });
         } catch (error) {
-          state.observer?.({
+          events.publish({
             type: "turn-settled",
             sessionId: trailId,
             intentId: intent.intentId,
@@ -477,10 +485,8 @@ export function createInMemoryTestRuntime(agent: NoesisAgentRuntime): TestNoesis
   const interact: NoesisRuntime["interact"] = async (
     trailId: string,
     command: InteractionCommand,
-    options: InteractionDispatchOptions = {},
   ): Promise<InteractionDispatchResult> => {
     const state = interactionState(trailId);
-    if (options.onEvent) state.observer = options.onEvent;
     let effect: InteractionDispatchResult["effect"] = "idle";
     let restoredText: string | undefined;
     let intentId: string | undefined;
@@ -528,7 +534,7 @@ export function createInMemoryTestRuntime(agent: NoesisAgentRuntime): TestNoesis
         if (receipt.status === "consumed") {
           effect = "steered";
           intentId = queued?.intentId;
-          state.observer?.({
+          events.publish({
             type: "steer-delivered",
             sessionId: trailId,
             intentId: queued?.intentId ?? `${trailId}:explicit-steer`,
@@ -584,6 +590,7 @@ export function createInMemoryTestRuntime(agent: NoesisAgentRuntime): TestNoesis
     );
   };
   return Object.freeze({
+    handshake: PROTOCOL_HANDSHAKE,
     agentDefaults: Object.freeze({
       provider: "test-provider",
       model: "test-model",
@@ -596,6 +603,16 @@ export function createInMemoryTestRuntime(agent: NoesisAgentRuntime): TestNoesis
     getTranscript,
     interact,
     inspectInteraction,
+    readSession: async (trailId: string) =>
+      await events.read(trailId, async () => ({
+        trail: getTrail(trailId),
+        transcript: await getTranscript(trailId),
+        interaction: interactionSnapshot(trailId),
+      })),
+    followSession: events.follow,
+    listRequests: requests.listRequests,
+    followRequests: requests.followRequests,
+    answerRequest: requests.answerRequest,
     resumeTrail,
     deleteTrail,
     discardTrailIfEmpty,

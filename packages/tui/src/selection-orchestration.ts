@@ -1,13 +1,13 @@
+import type { NoesisClientPort, ProviderAuthenticationResult } from "@noesis/protocol";
 import type { SelectListTheme, TUI } from "@earendil-works/pi-tui";
-import type { TuiInteractionPresenter, TuiProviderAuthenticationResult } from "./interaction.ts";
+import type { TuiInteractionPresenter } from "./interaction.ts";
 import { createTuiProviderAuthOrchestration } from "./provider-auth.ts";
 import { createTuiProviderPickerOrchestration } from "./provider-picker.ts";
 import { createTuiRoutePickerOrchestration } from "./route-picker.ts";
-import type { NoesisTuiRuntime } from "./runtime-port.ts";
 import { createTuiSessionPickerOrchestration } from "./session-picker.ts";
 
 export function createTuiSelectionOrchestration(options: {
-  readonly runtime: NoesisTuiRuntime;
+  readonly runtime: NoesisClientPort;
   readonly tui: TUI;
   readonly theme: SelectListTheme;
   readonly colorEnabled: boolean;
@@ -58,10 +58,10 @@ export function createTuiSelectionOrchestration(options: {
         result: auth
           .authenticate(request.providerId, request.providerName, request.reason, controller.signal)
           .then(
-            (authenticated): TuiProviderAuthenticationResult => ({
+            (authenticated): ProviderAuthenticationResult => ({
               action: authenticated ? "accept" : "cancel",
             }),
-            (cause: unknown): TuiProviderAuthenticationResult => ({
+            (cause: unknown): ProviderAuthenticationResult => ({
               action: "error",
               message: cause instanceof Error ? cause.message : String(cause),
             }),

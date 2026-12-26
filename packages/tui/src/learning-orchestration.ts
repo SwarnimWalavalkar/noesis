@@ -1,7 +1,7 @@
+import type { NoesisClientPort } from "@noesis/protocol";
 import { createConditionalObject } from "@noesis/domain";
 import type { OverlayHandle, TUI } from "@earendil-works/pi-tui";
 import { createLearningAuditOverlay, type LearningAuditOverlay } from "./learning-audit.ts";
-import type { NoesisTuiRuntime } from "./runtime-port.ts";
 export interface TuiLearningOrchestration {
   readonly open: (sessionId: string, activeOnly?: boolean) => void;
   readonly rememberFocus: (recordId: string) => void;
@@ -9,7 +9,7 @@ export interface TuiLearningOrchestration {
   readonly dispose: () => void;
 }
 export function createTuiLearningOrchestration(options: {
-  readonly runtime: NoesisTuiRuntime;
+  readonly runtime: NoesisClientPort;
   readonly tui: TUI;
   readonly colorEnabled: boolean;
   readonly height: () => number;

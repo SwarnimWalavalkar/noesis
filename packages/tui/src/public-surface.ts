@@ -10,7 +10,6 @@ export * from "./provider-picker.ts";
 export * from "./rendering.ts";
 export * from "./route-picker.ts";
 export * from "./runtime-event-surface.ts";
-export * from "./runtime-port.ts";
 export * from "./safe-editor.ts";
 export * from "./session-picker.ts";
 export * from "./state.ts";

@@ -1,3 +1,4 @@
+import type { LearningAuditSnapshot, LearningPrimitive } from "@noesis/protocol";
 import { createConditionalObject } from "@noesis/domain";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { createPiAgentRuntime } from "@noesis/runtime-pi";
@@ -7,12 +8,7 @@ import {
   CONTROLLED_PI_PROVIDER,
   createControlledPiModels,
 } from "../../runtime-pi/test/support/controlled-pi-models.ts";
-import {
-  createLearningAuditOverlay,
-  startNoesisTui,
-  type TuiLearningAuditSnapshot,
-  type TuiLearningPrimitive,
-} from "../src/index.ts";
+import { createLearningAuditOverlay, startNoesisTui } from "../src/index.ts";
 import { ANSI } from "../src/theme.ts";
 import { createInMemoryTestRuntime } from "./support/in-memory-runtime.ts";
 import { createTestTerminal } from "./support/test-terminal.ts";
@@ -22,8 +18,8 @@ const DOWN = "\u001b[B";
 const ESCAPE = "\u001b";
 const NOW = new Date("2026-08-14T12:00:00.000Z");
 function record(
-  input: Partial<TuiLearningPrimitive> & Pick<TuiLearningPrimitive, "id" | "kind" | "group" | "title">,
-): TuiLearningPrimitive {
+  input: Partial<LearningPrimitive> & Pick<LearningPrimitive, "id" | "kind" | "group" | "title">,
+): LearningPrimitive {
   return Object.freeze({
     status: "recorded",
     tone: "neutral",
@@ -38,7 +34,7 @@ function record(
     ...input,
   });
 }
-const snapshot: TuiLearningAuditSnapshot = Object.freeze({
+const snapshot: LearningAuditSnapshot = Object.freeze({
   projectId: "project-1",
   sessionId: "session-1",
   generatedAt: "2026-08-14T00:00:00.000Z",
@@ -589,7 +585,7 @@ describe("learning audit overlay", () => {
     expect(harness.output(160)).toContain("× failed");
   });
   test("explains an empty noteworthy view when only routine reflections exist", async () => {
-    const quiet: TuiLearningAuditSnapshot = Object.freeze({
+    const quiet: LearningAuditSnapshot = Object.freeze({
       ...snapshot,
       primitives: Object.freeze([
         record({

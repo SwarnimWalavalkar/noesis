@@ -1,3 +1,12 @@
+import type {
+  FormField,
+  McpRecentError,
+  McpServerConfig as ClientMcpServerConfig,
+  McpServerDetail as ClientMcpServerDetail,
+  McpServerSummary,
+  NoesisClientPort,
+} from "@noesis/protocol";
+import type { ClientRequestStore } from "@noesis/runtime";
 import {
   createMcpHostManager,
   createSecureMcpOAuthCredentialStore,
@@ -35,22 +44,13 @@ import {
   type JsonValue,
   toJsonValue,
 } from "@noesis/domain";
-import type {
-  NoesisTuiRuntime,
-  TuiFormField,
-  TuiInteractionBridge,
-  TuiMcpRecentError,
-  TuiMcpServerConfig,
-  TuiMcpServerDetail,
-  TuiMcpServerSummary,
-} from "@noesis/tui";
 export interface ApplicationMcpIntegration {
   readonly host: McpHostManager;
   readonly start: () => Promise<void>;
   readonly close: () => Promise<void>;
-  readonly listMcpServers: NonNullable<NoesisTuiRuntime["listMcpServers"]>;
-  readonly inspectMcpServer: NonNullable<NoesisTuiRuntime["inspectMcpServer"]>;
-  readonly mutateMcp: NonNullable<NoesisTuiRuntime["mutateMcp"]>;
+  readonly listMcpServers: NonNullable<NoesisClientPort["listMcpServers"]>;
+  readonly inspectMcpServer: NonNullable<NoesisClientPort["inspectMcpServer"]>;
+  readonly mutateMcp: NonNullable<NoesisClientPort["mutateMcp"]>;
   readonly readMcpConfiguration: (
     scope: McpConfigScope,
     name: string,
@@ -114,10 +114,10 @@ function formFields(
       mode: "url";
     }
   >,
-): readonly TuiFormField[] {
+): readonly FormField[] {
   const required = new Set(request.requestedSchema.required ?? []);
   return Object.freeze(
-    Object.entries(request.requestedSchema.properties).map(([name, property]): TuiFormField => {
+    Object.entries(request.requestedSchema.properties).map(([name, property]): FormField => {
       // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
       const common = createConditionalObject({
         name,
@@ -232,11 +232,11 @@ function formFields(
 async function presentElicitation(
   serverName: string,
   request: McpElicitRequest,
-  bridge: TuiInteractionBridge,
+  requests: ClientRequestStore,
   signal: AbortSignal,
 ): Promise<McpElicitResult> {
   if (request.params.mode === "url") {
-    const result = await bridge.handlers.elicitUrl(
+    const result = await requests.ask.elicitUrl(
       {
         source: serverName,
         title: "Open MCP interaction",
@@ -248,7 +248,7 @@ async function presentElicitation(
     );
     return { action: result.action };
   }
-  const result = await bridge.handlers.elicitForm(
+  const result = await requests.ask.elicitForm(
     {
       source: serverName,
       title: "MCP request",
@@ -271,10 +271,10 @@ async function presentElicitation(
       : { action: result.action };
   return validateMcpElicitationResult(request, response);
 }
-function tuiConfig(
+function clientConfig(
   detail: McpServerDetail | undefined,
   config: LoadedMcpConfig["installed"][number]["config"],
-): TuiMcpServerConfig {
+): ClientMcpServerConfig {
   void detail;
   // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
   return config.type === "local"
@@ -310,7 +310,7 @@ export function createApplicationMcpIntegration(input: {
   readonly home: string;
   readonly projectDirectory: string;
   readonly sampling: PiMcpSamplingPort;
-  readonly interactions: TuiInteractionBridge;
+  readonly requests: ClientRequestStore;
   readonly openUrl: (url: string) => Promise<void>;
   readonly workspaceTrusted: boolean;
 }): ApplicationMcpIntegration {
@@ -370,7 +370,7 @@ export function createApplicationMcpIntegration(input: {
     string,
     {
       readonly identity: string;
-      readonly entries: readonly TuiMcpRecentError[];
+      readonly entries: readonly McpRecentError[];
     }
   >();
   const scopedServerKey = (scope: "global" | "project", name: string): string => `${scope}:${name}`;
@@ -461,7 +461,7 @@ export function createApplicationMcpIntegration(input: {
           );
         },
         elicit: async (serverName, request, signal) =>
-          await presentElicitation(serverName, request, input.interactions, signal),
+          await presentElicitation(serverName, request, input.requests, signal),
         onOAuthRedirect: async ({ serverName, authorizationUrl }) => {
           if (authenticationRequests.has(serverName)) await input.openUrl(authorizationUrl.href);
         },
@@ -483,8 +483,7 @@ export function createApplicationMcpIntegration(input: {
             isJsonObject(event.payload) && "elicitationId" in event.payload
               ? event.payload["elicitationId"]
               : undefined;
-          if (typeof elicitationId === "string")
-            input.interactions.completeUrl(event.serverName, elicitationId);
+          if (typeof elicitationId === "string") input.requests.completeUrl(event.serverName, elicitationId);
         },
       },
     });
@@ -509,7 +508,7 @@ export function createApplicationMcpIntegration(input: {
     const [config, manager] = await Promise.all([configPromise, currentHost()]);
     const live = new Map(manager.listServers().map((server) => [server.name, server]));
     return Object.freeze(
-      config.installed.map((installed): TuiMcpServerSummary => {
+      config.installed.map((installed): McpServerSummary => {
         const projectBlocked = installed.scope === "project" && !input.workspaceTrusted;
         const shadowed = input.workspaceTrusted && installed.shadowed;
         const summary = shadowed || projectBlocked ? undefined : live.get(installed.name);
@@ -556,9 +555,9 @@ export function createApplicationMcpIntegration(input: {
     const summary = (await listMcpServers()).find((entry) => entry.scope === scope && entry.name === name);
     if (!summary) return undefined;
     // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
-    const detail: TuiMcpServerDetail = createConditionalObject({
+    const detail: ClientMcpServerDetail = createConditionalObject({
       ...summary,
-      config: tuiConfig(live, installed.config),
+      config: clientConfig(live, installed.config),
     } as const)
       .addOptional(live?.instructions ? { instructions: live.instructions } : undefined)
       .add({
@@ -867,7 +866,7 @@ export function createApplicationMcpIntegration(input: {
       ]),
     ];
     if (secretNames.length > 0) {
-      const result = await input.interactions.handlers.elicitForm(
+      const result = await input.requests.ask.elicitForm(
         {
           source: name,
           title: "Authenticate MCP server",
@@ -919,7 +918,7 @@ export function createApplicationMcpIntegration(input: {
     },
     start: async () => await (await currentHost()).start(),
     close: async () => {
-      input.interactions.shutdown();
+      input.requests.shutdown();
       await (await currentHost()).close();
     },
     listMcpServers,

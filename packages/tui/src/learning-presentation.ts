@@ -1,26 +1,25 @@
+import type { LearningActivitySummary, RuntimeTranscriptEntry, TrailState } from "@noesis/protocol";
 import { createConditionalObject } from "@noesis/domain";
-import type { RuntimeTranscriptEntry, TrailState } from "@noesis/runtime";
-import type { TuiLearningActivitySummary } from "./runtime-port.ts";
 import type { NoesisTuiAction, TuiContextUsage } from "./state.ts";
 import { safeTerminalText } from "./theme.ts";
 interface SettledTurnPresentationRuntime {
   readonly getTranscript: (trailId: string) => Promise<readonly RuntimeTranscriptEntry[]>;
   readonly getTrail: (trailId: string) => TrailState | Promise<TrailState>;
-  readonly listLearningActivity?: (trailId: string) => Promise<readonly TuiLearningActivitySummary[]>;
+  readonly listLearningActivity?: (trailId: string) => Promise<readonly LearningActivitySummary[]>;
 }
 interface LateLearningRefreshRuntime {
   readonly waitForLearningActivity?: (
     trailId: string,
     jobId: string,
-  ) => Promise<TuiLearningActivitySummary | undefined>;
+  ) => Promise<LearningActivitySummary | undefined>;
 }
 interface LearningActivityLoad {
-  readonly activities: readonly TuiLearningActivitySummary[];
+  readonly activities: readonly LearningActivitySummary[];
   readonly failure?: Readonly<{
     readonly error: unknown;
   }>;
 }
-const noLearningActivity: readonly TuiLearningActivitySummary[] = Object.freeze([]);
+const noLearningActivity: readonly LearningActivitySummary[] = Object.freeze([]);
 const MAX_DIAGNOSTIC_LENGTH = 240;
 export interface SettledTurnPresentationRequest {
   readonly trailId: string;
@@ -38,11 +37,11 @@ export interface SettledTurnPresentation {
     readonly error: unknown;
   }>;
 }
-export function learningAuditFocusId(activity: TuiLearningActivitySummary): string {
+export function learningAuditFocusId(activity: LearningActivitySummary): string {
   if (activity.capabilityId) return `capability:${activity.capabilityId}`;
   return `reflection:${activity.jobId}`;
 }
-export function learningActivityNotice(activity: TuiLearningActivitySummary): string | undefined {
+export function learningActivityNotice(activity: LearningActivitySummary): string | undefined {
   const summary = safeTerminalText(activity.summary).replaceAll(/\s+/g, " ").trim();
   if (activity.status === "activated") return `Capability active · ${summary}`;
   if (activity.status === "revised") return `Capability updated · ${summary}`;
@@ -56,7 +55,7 @@ export function learningActivityNotice(activity: TuiLearningActivitySummary): st
 }
 /** Learning outcomes carry their own signature tone; structured pending state demands attention. */
 export function learningNoticeTone(
-  activity: Pick<TuiLearningActivitySummary, "status">,
+  activity: Pick<LearningActivitySummary, "status">,
 ): "attention" | "learning" {
   return activity.status === "pending" ? "attention" : "learning";
 }
@@ -102,7 +101,7 @@ export function startLateLearningNoticeRefresh(
 }
 /** Present the first user-visible learning outcome for a settled turn. */
 export function learningActivityNoticeForTurn(
-  activities: readonly TuiLearningActivitySummary[],
+  activities: readonly LearningActivitySummary[],
   turnId: string,
 ): string | undefined {
   return activities
@@ -154,7 +153,7 @@ export async function settledTurnPresentation(
     );
   // A turn's own reflection waits for the user's reply. This turn's message released the
   // previous turn's reflection, so its result belongs with this turn.
-  const releasedByThisTurn = (activity: TuiLearningActivitySummary): boolean =>
+  const releasedByThisTurn = (activity: LearningActivitySummary): boolean =>
     activity.reactionTurnId === request.turnId;
   const notable = learning.activities.filter(
     (activity) =>

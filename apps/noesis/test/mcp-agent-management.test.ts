@@ -1,3 +1,4 @@
+import type { FormElicitationResult } from "@noesis/protocol";
 import { createServer, type IncomingMessage } from "node:http";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -8,7 +9,8 @@ import { fileURLToPath } from "node:url";
 import { type JsonValue } from "@noesis/domain";
 import { resolveNoesisConfig } from "@noesis/config";
 import { createPiAgentRuntime, createPiAgentRoleRunner } from "@noesis/runtime-pi";
-import { createTuiInteractionBridge, type TuiFormElicitationResult } from "@noesis/tui";
+import { createClientRequestStore } from "@noesis/runtime";
+import { presentClientRequests } from "@noesis/tui";
 import { afterEach, expect, test } from "vitest";
 import { createApplicationMcpIntegration } from "../src/mcp-integration.ts";
 import { createApplicationRuntimeComposition } from "../src/runtime-composition.ts";
@@ -43,22 +45,22 @@ async function setup(trusted = true, openUrl: (url: string) => Promise<void> = a
   roots.push(root);
   const home = join(root, "home");
   await mkdir(home);
-  const interactions = createTuiInteractionBridge();
+  const requests = createClientRequestStore();
   const integration = createApplicationMcpIntegration({
     home,
     projectDirectory: root,
     sampling,
-    interactions,
+    requests,
     openUrl,
     workspaceTrusted: trusted,
   });
-  return { root, home, interactions, integration };
+  return { root, home, requests, integration };
 }
 
 test("Pi codemode configures, awaits private credentials, and calls a new MCP tool in one turn", async () => {
-  const { home, root, interactions, integration } = await setup();
+  const { home, root, requests, integration } = await setup();
   let forms = 0;
-  interactions.attach({
+  presentClientRequests(requests, {
     presentProviderAuthentication: unexpectedProviderAuthentication,
     presentForm: (request) => {
       forms += 1;
@@ -163,9 +165,9 @@ test("configuration preserves transport/auth options and blocks untrusted projec
 });
 
 test("cancelled credential collection cannot report readiness or persist values", async () => {
-  const { integration, interactions } = await setup();
+  const { integration, requests } = await setup();
   integration.setLifecycleAuthorizer(async ({ execute }) => execute());
-  interactions.attach({
+  presentClientRequests(requests, {
     presentProviderAuthentication: unexpectedProviderAuthentication,
     presentForm: () => ({ result: Promise.resolve({ action: "cancel" }), cancel: () => undefined }),
     presentUrl: () => {
@@ -243,14 +245,14 @@ test("same-turn adapter rejects stale identities and invalid native MCP input", 
 });
 
 test("editing a server while its credential form is open rejects the old credentials", async () => {
-  const { integration, interactions } = await setup();
+  const { integration, requests } = await setup();
   integration.setLifecycleAuthorizer(async ({ execute }) => execute());
-  let resolveForm: ((result: TuiFormElicitationResult) => void) | undefined;
+  let resolveForm: ((result: FormElicitationResult) => void) | undefined;
   let opened: (() => void) | undefined;
   const formOpened = new Promise<void>((resolve) => {
     opened = resolve;
   });
-  interactions.attach({
+  presentClientRequests(requests, {
     presentProviderAuthentication: unexpectedProviderAuthentication,
     presentForm: () => {
       opened?.();
@@ -436,7 +438,7 @@ function reopenedIntegration(home: string, root: string) {
     home,
     projectDirectory: root,
     sampling,
-    interactions: createTuiInteractionBridge(),
+    requests: createClientRequestStore(),
     openUrl: async () => {
       throw new Error("Restart must not request authentication");
     },
@@ -447,9 +449,9 @@ function reopenedIntegration(home: string, root: string) {
 }
 
 test("stdio credentials survive restart, remain scoped, and are forgotten on logout/removal", async () => {
-  const { home, root, integration, interactions } = await setup();
+  const { home, root, integration, requests } = await setup();
   integration.setLifecycleAuthorizer(async ({ execute }) => execute());
-  interactions.attach({
+  presentClientRequests(requests, {
     presentProviderAuthentication: unexpectedProviderAuthentication,
     presentForm: (request) => ({
       result: Promise.resolve({
@@ -547,9 +549,9 @@ test("saved HTTP-header credentials reconnect after restart and never follow a c
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("Missing HTTP port");
   const url = `http://127.0.0.1:${address.port}/mcp`;
-  const { home, root, integration, interactions } = await setup();
+  const { home, root, integration, requests } = await setup();
   integration.setLifecycleAuthorizer(async ({ execute }) => execute());
-  interactions.attach({
+  presentClientRequests(requests, {
     presentProviderAuthentication: unexpectedProviderAuthentication,
     presentForm: () => ({
       result: Promise.resolve({

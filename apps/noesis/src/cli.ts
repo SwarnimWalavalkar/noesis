@@ -6,16 +6,11 @@ import "./process-warnings.ts";
 import { join } from "node:path";
 import {
   initializeNoesisConfig,
-  type ResolvedNoesisConfig,
   readNoesisConfig,
   resolveNoesisConfig,
   updateNoesisConfig,
 } from "@noesis/config";
 import {
-  createPiAgentRoleRunner,
-  createPiAgentRuntime,
-  createPiMcpSamplingPort,
-  createPiSubAgentTaskRunner,
   createPiModelServices,
   createPiSkillLibrary,
   listPiModelRoutes,
@@ -25,7 +20,6 @@ import {
 } from "@noesis/runtime-pi";
 import {
   OnboardingInterruptedError,
-  createTuiInteractionBridge,
   type OnboardingSurface,
   pickStartupNote,
   runNoesisOnboardingTui,
@@ -34,13 +28,7 @@ import {
 import { createBrowserUrlOpener } from "./browser-auth.ts";
 import { runFirstLaunchOnboarding, shouldAutoOnboard } from "./onboarding.ts";
 import { createSurfaceAuthCallbacks, promptsFromSurface } from "./prompt-surface.ts";
-import {
-  type ApplicationRuntime,
-  type ApplicationRuntimeCompositionOptions,
-  createApplicationRuntimeComposition,
-  resolveActiveProject,
-} from "./runtime-composition.ts";
-import { createApplicationMcpIntegration } from "./mcp-integration.ts";
+import { createApplicationHost } from "./host.ts";
 import { prepareNoesisBuiltInSkills } from "./noesis-skill.ts";
 import { checkForUpdate, NOESIS_VERSION, updateNoesis } from "./update.ts";
 import { type CliInput, parseArgs } from "./cli-args.ts";
@@ -90,114 +78,6 @@ Workspace trust:
 The latest session is ordered by last activity, then full trail ID ascending on ties.
 A session still marked running is not recovered or resumed automatically.
 Unknown options, conflicting startup arguments, and trailing operands are rejected.`;
-async function createRuntime(
-  config: ResolvedNoesisConfig,
-  options: {
-    readonly recoverInterruptedOperations: boolean;
-    readonly workspaceTrusted: boolean;
-    readonly enableMcp: boolean;
-  },
-): Promise<
-  Readonly<{
-    runtime: ApplicationRuntime;
-    interactionBridge: ReturnType<typeof createTuiInteractionBridge>;
-  }>
-> {
-  const services = await createPiModelServices(config.home);
-  preparePiModelSelection(services.catalog, config.agent);
-  preparePiModelSelection(services.catalog, config.agents);
-  const project = await resolveActiveProject(process.cwd());
-  const skills = createPiSkillLibrary({
-    cwd: project.root,
-    agentDirectory: join(config.home, "agent"),
-    workspaceTrusted: options.workspaceTrusted,
-    builtInSkills: await prepareNoesisBuiltInSkills(config.home),
-  });
-  const interactionBridge = createTuiInteractionBridge();
-  const mcp = options.enableMcp
-    ? createApplicationMcpIntegration({
-        home: config.home,
-        projectDirectory: project.root,
-        sampling: createPiMcpSamplingPort({
-          models: services.models,
-          provider: config.agent.provider,
-          model: config.agent.model,
-          reasoning: config.agent.thinkingLevel,
-        }),
-        interactions: interactionBridge,
-        workspaceTrusted: options.workspaceTrusted,
-        openUrl: async (url) => {
-          openAuthUrl(url);
-        },
-      })
-    : undefined;
-  try {
-    // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
-    const runtime = await createApplicationRuntimeComposition(
-      createConditionalObject({
-        config,
-        project,
-        skills,
-      } as const)
-        .addOptional(mcp ? { mcp } : undefined)
-        .add({
-          recoverInterruptedOperations: options.recoverInterruptedOperations,
-          createAgent: (codeExecution, skillLibrary) =>
-            createPiAgentRuntime(
-              project.root,
-              services.models,
-              createConditionalObject({
-                codeExecution,
-                requirePinnedSkillSnapshot: true,
-              } as const)
-                .addOptional(skillLibrary ? { skills: skillLibrary } : undefined)
-                .finish(),
-            ),
-          createRoleRunner: (configurations) =>
-            createPiAgentRoleRunner(project.root, services.models, configurations),
-          subAgentTaskRunner: createPiSubAgentTaskRunner(project.root, services.models),
-          listModelRoutes: () => listPiModelRoutes(services.catalog),
-          refreshModelRoutes: async (signal) => {
-            await services.refresh(signal);
-            return listPiModelRoutes(services.catalog);
-          },
-          providerAuthStatus: services.auth.status,
-          authenticateProvider: services.auth.login,
-          interactions: interactionBridge.handlers,
-          disconnectProvider: async (providerId) => {
-            await services.auth.logout(providerId);
-            return await services.auth.status(providerId);
-          },
-          resolveModelContext: (provider, model) => {
-            const selected = services.catalog.getModel(provider, model);
-            if (!selected) throw new Error(`Unknown Pi model ${provider}/${model}`);
-            return Object.freeze({
-              contextWindow: selected.contextWindow,
-              maxOutputTokens: selected.maxTokens,
-            });
-          },
-        } satisfies Pick<
-          ApplicationRuntimeCompositionOptions,
-          | "recoverInterruptedOperations"
-          | "createAgent"
-          | "createRoleRunner"
-          | "subAgentTaskRunner"
-          | "listModelRoutes"
-          | "refreshModelRoutes"
-          | "providerAuthStatus"
-          | "authenticateProvider"
-          | "disconnectProvider"
-          | "interactions"
-          | "resolveModelContext"
-        >)
-        .finish(),
-    );
-    return Object.freeze({ runtime, interactionBridge });
-  } catch (error) {
-    await mcp?.close().catch(() => undefined);
-    throw error;
-  }
-}
 const openAuthUrl = createBrowserUrlOpener({
   enabled: process.env["NOESIS_DISABLE_BROWSER_OPEN"] !== "1",
 });
@@ -450,12 +330,15 @@ async function main(): Promise<void> {
     home: input.home,
     cli: input.overrides,
   });
-  const created = await createRuntime(config, {
+  const runtime = await createApplicationHost(config, {
+    directory: process.cwd(),
     recoverInterruptedOperations: input.command === "tui",
     workspaceTrusted: input.workspaceTrusted,
     enableMcp: input.command === "tui",
+    openUrl: async (url) => {
+      openAuthUrl(url);
+    },
   });
-  const runtime = created.runtime;
   try {
     if (input.command === "rebuild") {
       const documents = await runtime.debug.workspace.search.rebuildDocuments();
@@ -479,7 +362,6 @@ async function main(): Promise<void> {
         version: NOESIS_VERSION,
         startupNote,
         updateNotice,
-        interactionBridge: created.interactionBridge,
         onShutdown: () => runtime.shutdown(),
         openUrl: async (url) => {
           openAuthUrl(url);

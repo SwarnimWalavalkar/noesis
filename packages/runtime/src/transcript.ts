@@ -1,3 +1,9 @@
+import type {
+  RuntimeTranscriptAction,
+  RuntimeTranscriptEntry,
+  RuntimeTranscriptMessage,
+  RuntimeTranscriptReasoning,
+} from "@noesis/protocol";
 import { composerAttachmentsFromMetadata } from "./attachments.ts";
 import {
   createConditionalObject,
@@ -8,12 +14,6 @@ import {
 } from "@noesis/domain";
 import type { NoesisWorkspaceStore, ToolCallRecord } from "@noesis/workspace";
 import { z } from "zod";
-import type {
-  RuntimeTranscriptAction,
-  RuntimeTranscriptEntry,
-  RuntimeTranscriptMessage,
-  RuntimeTranscriptReasoning,
-} from "./index.ts";
 type TranscriptPoint = Readonly<{
   occurredAt: string;
   entry: RuntimeTranscriptEntry;

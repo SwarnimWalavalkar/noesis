@@ -1,13 +1,13 @@
+import type {
+  InteractionDispatchResult,
+  LearningActivitySummary,
+  LearningInspection,
+  ModelRoute,
+  NoesisClientPort,
+} from "@noesis/protocol";
 import { routeSubmission } from "./submission-routing.ts";
 import { paginateInspectorText } from "./lifecycle-utils.ts";
 import type { AgentThinkingLevel } from "@noesis/agent-types";
-import type {
-  NoesisTuiRuntime,
-  TuiInteractionResult,
-  TuiLearningActivitySummary,
-  TuiLearningInspection,
-  TuiModelRoute,
-} from "./runtime-port.ts";
 import type { NoesisTuiAction } from "./state.ts";
 import { resumableTrail } from "./session-picker.ts";
 
@@ -28,12 +28,12 @@ export interface TuiProviderPickerSelection {
 }
 
 export interface TuiRoutePickerSelection {
-  readonly route: TuiModelRoute;
+  readonly route: ModelRoute;
   readonly thinkingLevel: AgentThinkingLevel;
 }
 
 export interface SlashCommandContext {
-  readonly runtime: NoesisTuiRuntime;
+  readonly runtime: NoesisClientPort;
   readonly trailId: string;
   /** Installed application version, reported by `/version`. */
   readonly version?: string;
@@ -85,7 +85,7 @@ function isThinkingLevel(value: string): value is AgentThinkingLevel {
   return THINKING_LEVELS.some((level) => level === value);
 }
 
-async function refreshedModelRoutes(runtime: NoesisTuiRuntime): Promise<readonly TuiModelRoute[]> {
+async function refreshedModelRoutes(runtime: NoesisClientPort): Promise<readonly ModelRoute[]> {
   if (!runtime.refreshModelRoutes) return runtime.listModelRoutes?.() ?? [];
   try {
     return await runtime.refreshModelRoutes();
@@ -101,14 +101,14 @@ const routeChangeNotice = (provider: string, model: string, thinkingLevel: Agent
   ].join(" ");
 
 const routeThinkingLevel = (
-  route: Pick<TuiModelRoute, "thinkingLevels">,
+  route: Pick<ModelRoute, "thinkingLevels">,
   current: AgentThinkingLevel,
 ): AgentThinkingLevel =>
   route.thinkingLevels.includes(current) ? current : (route.thinkingLevels.at(-1) ?? "off");
 
 async function selectFreshRoute(
-  current: ReturnType<NoesisTuiRuntime["getTrail"]>,
-  route: Pick<TuiModelRoute, "provider" | "providerName" | "model" | "thinkingLevels">,
+  current: ReturnType<NoesisClientPort["getTrail"]>,
+  route: Pick<ModelRoute, "provider" | "providerName" | "model" | "thinkingLevels">,
   context: SlashCommandContext,
   requestedThinkingLevel?: AgentThinkingLevel,
   providerAlreadyAuthenticated = false,
@@ -157,7 +157,7 @@ async function selectFreshRoute(
 }
 
 async function selectProvider(
-  current: ReturnType<NoesisTuiRuntime["getTrail"]>,
+  current: ReturnType<NoesisClientPort["getTrail"]>,
   provider: string,
   providerName: string,
   context: SlashCommandContext,
@@ -195,7 +195,7 @@ async function selectProvider(
 }
 
 async function setCurrentReasoningLevel(
-  current: ReturnType<NoesisTuiRuntime["getTrail"]>,
+  current: ReturnType<NoesisClientPort["getTrail"]>,
   level: AgentThinkingLevel,
   context: SlashCommandContext,
 ): Promise<void> {
@@ -223,7 +223,7 @@ async function setCurrentReasoningLevel(
 }
 
 async function applyRoutePickerSelection(
-  current: ReturnType<NoesisTuiRuntime["getTrail"]>,
+  current: ReturnType<NoesisClientPort["getTrail"]>,
   selection: TuiRoutePickerSelection,
   context: SlashCommandContext,
 ): Promise<void> {
@@ -234,7 +234,7 @@ async function applyRoutePickerSelection(
   await selectFreshRoute(current, selection.route, context, selection.thinkingLevel);
 }
 
-function learningActivityLine(activity: TuiLearningActivitySummary): string {
+function learningActivityLine(activity: LearningActivitySummary): string {
   const glyph =
     activity.status === "running"
       ? "●"
@@ -287,7 +287,7 @@ export function exclusiveSlashCommandScope(
   return route.kind === "exclusive" ? route.scope : undefined;
 }
 
-export function steerFeedback(result: TuiInteractionResult, explicit: boolean): string | undefined {
+export function steerFeedback(result: InteractionDispatchResult, explicit: boolean): string | undefined {
   if (result.effect === "unresolved")
     return "Couldn't confirm the steer was delivered. It's held and won't be retried.";
   if (result.effect !== "idle") return undefined;
@@ -538,7 +538,7 @@ export async function runSlashCommand(text: string, context: SlashCommandContext
       publishInspector("Learning activity isn't available here.");
       return true;
     }
-    const inspection: TuiLearningInspection = runtime.inspectLearning
+    const inspection: LearningInspection = runtime.inspectLearning
       ? await runtime.inspectLearning(trailId)
       : runtime.listLearningActivity
         ? Object.freeze({ activity: await runtime.listLearningActivity(trailId) })

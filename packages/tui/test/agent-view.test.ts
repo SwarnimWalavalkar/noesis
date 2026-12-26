@@ -1,6 +1,6 @@
+import type { RuntimeTranscriptEntry } from "@noesis/protocol";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import type { SubAgentSummary } from "@noesis/agent-types";
-import type { RuntimeTranscriptEntry } from "@noesis/runtime";
 import { describe, expect, test } from "vitest";
 import { renderAgentViewFrame } from "../src/agent-view.ts";
 import { createTranscriptRenderer, initialTuiState, type NoesisTuiState, reduceTui } from "../src/index.ts";

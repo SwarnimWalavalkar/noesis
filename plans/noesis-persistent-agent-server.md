@@ -1,0 +1,372 @@
+# Noesis as a persistent agent with separate server and clients
+
+Status: approved for building on 2026-12-19. Work proceeds phase by phase in the order below. This plan records the research, the target design, the order of work, and the decisions that still need an owner.
+
+## Goal
+
+Noesis today is one terminal program. It runs only while the TUI is open, and it acts only when the user types.
+
+The new direction has two parts.
+
+1. Noesis becomes a persistent personal agent. It keeps running and reacts to events: a message from the user, a cron schedule, a webhook from Slack, GitHub, or any other sender, and a message from another agent or another Noesis instance.
+2. Noesis splits into a server and clients. The server owns sessions, state, tools, and authority. The TUI becomes one client. Other clients, including ones other people build, use the same contract.
+
+The product thesis already allows this. It says Noesis "is not defined by the TUI" and that the agent should carry context and methods across sessions. A persistent agent extends that promise to the time between sessions.
+
+## What the research says
+
+Sources are listed at the end. Notion had no pages on this topic. The Readwise library had about thirty relevant saved articles and no highlights on any of them.
+
+### Where the sources agree
+
+- **The server owns a durable record and the loop is replaceable.** Anthropic's Managed Agents, Cursor's cloud agents, "The Log Is the Agent", Exo, and Lobu all keep the session record outside the process that runs the model loop. Cursor reports that this change took reliability from about 90% to above 99%.
+- **Every input is an inbox item.** OpenCode v2, OpenClaw, and Hermes each ended up with a durable inbox per session. A user prompt, a cron run, and a webhook all enter the same way. Submitting returns when the item is stored, not when the agent finishes.
+- **One process owns all channels.** OpenClaw and Hermes run one gateway process. Each channel is an adapter that turns its messages into one common shape. The turn code does not know which channel it serves. Hermes treats "webhook" and "API server" as two more channels.
+- **Each session runs one turn at a time, and sessions run in parallel.** Scheduled work gets its own lane and its own session, so a cron run never blocks a conversation or fills it with noise.
+- **A pending approval is stored state, not a callback.** OpenCode exposes permission requests and forms as resources that any client can list and answer once. Lobu and Muse do the same. Claude Code loses a pending prompt when its process dies, and "The Log Is the Agent" names this as a defect.
+- **Credentials stay out of the place where untrusted code and content run.** Enforcement happens at the token or at the network edge. It does not happen in the prompt.
+- **Content from outside is data.** Claude Code wraps a trigger payload in a labelled block and the saved prompt must opt in to acting on it. OpenClaw wraps hook content the same way. Only saved prompts carry instructions.
+
+### Where they disagree
+
+- **Protocol transport.** OpenCode uses HTTP with server-sent events. OpenClaw uses a WebSocket with a signed device handshake. Pi uses framed CBOR over a Unix socket. ACP uses JSON-RPC over stdio and has no stable remote transport yet.
+- **Durable execution.** Cursor adopted Temporal. Armin Ronacher argues that one SQL file with step checkpoints is enough. Two sources say durable code-driven orchestration is still unsolved.
+- **Permission checks.** Mario Zechner calls them theater and tells users to run Pi in a container. Meta's Muse and Anthropic build hard boundaries around credentials and outbound traffic. Both sides agree that a prompt is not a defense.
+- **Many agents.** Cognition warns against agents that act in parallel and share only messages. Ramp, Cursor, and OpenClaw spawn sessions freely. They agree that a child should return a summary or a typed result.
+
+### Lessons from OpenCode specifically
+
+OpenCode is the closest model for the split, and its history is useful.
+
+- Version 2 broke the server API, the client, and the plugin API. The whole API is still labelled experimental. We should put a protocol version in the handshake from the first release.
+- Version 1 mixed a live event stream with replay, and users reported it as a bug. Version 2 declares the live stream lossy and adds a separate per-session log read with `after=<seq>`. We should build the numbered log first and make the live stream a tail of it.
+- OpenCode has four security advisories of one kind, the latest on 2026-12-12. Each one involves a localhost HTTP API with shell and file routes, a web page on the same origin, and Basic auth that the browser attaches by itself. We should not expose control routes to a browser by default.
+- The good parts to copy: one contract with a generated client, an in-process host with the same surface for tests and embedding, an idempotency key on every prompt, a `steer` or `queue` delivery choice, and ACP offered as an adapter over the core API.
+
+### Two later sources: LangChain and Elo
+
+Both are vendor posts from December 2026, and their figures are self-reported. The design takes four things from them: the agent writes its own triggers, a daily pass that reviews past work, a stop command, and a spend cap.
+
+**LangChain, "Building Persistent Agents".** It defines a persistent agent by four traits: it works toward a goal that outlasts one run, it is always on, it improves over time, and it serves several people on several surfaces. It then describes the runtime such an agent needs. Most of that runtime matches this plan: one API that user messages, webhooks, and finished subagents all call; a cron API where a scheduled run uses a fresh or an existing thread; streaming that a client can leave and rejoin; and approvals stored outside the process so a waiting run uses no compute. It adds points this plan did not have:
+
+- **Run priority.** Interactive work starts ahead of background work, even during a spike.
+- **Self-scheduling.** The agent creates its own one-time or recurring schedules during a conversation. A schedule made in a conversation inherits that person's identity and posts its follow-up back to the same place.
+- **Stopping an always-on agent.** Cancelling one run is not enough, because the next trigger wakes it again. A stop must halt running and queued work and keep triggers from firing. An hourly spend cap acts as an automatic stop for a retry loop.
+- **Approvals for unattended runs.** An approval that goes "to the caller" reaches nobody when the caller is a schedule. It must go to a named reviewer.
+- **Delayed outcomes.** A result such as a merged pull request or an edited draft may arrive days later and is attached to the run's record then.
+- **Approval in chat does not scale.** Their sales agent needed a separate review screen because approving items one at a time in Slack was too slow for bulk review.
+- **Scheduled review of past runs.** A nightly job reads recent traces and updates memory. Memory also needs pruning of stale and conflicting entries.
+
+It states that goal alignment is not solved. An agent given a measurable target can reach it the wrong way, such as deleting code to remove bugs.
+
+**Elo, "The future is proactive".** Elo is an engineering agent built at Mintlify. Its main claim is that people will soon respond to agents more often than they prompt them, and that the missing ability is noticing, not doing.
+
+- **User-built triggers failed.** Mintlify first shipped a workflow builder where the user chose a trigger, pasted a prompt, and granted access. Adoption peaked at 15% of customers and setup often needed a support call. They replaced it with an always-on agent that connects to tools and works out by itself when to act. They report 80% adoption within a month and 75% of proposed changes accepted, with fewer settings than the builder had.
+- **Two roles.** A "dreamer" runs daily. It scans connected tools and run logs, then writes or changes skills, memory files, and triggers. A "runner" starts when a trigger fires and has the run history as context. What the runner finds feeds the next daily pass. If a trigger proves noisy, the dreamer changes its prompt or schedule.
+- **The first message is a proposal.** Elo reports what it found and asks whether to act, with buttons such as "Open a PR" and "Not now". A person still approves and merges.
+- **A limit.** "One dreaming agent pass can only effectively monitor a handful of active triggers well." Elo handles growth with a tree of dreamers, one per part of the organization. A personal agent should not need the tree, but the limit still applies.
+
+The post gives no permission model and no cost figures.
+
+## What Noesis has today
+
+These points come from reading the code. File references are to the current tree.
+
+Parts that already fit the new design:
+
+- `NoesisTuiRuntime` in `packages/tui/src/runtime-port.ts` is a narrow port with values that are mostly plain data. The TUI imports almost nothing else from the runtime. This is the natural client contract.
+- User input is already durable. `user_intents` stores queued, held, and steer items, and `TurnInteractionController.wake(sessionId)` already starts a turn with no user present. Subagent replies use it today.
+- The `jobs` table has leases, heartbeats, and scheduler grants with a budget. Only reflection and session review use it. It is a general scheduler with two job kinds.
+- `AuthorityBoundary` already has a `scheduler` principal, and grants cannot widen themselves. Reservations are written to SQLite before an effect runs.
+- `agent_messages` and `AgentAddress` are a working mailbox between agents inside one process.
+- `runtime_owner` already enforces one owning process per home. A server is that one owner.
+- Capability gate requests are already durable rows that the user resolves later.
+
+Parts that assume one user in one terminal:
+
+- One event observer per process. A second client would replace the first one's stream (`turn-interaction.ts`).
+- One project per process, taken from the working directory. The permission manifest is tied to that project root. The database is shared across projects, but `sessions` has no project column.
+- Every session is loaded into memory at startup, and `getTrail` reads only that copy.
+- Startup recovery marks every running turn, tool call, and workflow as aborted.
+- Form prompts and provider sign-in wait in memory for a TUI to attach.
+- "Foreground user intent" is not checked in code. A turn started by an event would get the `foreground` principal and the full manifest, including `shell:*` and `url:https://*`. The design below accepts this and adds a review of each action instead.
+- Reflection waits for the user's next message or ten idle minutes. An unattended turn has no user reaction.
+- A Program runs only inside a turn. Nothing can run one in response to an event.
+- The client contract lives inside the TUI package, and the app imports it from there.
+
+There is no server mode, print mode, or `run` command. The root `package.json` depends on `@earendil-works/pi-server` and `hono`, and no source file imports either.
+
+## Direction set by the owner
+
+These choices were made on 2026-12-19 and shape everything below.
+
+1. **One user.** Noesis serves a single person for now. The design has no accounts, no shared sessions, and no access control between people.
+2. **The agent is allowed to act.** Most actions run without asking. A second model reviews each action before it runs and flags the ones it judges dangerous. A flagged action waits for the user, who approves or denies it on a fixed screen. The review covers interactive turns too, and the reviewer is a small fast model.
+3. **Simplicity first.** When two designs both work, take the one with fewer parts. This plan adds no new principals, permission profiles, trust marks, or publishing rules.
+4. **Triggers are plain files** that the user can read and edit, like Capabilities and Programs, without revision or approval machinery around them.
+5. **Reflection moves from every turn to a regular interval.** One scheduled reflection pass reads many turns at once. The change is also the chance to fix known weaknesses in learning.
+6. **The server runs on the laptop** until webhooks need an inbound address.
+
+## Target design
+
+```
+ sources                      server (one process per home)                 clients
+ ───────                      ─────────────────────────────                 ───────
+ user message  ──┐                                                       ┌─ TUI
+ cron schedule ──┤   ingest ─► inbox ─► turn ─► action review ─► log ────┼─ web or desktop
+ webhook       ──┤   verify    item     Pi      allow or flag    seq     ├─ chat channel
+ agent message ──┘   dedup                                               └─ custom client
+
+                      SQLite is the one authority for all of it
+```
+
+### 1. One server process per home
+
+`noesis serve` runs the composition that the TUI builds today, without the TUI. It holds the `runtime_owner` row. `noesis` with no arguments finds a running server or starts one, then attaches as a client. Tests run the same host in process, so CI stays free of sockets and credentials.
+
+The server serves many projects. A session records its project. A personal session that belongs to no repository runs in a home workspace directory.
+
+### 2. One contract, defined outside any client
+
+A new package, `packages/protocol`, holds the client contract. `NoesisTuiRuntime` moves there and loses its TUI name. The TUI, the server, and every other client depend on this package. None of them depend on each other.
+
+The contract has four parts.
+
+- **Commands.** Start, resume, fork, and delete a session. Submit an inbox item. Interrupt a turn. Manage Capabilities, Programs, MCP servers, and configuration.
+- **A per-session event log.** Each event has a sequence number. A client reads with `after=<seq>` and then follows live. This replaces the single `onEvent` callback, so many clients can watch one session. The log is a projection of rows SQLite already owns, so it adds no second authority. Streaming text deltas stay live-only.
+- **Requests.** A flagged action, a form, and a sign-in are rows with a status. Any attached client can list them and answer once.
+- **A handshake.** It carries the protocol version.
+
+### 3. Transport
+
+The first transport is HTTP with server-sent events on a Unix socket in a private runtime directory.
+
+- Anyone can write a client with an HTTP library.
+- A Unix socket is not reachable from a web page. This removes the kind of bug behind the four OpenCode advisories at no cost.
+- `hono` is already a dependency.
+
+Webhooks arrive on a second listener that has only ingest routes. A TCP listener for remote clients is left for later.
+
+We do not adopt `@earendil-works/pi-server`. It is experimental and has no compatibility guarantees. The unused dependency should be removed.
+
+### 4. The inbox
+
+`user_intents` becomes the general inbox. Each item records:
+
+- a caller-supplied id, so that sending the same item twice has no second effect
+- the source: a client, a trigger, or another agent
+- the session it goes to
+- the delivery mode: `steer` or `queue`
+- the prompt text
+- a status and, once a turn has taken it, the turn id
+
+The server stores the item before it acknowledges. Each session runs one turn at a time, and sessions run in parallel. A turn the user is waiting on starts ahead of unattended turns.
+
+### 5. Triggers
+
+A trigger is one Markdown file. Global triggers live in `<home>/triggers/`, and a project can keep its own in a `triggers/` folder. The front matter holds the settings and the body is the prompt.
+
+```markdown
+---
+source: cron
+schedule: "0 9 * * 1-5"
+timezone: Asia/Kolkata
+session: fresh
+enabled: true
+---
+
+Check my open pull requests. For each one with a failing check, find the cause
+and fix it if the fix is small. Tell me about the rest.
+```
+
+The settings are:
+
+- `source`: `cron` with a schedule and time zone, or `webhook` with a route and a signature scheme
+- `filter` (optional): exact matches on structured fields, such as event type or repository name
+- `session`: `fresh` for a new session on each event, or the name of one session that persists
+- `enabled`
+
+The file is the whole trigger. The server reads the folder again when a file changes. There are no revisions and no `triggers.*` tools. The agent creates and changes triggers with its ordinary file write tool, and the built-in `noesis` skill teaches it the format. The user edits the same files in any editor. A file that does not parse is listed with its error and does not run.
+
+SQLite holds only what happened: when each trigger last fired, and which webhook deliveries have been seen. The inbox item keeps the prompt text that was used, so the history of a run stays true after the file is edited.
+
+Elo's numbers are the reason the agent writes most triggers: 15% adoption when users built triggers by hand, and 80% when the agent chose its own.
+
+Handling one event takes three steps.
+
+1. **Ingest.** Verify the signature, store the event under the sender's own delivery id, and acknowledge. Slack allows 3 seconds and GitHub allows 10, so no model call happens before the acknowledgement. A repeated delivery id is dropped.
+2. **Admit.** Create an inbox item from the trigger's prompt and the payload. The payload is shown to the model inside a labelled block that says it is data from outside.
+3. **Run.** An ordinary turn takes the item. Its result stays in the session, attached clients are notified, and the agent uses its normal tools if it wants to reply in Slack or on GitHub.
+
+A cron fire is the same with no ingest step. Its item id is the trigger name plus the scheduled time, so one tick cannot run twice. Runs missed while the server was down are skipped. Events caused by the agent's own actions are ignored, so that a trigger cannot wake itself in a loop.
+
+A filter on structured fields is validation and stays in code. Whether an event deserves action is a question of meaning, and the model decides it inside the turn. It is free to end the turn having done nothing.
+
+### 6. Action review
+
+This replaces the separate principal, the permission profiles, and the trust marks of the earlier draft.
+
+- **Default.** Every turn runs with the full permission manifest that foreground turns have today. This applies whether the user or a trigger started it.
+- **Review.** Before an action runs, a second model reads it and returns `allow` or `flag` with a one-sentence reason. The review sits at the Broker, which all four direct tools and codemode already pass through. One hook covers every action, including those from subagents.
+- **Flag.** A flagged action becomes a stored request, and the turn waits. Every attached client shows a notice. The approval screen is drawn by code from the stored action. It shows the exact tool, arguments, and working directory, and the reviewer's reason. It never shows text written by the agent as the description of the action. The user approves or denies. A denial is returned to the agent as a tool error with the reason.
+- **What the reviewer sees.** The action, the instruction that started the turn (the user's message or the trigger's prompt), and the recent actions of the turn. It does not see raw outside content such as a webhook body, so text from a stranger cannot argue with it.
+- **What counts as dangerous.** This is a judgment, so a model makes it. Its instructions are a short editable file. The starting text covers destruction that is hard to undo, credentials leaving the machine, spending money, and actions that do not follow from the instruction. The user adds personal rules in plain language, such as "always ask before sending email".
+- **Reads are not reviewed.** An action whose declared effect class is `read` skips the review. The effect class is a declared fact about a tool, not a guess about meaning.
+- **Failure.** If the reviewer errors or times out, the action is flagged.
+
+Two more controls, both small:
+
+- **Stop.** One command halts every running and queued unattended turn and pauses all triggers until the user resumes them. The pause is one flag in SQLite and does not edit the trigger files. Cancelling a single run does not stop an agent that wakes on its next trigger.
+- **Hourly spend cap.** One number in configuration, covering all unattended work. Reaching it has the same effect as the stop command. It protects against a retry loop running overnight.
+
+The existing grants, reservations, and Capability gate stay as they are. This plan does not extend them.
+
+### 7. Scheduled reflection
+
+Reflection keeps its name and changes its shape. One scheduled pass replaces both reflection jobs that exist today, and it is also how Noesis decides by itself what to watch.
+
+**What happens today.** Read from the code on 2026-12-19:
+
+- Every settled turn queues one reflection call. It waits for the user's next message or ten idle minutes.
+- That call sees one turn and one reaction. The user and assistant text are cut to 3,000 characters each. It never sees a second turn or a second session.
+- A session review runs 30 minutes after a session's last turn. It sees only the user's requests, cut to 600 characters each, with no assistant text and no tool calls. It finds earlier sessions by keyword search, and its own prompt says this "does not match by meaning". It has no tools and cannot write a Program.
+- Nothing in code merges similar Capabilities, removes unused ones, or counts how often one is loaded. An earlier audit in `plans/noesis-learning-redesign.md` found 27 narrow, overlapping Capabilities, none ever paused, and most reflection calls returning `no_change`.
+
+**The new design.** Reflection is a built-in trigger file like any other. Its turn is an ordinary agent turn with the full tool set.
+
+- **Schedule.** Once a day by default, at a quiet hour. The user changes the schedule by editing the file, and `/reflect` runs a pass at once.
+- **Cursor.** One row records the last turn the previous pass covered. If no turn has settled since then, the pass ends without a model call.
+- **Input.** A digest of every turn since the cursor, grouped by session: the request, how it ended, the user's corrections, which Capabilities were loaded, and which tool calls failed. The digest is a starting point. The agent opens any turn in full with the history tools, and for a large backlog it gives one session each to subagents and reads their summaries.
+- **Output.** The agent writes Capabilities through the foreground authoring path that already exists, with its publisher, evidence citations, and revert. It writes and edits trigger files with the file tool. It may also save a Program. No second publishing path is added, and the separate reflector and session reviewer code can be removed.
+- **Report.** Each pass is its own session and ends with a short message: what it changed and why, or that it changed nothing. The user opens that session to ask about a change or to undo one. Changing nothing stays the normal result.
+
+**What a wider view makes possible.** These are the improvements worth taking now, because each one falls out of seeing many turns together.
+
+1. **Repeated corrections across sessions.** The same correction given in three sessions is visible as one pattern. Today each occurrence is judged alone, and the session review can only find the others by keyword.
+2. **Judging with hindsight.** Today the only reaction is the next message. A pass that runs later also sees whether the user redid the work, came back to the same problem the next day, or kept using the result. Outcome judgments for the track record come from this fuller view. The auto-pause rule stays in code as it is.
+3. **Merging and pruning.** The pass reads the whole library next to how each Capability was used. It merges overlapping ones and pauses those never loaded. This needs one small addition in code: a count of loads per Capability, which the runtime already knows at turn time and does not store.
+4. **Repeated work becomes a Program.** The same sequence of tool calls across sessions is a candidate for a saved Program. The reflection turn has tools and can write and test one, which the session reviewer cannot do today.
+5. **Contradictions.** Two Capabilities that give opposite guidance, or one that conflicts with something the user said later, show up when both are in view.
+6. **Repeated failures.** A command or tool that fails the same way in several sessions becomes guidance on what to do instead.
+7. **Tuning triggers.** The pass reads the results of trigger runs. It quiets or removes triggers whose results the user ignores, and adds ones for things the user checks by hand again and again. Its prompt asks for a small number of active triggers, since Elo reports that one pass watches only a handful well.
+8. **Cost.** One pass over a day of turns replaces one call per turn, most of which returned `no_change`.
+
+**What is lost, and the answer to it.** Learning is slower. A correction made in the morning is not learned until the next pass. Two things cover this. The foreground agent can already write a Capability on the spot when the user says to remember something, and that path stays. The schedule is a line in a file, so a user who wants faster learning sets a shorter interval.
+
+When an unattended turn finds something worth raising, it writes a message in its session and clients show a notification. No separate proposal object is needed.
+
+### 8. Other agents
+
+Another Noesis instance or another agent sends a message the same way any client does: it submits an inbox item. `AgentAddress` gains a `peer` kind so the session can show who sent it and the agent can reply. A2A and ACP adapters are left until there is a specific agent or editor to connect.
+
+### 9. Extension points
+
+There is no in-process plugin API. Noesis is extended in four ways:
+
+1. **The client contract.** Any program can be a client. A Slack bot, a web page, and a phone app are all clients.
+2. **Trigger files and Programs.** A new reaction is a new file. A Program handles logic that must be exact.
+3. **MCP.** Tools already come this way.
+4. **The generic webhook route.** Standard Webhooks, GitHub, and Slack signature schemes cover most senders.
+
+### 10. Durability
+
+SQLite stays the one authority for operational state. No workflow engine is added.
+
+A crash aborts running turns, as it does today. The inbox item survives, so the session shows that the run stopped. A flagged action that was waiting is cancelled with its turn. Resuming a turn in the middle is left for later.
+
+## Order of work
+
+Each phase ships by itself and leaves the product working.
+
+**Phase 1. Extract the contract.** Create `packages/protocol` and move the client port into it. Replace the single observer with a per-session numbered event log and many subscribers. Turn forms and sign-in prompts into stored requests. Build the in-process host and run the TUI on it. No user-visible change.
+
+**Phase 2. The server.** Add `noesis serve`, the Unix socket transport, discovery and auto-start, and a small client package. The TUI attaches over the socket. Sessions record their project. Add `noesis run` for one headless turn. Remove the load-all-sessions startup step.
+
+**Phase 3. Action review.** Add the reviewer hook at the Broker, the rules file, the stored request for a flagged action, and the fixed approval screen in the TUI. Measure the reviewer's delay and its rate of wrong flags on real sessions. This phase is useful in the TUI before any trigger exists, and it must be in place before unattended turns are.
+
+**Phase 4. Triggers and cron.** Generalize `user_intents`. Add trigger files, the cron source, the trigger list in the TUI, the stop command, and the spend cap. Teach the format in the `noesis` skill.
+
+**Phase 5. Scheduled reflection.** Add the cursor, the digest, the load count, the built-in reflection trigger, and `/reflect`. Before switching, run the pass over past sessions with publishing turned off and compare its decisions with what per-turn reflection actually produced. Then remove the per-turn reflection job and the session review job. After this phase Noesis is a persistent, proactive agent on one machine.
+
+**Phase 6. Webhooks.** Add the ingest listener, signature checks, and the generic, GitHub, and Slack sources. Choose here between a tunnel, outbound-only sources such as Slack Socket Mode, and an always-on host.
+
+**Later, when there is a need.** Peer agents, A2A and ACP adapters, a TCP listener for remote clients, service install for launchd and systemd, and mid-turn resume.
+
+Phases 1 and 2 are the client-server experiment and can be judged before any trigger work starts. Phase 5 does not depend on Phase 3, so the two can be built in either order.
+
+## Rules in AGENTS.md that must change
+
+- "Run reflection ambiently on every settled foreground turn ... once the user's reaction is known." Reflection becomes a scheduled pass over all turns since the last pass, including unattended ones. `no_change` stays the normal result.
+- "Each Capability keeps a track record of judged outcomes from turns that used it." It stays, and the judging moves into the pass.
+- "Irreversible external actions without foreground user intent ... require an explicit approve, deny, or change decision." The reviewer now decides which actions need the user. The fixed rule goes away for actions, and "foreground user intent" needs no definition in code.
+- "Recorded definition revisions resolve to immutable, byte-stable snapshots." Trigger files are the exception: they record no revisions, and the inbox item keeps the prompt that ran.
+- "The session reviewer and the foreground agent promote a Program." The session reviewer no longer exists, and the scheduled reflection turn takes its place.
+- "The TUI ... renders read models." It stays true, and the read models now arrive through the protocol package.
+- New rules: one server process owns a home; every inbox item is stored before it is acknowledged; content from outside is shown to the model as data; a second model reviews every action that is not a read, and a flagged action waits for the user.
+
+Everything else stays: SQLite as the one authority, the four provider-facing tools, the Broker, Pi limited to `packages/runtime-pi`, one learning system with one publisher, and a credential-free CI. `docs/product-thesis.md` and `docs/product-experience.md` need an update for the persistent agent and for scheduled reflection before Phase 4. `plans/noesis-learning-redesign.md` describes the per-turn design and should be marked as replaced when Phase 5 ships.
+
+## Decisions needed
+
+None are open. The last two were settled on 2026-12-19:
+
+- Scheduled reflection runs once a day by default, with `/reflect` for a pass on demand. The user changes the interval in the trigger file.
+- Per-turn reflection is removed once the comparison in Phase 5 shows the scheduled pass finds at least what per-turn reflection found. The two loops do not run side by side after that.
+
+## Risks
+
+- **The reviewer misses something.** It is a model and it will sometimes allow an action it should have flagged. Under this design that is the accepted cost of a capable agent. The reviewer not reading outside content, the stop command, and the spend cap limit the damage. Credentials stay out of prompts, as they do today.
+- **A stranger's text steers the agent.** A webhook body or a Slack message can carry instructions. The data label helps, and the reviewer checks each action against the instruction that started the turn.
+- **The reviewer flags too much.** Then the agent is slow and the user stops reading the prompts. The rules file and the measurement in Phase 3 are how this gets tuned.
+- **One reflection pass changes too much at once.** A per-turn mistake touches one Capability. A bad pass could merge or pause several. The report, per-Capability revert, and a prompt that asks for few changes per pass limit this.
+- **A large pass misses small things.** A model reading a day of work may skip a detail that a per-turn call would have caught. The comparison in Phase 5 is the check.
+- **A trigger file is edited while it runs.** The running turn keeps the prompt it started with, and the next fire uses the new file.
+- **Cost with nobody watching.** The spend cap limits this.
+- **The agent talks too much.** One source calls over-responding the main failure of chat agents. The model must be free to end a turn with no message.
+- **The contract changes under clients.** OpenCode's rewrite broke every integration. Keep the contract small and carry a version in the handshake.
+- **The composition root.** `apps/noesis/src/runtime-composition.ts` is about 6,500 lines and assumes one project and one observer. Phases 1 and 2 will touch much of it.
+
+## Sources
+
+From Readwise:
+
+- Nader Dabit, "You Could've Invented OpenClaw": https://x.com/dabit3/status/2021387483364151451
+- Armin Ronacher, "Pi: The Minimal Agent Within OpenClaw": https://lucumr.pocoo.org/2026/1/31/pi/
+- Armin Ronacher, "Absurd In Production": https://lucumr.pocoo.org/2026/4/4/absurd-in-production/
+- Armin Ronacher, "What is Codemode": https://lucumr.pocoo.org/2026/10/6/codemode/
+- Ishaan Sehgal, "The Log Is the Agent": https://x.com/ishaansehgal/status/2065129901427130678
+- Burak Emre Kabakcı, "Self-Improving Agents Are Event-Sourced": https://lobu.ai/blog/self-improving-agents-are-event-sourced/
+- Ramp, "Why We Built Our Own Background Agent": https://builders.ramp.com/post/why-we-built-our-background-agent
+- Cursor, "What we've learned building cloud agents": https://cursor.com/blog/cloud-agent-lessons
+- Anthropic, "Scaling Managed Agents": https://www.anthropic.com/engineering/managed-agents
+- Meta, "How We Built Safety Into Muse": https://research.meta.ai/blog/security-and-safety-for-ai-agents-our-approach-with-muse
+- Jeremy Morrell, "Extensible Software in the age of LLMs": https://jeremymorrell.dev/blog/extensible-software-in-the-age-of-llms/
+- Matt Carey, "Give your agent a computer": https://mattzcarey.com/blog/agent-computer
+- Bilgin Ibryam, "Taxonomy of AI Agents": https://generativeprogrammer.com/p/taxonomy-of-ai-agents-headless-ambient
+- Random Labs, "Designing a programmable runtime for agent orchestration": https://randomlabs.ai/blog/onyx
+- Walden Yan, "Don't Build Multi-Agents": https://cognition.ai/blog/dont-build-multi-agents
+- Mario Zechner, "What I learned building an opinionated and minimal coding agent": https://mariozechner.at/posts/2025-11-30-pi-coding-agent/
+- Dan Shipper, "Agent-native Architectures": https://every.to/guides/agent-native
+- "Job queues are deceptively tricky": https://typesanitizer.com/blog/job-queues.html
+- Dan Farrelly, "Background agents are here": https://x.com/djfarrelly/status/2052779234234380479
+- Hermes Agent deep-dive report (compiled by a model, and its own notes mark parts as wrong): https://docs.google.com/document/d/1sZ9Y3xIpoStd1J0ELhhWOwwlxDLzMwPw341woA5Y2-0/mobilebasic
+
+Read directly on request:
+
+- LangChain, "Building Persistent Agents" (2026-12-08): https://www.langchain.com/blog/building-persistent-agents
+- Elo, "The future is proactive" (2026-12-14): https://www.elo.ai/blog/the-future-is-proactive
+
+From project documentation and source:
+
+- OpenCode: https://opencode.ai/docs/server, https://opencode.ai/docs/build/plugins, https://opencode.ai/docs/migrate-v1, and `packages/protocol/openapi.json` in `anomalyco/opencode`
+- OpenClaw: https://docs.openclaw.ai/concepts/architecture, https://docs.openclaw.ai/concepts/queue, https://docs.openclaw.ai/automation/cron-jobs/webhooks
+- Hermes Agent: https://hermesagent.com/docs/developer-guide/gateway-internals
+- Agent Client Protocol: https://agentclientprotocol.com/protocol/overview
+- A2A: https://a2a-protocol.org/latest/specification/
+- Claude Code: https://code.claude.com/docs/en/channels, https://code.claude.com/docs/en/routines
+- Standard Webhooks: https://www.standardwebhooks.com
+- Slack request signing: https://docs.slack.dev/authentication/verifying-requests-from-slack
+- GitHub webhook validation: https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries
+- Pi server, protocol, and durable packages in the local `pi-mono` reference clone
+
+Facts about OpenClaw, Hermes, ACP, A2A, Claude Code, and the webhook rules came through page summaries. Check exact field names and numbers at the source before writing code against them. The OpenCode facts were read from its repository.

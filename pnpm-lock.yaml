@@ -119,6 +119,9 @@ importers:
       '@noesis/policy':
         specifier: workspace:*
         version: link:../../packages/policy
+      '@noesis/protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
       '@noesis/runtime':
         specifier: workspace:*
         version: link:../../packages/runtime
@@ -244,6 +247,18 @@ importers:
         specifier: workspace:*
         version: link:../domain
 
+  packages/protocol:
+    dependencies:
+      '@noesis/agent-types':
+        specifier: workspace:*
+        version: link:../agent-types
+      '@noesis/context':
+        specifier: workspace:*
+        version: link:../context
+      '@noesis/domain':
+        specifier: workspace:*
+        version: link:../domain
+
   packages/runtime:
     dependencies:
       '@noesis/agent-types':
@@ -264,6 +279,9 @@ importers:
       '@noesis/policy':
         specifier: workspace:*
         version: link:../policy
+      '@noesis/protocol':
+        specifier: workspace:*
+        version: link:../protocol
       '@noesis/workspace':
         specifier: workspace:*
         version: link:../workspace
@@ -334,9 +352,9 @@ importers:
       '@noesis/domain':
         specifier: workspace:*
         version: link:../domain
-      '@noesis/runtime':
+      '@noesis/protocol':
         specifier: workspace:*
-        version: link:../runtime
+        version: link:../protocol
       '@silvia-odwyer/photon-node':
         specifier: 0.3.4
         version: 0.3.4
@@ -347,6 +365,9 @@ importers:
       '@noesis/agent-types':
         specifier: workspace:*
         version: link:../agent-types
+      '@noesis/runtime':
+        specifier: workspace:*
+        version: link:../runtime
       '@noesis/runtime-pi':
         specifier: workspace:*
         version: link:../runtime-pi

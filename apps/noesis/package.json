@@ -16,6 +16,7 @@
     "@noesis/learning": "workspace:*",
     "@noesis/mcp": "workspace:*",
     "@noesis/policy": "workspace:*",
+    "@noesis/protocol": "workspace:*",
     "@noesis/runtime": "workspace:*",
     "@noesis/runtime-pi": "workspace:*",
     "@noesis/tools": "workspace:*",

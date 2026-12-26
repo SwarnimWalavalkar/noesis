@@ -15,6 +15,8 @@ export interface ControlledPiPrompt {
   readonly context: Context;
 }
 export interface CreateControlledPiModelsOptions {
+  /** Answers as this provider and model, for code that accepts only routes in the real catalog. */
+  readonly route?: { readonly provider: string; readonly model: string };
   readonly imageInput?: boolean;
   readonly respond?: (
     prompt: ControlledPiPrompt,
@@ -48,10 +50,10 @@ export function createControlledPiModels(options: CreateControlledPiModelsOption
   const models = createModels();
   const provider = fauxProvider(
     createConditionalObject({
-      provider: CONTROLLED_PI_PROVIDER,
+      provider: options.route?.provider ?? CONTROLLED_PI_PROVIDER,
       models: [
         {
-          id: CONTROLLED_PI_MODEL,
+          id: options.route?.model ?? CONTROLLED_PI_MODEL,
           contextWindow: 200_000,
           maxTokens: 1_000,
           input: options.imageInput

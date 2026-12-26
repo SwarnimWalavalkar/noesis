@@ -10,12 +10,13 @@
     "@earendil-works/pi-tui": "0.85.0",
     "@noesis/context": "workspace:*",
     "@noesis/domain": "workspace:*",
-    "@noesis/runtime": "workspace:*",
+    "@noesis/protocol": "workspace:*",
     "@silvia-odwyer/photon-node": "0.3.4",
     "arktype": "2.2.3"
   },
   "devDependencies": {
     "@noesis/agent-types": "workspace:*",
+    "@noesis/runtime": "workspace:*",
     "@noesis/runtime-pi": "workspace:*"
   }
 }

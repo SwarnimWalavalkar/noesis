@@ -1,5 +1,5 @@
+import type { RuntimeTranscriptAction, RuntimeTranscriptEntry } from "@noesis/protocol";
 import { createConditionalObject, type ComposerAttachment } from "@noesis/domain";
-import type { RuntimeTranscriptAction, RuntimeTranscriptEntry } from "@noesis/runtime";
 import type { TuiTimelineEntry, TuiMessageEntry, NoesisTuiAction } from "./state.ts";
 
 /** UI-only command feedback has no durable message identity and never enters model history. */

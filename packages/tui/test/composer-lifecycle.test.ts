@@ -1,10 +1,10 @@
+import type { NoesisClientPort, SessionFrame } from "@noesis/protocol";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test, vi } from "vitest";
 import type { ComposerAttachment } from "@noesis/domain";
 import { startNoesisTui } from "../src/index.ts";
-import type { NoesisTuiRuntime } from "../src/runtime-port.ts";
 import { createInMemoryTestRuntime } from "./support/in-memory-runtime.ts";
 import { createTestTerminal } from "./support/test-terminal.ts";
 
@@ -28,7 +28,8 @@ test("live composer reads an explicit image, keeps failed admission draft, and r
   });
   const admission = Promise.withResolvers<void>();
   let attempt = 0;
-  const submit = vi.fn<NoesisTuiRuntime["interact"]>(async (sessionId, command, options) => {
+  const listeners = new Set<(frame: SessionFrame) => void>();
+  const submit = vi.fn<NoesisClientPort["interact"]>(async (sessionId, command, options) => {
     if (command.type !== "submit") return base.interact(sessionId, command, options);
     attempt++;
     if (attempt === 1) {
@@ -47,17 +48,29 @@ test("live composer reads an explicit image, keeps failed admission draft, and r
         },
       },
     ];
-    options?.onEvent?.({
-      type: "turn-started",
-      sessionId,
-      intentId: "intent1",
-      turnId: "turn1",
-      text: command.text,
-      attachments,
-    });
+    for (const listener of listeners)
+      listener({
+        type: "event",
+        sequence: 1,
+        event: {
+          type: "turn-started",
+          sessionId,
+          intentId: "intent1",
+          turnId: "turn1",
+          text: command.text,
+          attachments,
+        },
+      });
     return { effect: "queued", snapshot: { sessionId, phase: "idle", queuePaused: false, pending: [] } };
   });
-  const runtime: NoesisTuiRuntime = { ...base, interact: submit };
+  const runtime: NoesisClientPort = {
+    ...base,
+    interact: submit,
+    followSession: (_sessionId, listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  };
   const terminal = createTestTerminal();
   const running = startNoesisTui(runtime, {}, terminal);
   try {

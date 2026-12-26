@@ -1,6 +1,6 @@
+import type { McpServerDetail } from "@noesis/protocol";
 import type { Input } from "@earendil-works/pi-tui";
 import type { McpCapabilityItem } from "./mcp-manager-model.ts";
-import type { TuiMcpServerDetail } from "./runtime-port.ts";
 
 export interface McpListScreen {
   readonly kind: "list";
@@ -8,14 +8,14 @@ export interface McpListScreen {
 
 export interface McpServerScreen {
   readonly kind: "server";
-  readonly detail: TuiMcpServerDetail;
+  readonly detail: McpServerDetail;
 }
 
 export interface McpCollectionScreen {
   readonly kind: "collection";
   readonly title: string;
   readonly items: readonly McpCapabilityItem[];
-  readonly detail: TuiMcpServerDetail;
+  readonly detail: McpServerDetail;
 }
 
 export interface McpTextScreen {

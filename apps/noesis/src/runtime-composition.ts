@@ -1,3 +1,16 @@
+import {
+  PROTOCOL_HANDSHAKE,
+  SESSION_PICKER_LIMIT,
+  compareTrailRecency,
+  type CapabilityManagementIntent,
+  type LearningActivitySummary,
+  type LearningInspection,
+  type ModelRoute,
+  type NoesisClientPort,
+  type RuntimeTranscriptEntry,
+  type TrailState,
+  type TrailSummary,
+} from "@noesis/protocol";
 import { realpath } from "node:fs/promises";
 import { resolveAttachmentHistory } from "./attachment-history.ts";
 import { resolve } from "node:path";
@@ -75,10 +88,12 @@ import {
   compactionSensitivity,
   contextNotebookTokenBudget,
   contextCheckpointActivationRequestDigest,
-  compareTrailRecency,
   CAPABILITY_REFLECTION_JOB_KIND,
   SESSION_REVIEW_JOB_KIND,
+  type ClientRequestStore,
   createCapabilityCoordinator,
+  createClientRequestStore,
+  createSessionEventLog,
   type CapabilityCoordinator,
   CONTEXT_NOTEBOOK_ENVELOPE_RESERVE_TOKENS,
   createTurnIntelligencePlanner,
@@ -102,9 +117,6 @@ import {
   resolveHistoryTokenBudget,
   resolvedSessionContext,
   type RunTurnOptions,
-  SESSION_PICKER_LIMIT,
-  type TrailState,
-  type TrailSummary,
   type TurnResult,
   type TurnSettlementRequest,
   serializeCompactionWindow,
@@ -141,14 +153,6 @@ import {
   type ToolDefinition,
   type ToolInvocationRecord,
 } from "@noesis/tools";
-import type {
-  NoesisTuiRuntime,
-  TuiCapabilityManagementIntent,
-  TuiLearningActivitySummary,
-  TuiInteractionBridge,
-  TuiLearningInspection,
-  TuiModelRoute,
-} from "@noesis/tui";
 import {
   createWorkspaceStore,
   type CodeExecutionRecord,
@@ -403,7 +407,7 @@ function withoutWorkflowTerminalFields(
   void completedAt;
   return active;
 }
-export interface ApplicationRuntime extends NoesisTuiRuntime {
+export interface ApplicationRuntime extends NoesisClientPort {
   readonly home: string;
   readonly agentName: string;
   readonly listTrails: NoesisRuntime["listTrails"];
@@ -432,9 +436,9 @@ export interface ApplicationRuntimeCompositionOptions {
     host: McpHostManager;
     start: () => Promise<void>;
     close: () => Promise<void>;
-    listMcpServers: NonNullable<NoesisTuiRuntime["listMcpServers"]>;
-    inspectMcpServer: NonNullable<NoesisTuiRuntime["inspectMcpServer"]>;
-    mutateMcp: NonNullable<NoesisTuiRuntime["mutateMcp"]>;
+    listMcpServers: NonNullable<NoesisClientPort["listMcpServers"]>;
+    inspectMcpServer: NonNullable<NoesisClientPort["inspectMcpServer"]>;
+    mutateMcp: NonNullable<NoesisClientPort["mutateMcp"]>;
     readMcpConfiguration: ApplicationMcpIntegration["readMcpConfiguration"];
     configureMcp: ApplicationMcpIntegration["configureMcp"];
     authenticateMcp: ApplicationMcpIntegration["authenticateMcp"];
@@ -452,13 +456,13 @@ export interface ApplicationRuntimeCompositionOptions {
     contextWindow: number;
     maxOutputTokens: number;
   }>;
-  readonly listModelRoutes?: () => readonly TuiModelRoute[];
-  readonly refreshModelRoutes?: (signal?: AbortSignal) => Promise<readonly TuiModelRoute[]>;
-  readonly providerAuthStatus?: NonNullable<NoesisTuiRuntime["providerAuthStatus"]>;
-  readonly authenticateProvider?: NonNullable<NoesisTuiRuntime["authenticateProvider"]>;
-  readonly disconnectProvider?: NonNullable<NoesisTuiRuntime["disconnectProvider"]>;
-  /** Lets foreground tools ask the user to complete provider sign-in in the TUI. */
-  readonly interactions?: Pick<TuiInteractionBridge["handlers"], "authenticateProvider">;
+  readonly listModelRoutes?: () => readonly ModelRoute[];
+  readonly refreshModelRoutes?: (signal?: AbortSignal) => Promise<readonly ModelRoute[]>;
+  readonly providerAuthStatus?: NonNullable<NoesisClientPort["providerAuthStatus"]>;
+  readonly authenticateProvider?: NonNullable<NoesisClientPort["authenticateProvider"]>;
+  readonly disconnectProvider?: NonNullable<NoesisClientPort["disconnectProvider"]>;
+  /** Questions waiting for a person. Without it, tools that need a person fail instead of waiting. */
+  readonly requests?: ClientRequestStore;
 }
 export async function resolveActiveProject(root: string): Promise<ProjectRef> {
   const canonicalRoot = await realpath(root);
@@ -929,7 +933,7 @@ export async function createApplicationRuntimeComposition(
       .addOptional(
         options.disconnectProvider ? { disconnectProvider: options.disconnectProvider } : undefined,
       )
-      .addOptional(options.interactions ? { interactions: options.interactions } : undefined)
+      .addOptional(options.requests ? { interactions: options.requests.ask } : undefined)
       .finish(),
   );
   const project = options.project ?? (await resolveActiveProject(process.cwd()));
@@ -3935,7 +3939,7 @@ export async function createApplicationRuntimeComposition(
   const subAgentTranscript = async (
     record: SubAgentRecord,
     selectedTaskId?: string,
-  ): Promise<readonly import("@noesis/runtime").RuntimeTranscriptEntry[]> => {
+  ): Promise<readonly RuntimeTranscriptEntry[]> => {
     const [base, tasks, mailbox] = await Promise.all([
       loadRuntimeTranscript(workspace, record.childSessionId),
       workspace.operational.subAgents.listTasks(record.agentId),
@@ -3965,7 +3969,7 @@ export async function createApplicationRuntimeComposition(
         }),
       );
     }
-    const ordered: import("@noesis/runtime").RuntimeTranscriptEntry[] = [];
+    const ordered: RuntimeTranscriptEntry[] = [];
     for (const task of selected) {
       const [timeline, modelCalls] = await Promise.all([
         workspace.operational.subAgents.listTimeline(task.taskId),
@@ -4685,7 +4689,7 @@ export async function createApplicationRuntimeComposition(
       .finally(() => titling.delete(trailId));
     titling.set(trailId, run);
   };
-  const setTrailThinkingLevel: NonNullable<NoesisTuiRuntime["setTrailThinkingLevel"]> = async (
+  const setTrailThinkingLevel: NonNullable<NoesisClientPort["setTrailThinkingLevel"]> = async (
     trailId,
     thinkingLevel,
   ) => {
@@ -5401,6 +5405,8 @@ export async function createApplicationRuntimeComposition(
                     assistantPersistence = Promise.all([assistantPersistence, currentPersistence]).then(
                       () => undefined,
                     );
+                    // Clients that joined mid-message missed its deltas and need the finished text.
+                    runOptions?.onEvent?.(event);
                     return;
                   }
                   if (event.type === "reasoning-message") {
@@ -5580,7 +5586,10 @@ export async function createApplicationRuntimeComposition(
     input: string,
     runOptions?: RunTurnOptions,
   ): Promise<TurnResult> => await executeTurn(trailId, input, createId("turn"), runOptions);
+  const sessionEvents = createSessionEventLog();
+  const requests = options.requests ?? createClientRequestStore();
   const interactions = createTurnInteractionController({
+    onEvent: sessionEvents.publish,
     intents: workspace.operational.userIntents,
     createIntentId: () => createId("intent"),
     createTurnId: () => createId("turn"),
@@ -5700,6 +5709,20 @@ export async function createApplicationRuntimeComposition(
     getTrail(trailId);
     return await interactions.inspect(trailId);
   };
+  const readSession: NoesisRuntime["readSession"] = async (sessionId) => {
+    getTrail(sessionId);
+    return await sessionEvents.read(sessionId, async () => {
+      const [transcript, interaction] = await Promise.all([
+        getTranscript(sessionId),
+        interactions.inspect(sessionId),
+      ]);
+      return { trail: getTrail(sessionId), transcript, interaction };
+    });
+  };
+  const followSession: NoesisRuntime["followSession"] = (sessionId, listener, after) => {
+    getTrail(sessionId);
+    return sessionEvents.follow(sessionId, listener, after);
+  };
   const deleteTrail: NoesisRuntime["deleteTrail"] = async (trailId) => {
     const trail = getTrail(trailId);
     if (trail.status === "running") throw new Error("A running session cannot be deleted.");
@@ -5711,6 +5734,7 @@ export async function createApplicationRuntimeComposition(
     sessionTimes.delete(trailId);
     messageCounts.delete(trailId);
     activeConversationTrails.delete(trailId);
+    sessionEvents.forget(trailId);
   };
   const discardTrailIfEmpty: NoesisRuntime["discardTrailIfEmpty"] = async (trailId) => {
     const trail = trailStates.get(trailId);
@@ -5725,7 +5749,7 @@ export async function createApplicationRuntimeComposition(
     if (trail.status === "running") throw new Error("Cannot compact while the session is running.");
     await serializeCompaction(trail, "manual", effectiveHistoryBudget(trail, ""), focus);
   };
-  const listSkills: NonNullable<NoesisTuiRuntime["listSkills"]> = async () => {
+  const listSkills: NonNullable<NoesisClientPort["listSkills"]> = async () => {
     if (!options.skills) return Object.freeze([]);
     const snapshot = await options.skills.snapshot();
     return Object.freeze(
@@ -5744,7 +5768,7 @@ export async function createApplicationRuntimeComposition(
       ),
     );
   };
-  const inspectContext: NonNullable<NoesisTuiRuntime["inspectContext"]> = async (sessionId) => {
+  const inspectContext: NonNullable<NoesisClientPort["inspectContext"]> = async (sessionId) => {
     const trail = getTrail(sessionId);
     const captured = agent.inspectContext?.(sessionId);
     if (captured) return captured;
@@ -5803,7 +5827,7 @@ export async function createApplicationRuntimeComposition(
       note: "Startup / resumed-session preview, not a sent request. Tool definitions match the fixed foreground tool set. Capability selection resolves at admission. Skill bodies load only on demand. Archived history and the lazy codemode document are not injected. All token counts are estimates.",
     };
   };
-  const inspectSkill: NonNullable<NoesisTuiRuntime["inspectSkill"]> = async (name) => {
+  const inspectSkill: NonNullable<NoesisClientPort["inspectSkill"]> = async (name) => {
     if (!options.skills) return undefined;
     const skill = (await options.skills.snapshot()).skills.find(
       (candidate) => candidate.name === name || candidate.aliases?.includes(name) === true,
@@ -5827,7 +5851,7 @@ export async function createApplicationRuntimeComposition(
     manifest.promotedFrom
       ? `${manifest.promotedFrom.projectId} r${String(manifest.promotedFrom.revision)}`
       : undefined;
-  const listPrograms: NonNullable<NoesisTuiRuntime["listPrograms"]> = async () => {
+  const listPrograms: NonNullable<NoesisClientPort["listPrograms"]> = async () => {
     const projectOwner = projectProgramOwner(project);
     const [, , editProblems] = await Promise.all([
       reconcileStoredScripts(workspace, projectOwner),
@@ -5909,7 +5933,7 @@ export async function createApplicationRuntimeComposition(
       ),
     );
   };
-  const inspectProgram: NonNullable<NoesisTuiRuntime["inspectProgram"]> = async (mode, name) => {
+  const inspectProgram: NonNullable<NoesisClientPort["inspectProgram"]> = async (mode, name) => {
     const projectOwner = projectProgramOwner(project);
     if (mode === "script") {
       await reconcileStoredScript(workspace, projectOwner, name);
@@ -5978,7 +6002,7 @@ export async function createApplicationRuntimeComposition(
         .finish(),
     );
   };
-  const listExecutions: NonNullable<NoesisTuiRuntime["listExecutions"]> = async (sessionId) => {
+  const listExecutions: NonNullable<NoesisClientPort["listExecutions"]> = async (sessionId) => {
     const [executions, calls, allWorkflowRuns] = await Promise.all([
       workspace.operational.codeExecutions.listForSession(sessionId),
       workspace.operational.toolCalls.listForSession(sessionId),
@@ -6072,14 +6096,14 @@ export async function createApplicationRuntimeComposition(
   const capabilityActivity = (
     job: import("@noesis/domain").DurableJobRecord,
     reactionTurnIds: ReadonlyMap<string, string> = new Map(),
-  ): TuiLearningActivitySummary => {
+  ): LearningActivitySummary => {
     const payload = capabilityJobPayloadSchema.parse(job.payload);
     const result = capabilityJobResultSchema.safeParse(job.result);
     const resultStatus = result.success ? result.data.status : undefined;
     const resultMessage = result.success ? result.data.message : undefined;
     const resultReason = result.success ? result.data.reason : undefined;
     const capabilityId = result.success ? result.data.capabilityId : undefined;
-    const projectedStatus: TuiLearningActivitySummary["status"] =
+    const projectedStatus: LearningActivitySummary["status"] =
       job.status === "scheduled"
         ? "queued"
         : job.status === "running"
@@ -6152,7 +6176,7 @@ export async function createApplicationRuntimeComposition(
     }
     return reactions;
   };
-  const listLearningActivity: NonNullable<NoesisTuiRuntime["listLearningActivity"]> = async (sessionId) => {
+  const listLearningActivity: NonNullable<NoesisClientPort["listLearningActivity"]> = async (sessionId) => {
     const [jobs, userTurns] = await Promise.all([
       workspace.jobs.list({
         kind: CAPABILITY_REFLECTION_JOB_KIND,
@@ -6176,10 +6200,10 @@ export async function createApplicationRuntimeComposition(
       ),
     ]);
   };
-  const inspectLearning: NonNullable<NoesisTuiRuntime["inspectLearning"]> = async (
+  const inspectLearning: NonNullable<NoesisClientPort["inspectLearning"]> = async (
     sessionId,
-  ): Promise<TuiLearningInspection> => Object.freeze({ activity: await listLearningActivity(sessionId) });
-  const inspectLearningAudit: NonNullable<NoesisTuiRuntime["inspectLearningAudit"]> = async (sessionId) => {
+  ): Promise<LearningInspection> => Object.freeze({ activity: await listLearningActivity(sessionId) });
+  const inspectLearningAudit: NonNullable<NoesisClientPort["inspectLearningAudit"]> = async (sessionId) => {
     const edits = await recordCapabilityFileEdits(sessionId);
     return await loadLearningAuditSnapshot(
       {
@@ -6193,8 +6217,8 @@ export async function createApplicationRuntimeComposition(
       sessionId,
     );
   };
-  const manageCapability: NonNullable<NoesisTuiRuntime["manageCapability"]> = async (
-    intent: TuiCapabilityManagementIntent,
+  const manageCapability: NonNullable<NoesisClientPort["manageCapability"]> = async (
+    intent: CapabilityManagementIntent,
   ) => {
     // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
     const mapped =
@@ -6223,7 +6247,7 @@ export async function createApplicationRuntimeComposition(
       clearTimeout(timeout);
     }
   };
-  const waitForLearningActivity: NonNullable<NoesisTuiRuntime["waitForLearningActivity"]> = async (
+  const waitForLearningActivity: NonNullable<NoesisClientPort["waitForLearningActivity"]> = async (
     sessionId,
     jobId,
   ) => {
@@ -6235,7 +6259,7 @@ export async function createApplicationRuntimeComposition(
     const activity = await listLearningActivity(sessionId);
     return activity.find((entry) => entry.jobId === jobId);
   };
-  const inspectExecution: NonNullable<NoesisTuiRuntime["inspectExecution"]> = async (
+  const inspectExecution: NonNullable<NoesisClientPort["inspectExecution"]> = async (
     sessionId,
     executionId,
   ) => {
@@ -6342,11 +6366,13 @@ export async function createApplicationRuntimeComposition(
   const shutdown = (): Promise<void> => {
     shutdownPromise ??= (async () => {
       titlingController.abort();
+      // A turn can be waiting on a person; release it before waiting for turns to stop.
+      requests.shutdown();
       const stop = Promise.all([
         stopCompactions(),
         // oxlint-disable-next-line unicorn/no-useless-spread
         Promise.all([...titling.values()]),
-        interactions.close(),
+        interactions.close().finally(sessionEvents.close),
         controlPlane.stop(),
         subAgentSupervisor?.shutdown() ?? Promise.resolve(),
         options.mcp?.close() ?? Promise.resolve(),
@@ -6410,6 +6436,7 @@ export async function createApplicationRuntimeComposition(
   // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
   return Object.freeze(
     createConditionalObject({
+      handshake: PROTOCOL_HANDSHAKE,
       home: options.config.home,
       agentName: agent.name,
       controlPlane,
@@ -6430,6 +6457,11 @@ export async function createApplicationRuntimeComposition(
       forkTrail,
       interact,
       inspectInteraction,
+      readSession,
+      followSession,
+      listRequests: requests.listRequests,
+      followRequests: requests.followRequests,
+      answerRequest: requests.answerRequest,
       compact,
       listSubAgents: async () => (await subAgentSupervisor?.list(project.projectId)) ?? Object.freeze([]),
       inspectSubAgent: async (agentId: string, taskId?: string) => {

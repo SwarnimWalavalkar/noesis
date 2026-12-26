@@ -1,12 +1,8 @@
+import type { ModelRoute, ProviderAuthStatus } from "@noesis/protocol";
 import type { NoesisAgentRuntime } from "@noesis/agent-types";
 import { Container, TuiMainScreen } from "@earendil-works/pi-tui";
 import { describe, expect, test, vi } from "vitest";
-import {
-  createSelectTheme,
-  createTuiProviderPickerOrchestration,
-  type TuiModelRoute,
-  type TuiProviderAuthStatus,
-} from "../src/index.ts";
+import { createSelectTheme, createTuiProviderPickerOrchestration } from "../src/index.ts";
 import { createInMemoryTestRuntime } from "./support/in-memory-runtime.ts";
 import { createTestTerminal } from "./support/test-terminal.ts";
 
@@ -55,9 +51,9 @@ const routes = Object.freeze([
     default: true,
     allowsCustomModelIds: false,
   }),
-] satisfies readonly TuiModelRoute[]);
+] satisfies readonly ModelRoute[]);
 
-function createHarness(statuses: Map<string, TuiProviderAuthStatus>) {
+function createHarness(statuses: Map<string, ProviderAuthStatus>) {
   const terminal = createTestTerminal();
   const tui = new TuiMainScreen(terminal);
   tui.addChild(new Container());
@@ -91,7 +87,7 @@ function createHarness(statuses: Map<string, TuiProviderAuthStatus>) {
 
 describe("provider picker", () => {
   test("chooses a provider directly without opening a model picker", async () => {
-    const statuses = new Map<string, TuiProviderAuthStatus>([
+    const statuses = new Map<string, ProviderAuthStatus>([
       ["alpha", { provider: "alpha", configured: true, source: "oauth" }],
       ["beta", { provider: "beta", configured: false, source: "none" }],
       ["gamma", { provider: "gamma", configured: true, source: "environment" }],
@@ -111,7 +107,7 @@ describe("provider picker", () => {
   });
 
   test("disconnects stored credentials only after d is pressed twice", async () => {
-    const statuses = new Map<string, TuiProviderAuthStatus>([
+    const statuses = new Map<string, ProviderAuthStatus>([
       ["alpha", { provider: "alpha", configured: true, source: "oauth" }],
       ["beta", { provider: "beta", configured: false, source: "none" }],
       ["gamma", { provider: "gamma", configured: true, source: "environment" }],
@@ -134,7 +130,7 @@ describe("provider picker", () => {
   });
 
   test("explains that environment-owned credentials cannot be disconnected", async () => {
-    const statuses = new Map<string, TuiProviderAuthStatus>([
+    const statuses = new Map<string, ProviderAuthStatus>([
       ["alpha", { provider: "alpha", configured: true, source: "oauth" }],
       ["beta", { provider: "beta", configured: false, source: "none" }],
       ["gamma", { provider: "gamma", configured: true, source: "environment" }],

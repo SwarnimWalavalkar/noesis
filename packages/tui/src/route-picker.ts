@@ -1,3 +1,4 @@
+import type { ModelRoute } from "@noesis/protocol";
 import {
   fuzzyFilter,
   Input,
@@ -10,7 +11,6 @@ import {
 } from "@earendil-works/pi-tui";
 import type { AgentThinkingLevel } from "@noesis/agent-types";
 import type { TuiRoutePickerIntent, TuiRoutePickerSelection } from "./commands.ts";
-import type { TuiModelRoute } from "./runtime-port.ts";
 import { ANSI, elideText, safeTerminalText, styled } from "./theme.ts";
 
 interface ModelPickerScreen {
@@ -22,7 +22,7 @@ type PickerScreen =
   | ModelPickerScreen
   | {
       readonly kind: "reasoning";
-      readonly route: TuiModelRoute;
+      readonly route: ModelRoute;
       readonly previous?: {
         readonly screen: ModelPickerScreen;
         readonly query: string;
@@ -32,7 +32,7 @@ type PickerScreen =
 
 export interface TuiRoutePickerOverlay extends Component, Focusable {
   readonly handleInput: (data: string) => void;
-  readonly updateRoutes: (routes: readonly TuiModelRoute[]) => void;
+  readonly updateRoutes: (routes: readonly ModelRoute[]) => void;
   readonly cancel: () => void;
 }
 
@@ -55,15 +55,15 @@ const pickerRule = (width: number, colorEnabled: boolean, top: boolean): string 
   return styled(colorEnabled, ANSI.dim, rule);
 };
 
-const providerName = (routes: readonly TuiModelRoute[], provider: string): string =>
+const providerName = (routes: readonly ModelRoute[], provider: string): string =>
   routes.find((route) => route.provider === provider)?.providerName ?? provider;
 
 const routesForProvider = (
-  routes: readonly TuiModelRoute[],
+  routes: readonly ModelRoute[],
   provider: string,
   currentProvider: string,
   currentModel: string,
-): readonly TuiModelRoute[] =>
+): readonly ModelRoute[] =>
   routes
     .filter((route) => route.provider === provider)
     .sort((left, right) => {
@@ -75,7 +75,7 @@ const routesForProvider = (
     });
 
 export function createTuiRoutePickerOverlay(options: {
-  readonly routes: readonly TuiModelRoute[];
+  readonly routes: readonly ModelRoute[];
   readonly intent: TuiRoutePickerIntent;
   readonly colorEnabled: boolean;
   readonly height: () => number;
@@ -103,7 +103,7 @@ export function createTuiRoutePickerOverlay(options: {
     cursor = preferred >= 0 ? preferred : Math.max(0, levels.length - 1);
   }
 
-  const unfilteredModels = (): readonly TuiModelRoute[] =>
+  const unfilteredModels = (): readonly ModelRoute[] =>
     screen.kind === "models"
       ? routesForProvider(
           routes,
@@ -112,7 +112,7 @@ export function createTuiRoutePickerOverlay(options: {
           options.intent.currentModel,
         )
       : [];
-  const models = (): readonly TuiModelRoute[] =>
+  const models = (): readonly ModelRoute[] =>
     fuzzyFilter([...unfilteredModels()], query, (route) => `${route.provider} ${route.model} ${route.name}`);
   const reasoningLevels = (): readonly AgentThinkingLevel[] =>
     screen.kind === "reasoning"
@@ -121,7 +121,7 @@ export function createTuiRoutePickerOverlay(options: {
         : ["off"]
       : [];
   const itemCount = (): number => (screen.kind === "models" ? models().length : reasoningLevels().length);
-  const selectedModel = (): TuiModelRoute | undefined =>
+  const selectedModel = (): ModelRoute | undefined =>
     screen.kind === "models" ? models()[cursor] : undefined;
   const render = (): void => options.requestRender();
   const resetCursor = (preferred = 0): void => {
@@ -133,7 +133,7 @@ export function createTuiRoutePickerOverlay(options: {
     cursor = (cursor + delta + count) % count;
     render();
   };
-  const openReasoning = (route: TuiModelRoute): void => {
+  const openReasoning = (route: ModelRoute): void => {
     if (screen.kind !== "models") return;
     const previous = { screen, query, cursor } as const;
     screen = { kind: "reasoning", route, previous };
@@ -367,8 +367,8 @@ export interface TuiRoutePickerOrchestration {
 }
 
 export function createTuiRoutePickerOrchestration(options: {
-  readonly routes: () => readonly TuiModelRoute[];
-  readonly refreshRoutes?: () => Promise<readonly TuiModelRoute[]>;
+  readonly routes: () => readonly ModelRoute[];
+  readonly refreshRoutes?: () => Promise<readonly ModelRoute[]>;
   readonly tui: TUI;
   readonly colorEnabled: boolean;
   readonly height: () => number;

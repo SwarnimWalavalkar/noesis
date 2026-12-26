@@ -1,3 +1,12 @@
+import type {
+  CapabilityFacet,
+  LearningAuditSnapshot,
+  LearningDetailSection,
+  LearningEvidencePreview,
+  LearningPrimitive,
+  LearningPrimitiveKind,
+  LearningRelation,
+} from "@noesis/protocol";
 import {
   createConditionalObject,
   type CapabilityLifecycleRevision,
@@ -19,15 +28,6 @@ import {
 import { capabilityDocumentRevision, capabilityWorkingDocumentPath } from "@noesis/learning";
 import { join } from "node:path";
 import { CAPABILITY_REFLECTION_JOB_KIND } from "@noesis/runtime";
-import type {
-  TuiCapabilityFacet,
-  TuiLearningAuditSnapshot,
-  TuiLearningDetailSection,
-  TuiLearningEvidencePreview,
-  TuiLearningPrimitive,
-  TuiLearningPrimitiveKind,
-  TuiLearningRelation,
-} from "@noesis/tui";
 import type { NoesisWorkspaceStore } from "@noesis/workspace";
 const AUDIT_LIMIT = 1000;
 const RAW_JSON_LIMIT = 64000;
@@ -45,7 +45,7 @@ interface LearningAuditSource {
   readonly now?: () => Date;
 }
 interface PrimitiveInput extends Omit<
-  TuiLearningPrimitive,
+  LearningPrimitive,
   | "evidence"
   | "evidencePreviews"
   | "consideredEvidenceCount"
@@ -56,19 +56,19 @@ interface PrimitiveInput extends Omit<
   | "tone"
 > {
   readonly evidence?: readonly EvidenceRef[];
-  readonly evidencePreviews?: readonly TuiLearningEvidencePreview[];
+  readonly evidencePreviews?: readonly LearningEvidencePreview[];
   readonly consideredEvidenceCount?: number;
-  readonly consideredEvidencePreviews?: readonly TuiLearningEvidencePreview[];
-  readonly relations?: readonly TuiLearningRelation[];
-  readonly detailSections?: readonly TuiLearningDetailSection[];
+  readonly consideredEvidencePreviews?: readonly LearningEvidencePreview[];
+  readonly relations?: readonly LearningRelation[];
+  readonly detailSections?: readonly LearningDetailSection[];
   readonly raw: unknown;
   readonly sensitivity?: "normal" | "private" | "secret";
-  readonly tone?: TuiLearningPrimitive["tone"];
+  readonly tone?: LearningPrimitive["tone"];
 }
-function nativeId(kind: TuiLearningPrimitiveKind, id: string): string {
+function nativeId(kind: LearningPrimitiveKind, id: string): string {
   return `${kind}:${id}`;
 }
-function relation(label: string, kind: TuiLearningPrimitiveKind, id: string | undefined) {
+function relation(label: string, kind: LearningPrimitiveKind, id: string | undefined) {
   return id ? Object.freeze({ label, targetId: nativeId(kind, id) }) : undefined;
 }
 function defined<Value>(value: Value | undefined): value is Value {
@@ -112,7 +112,7 @@ function unknownExcerpt(value: unknown): string {
     return "The recorded content is not available as bounded JSON.";
   }
 }
-function redactedEvidence(identity: string, label: string): TuiLearningEvidencePreview {
+function redactedEvidence(identity: string, label: string): LearningEvidencePreview {
   return Object.freeze({
     identity,
     label,
@@ -121,8 +121,8 @@ function redactedEvidence(identity: string, label: string): TuiLearningEvidenceP
   });
 }
 function createEvidencePreviewResolver(workspace: NoesisWorkspaceStore) {
-  const cache = new Map<string, Promise<TuiLearningEvidencePreview>>();
-  const resolve = async (reference: EvidenceRef): Promise<TuiLearningEvidencePreview> => {
+  const cache = new Map<string, Promise<LearningEvidencePreview>>();
+  const resolve = async (reference: EvidenceRef): Promise<LearningEvidencePreview> => {
     const identity = evidenceIdentity(reference);
     if (reference.kind === "artifact_file")
       return Object.freeze({
@@ -219,7 +219,7 @@ function createEvidencePreviewResolver(workspace: NoesisWorkspaceStore) {
   return async (
     references: readonly EvidenceRef[],
     limit: number = EVIDENCE_PREVIEW_LIMIT,
-  ): Promise<readonly TuiLearningEvidencePreview[]> =>
+  ): Promise<readonly LearningEvidencePreview[]> =>
     await Promise.all(
       references.slice(0, limit).map((reference) => {
         const identity = evidenceIdentity(reference);
@@ -231,7 +231,7 @@ function createEvidencePreviewResolver(workspace: NoesisWorkspaceStore) {
       }),
     );
 }
-function primitive(input: PrimitiveInput): TuiLearningPrimitive {
+function primitive(input: PrimitiveInput): LearningPrimitive {
   const { raw, sensitivity, ...record } = input;
   return Object.freeze({
     ...record,
@@ -258,7 +258,7 @@ function detailEntry(label: string, value: string | undefined) {
 function detailSection(
   title: string,
   entries: readonly (ReturnType<typeof detailEntry> | undefined)[],
-): TuiLearningDetailSection | undefined {
+): LearningDetailSection | undefined {
   const present = entries.filter(defined);
   return present.length > 0 ? Object.freeze({ title, entries: Object.freeze(present) }) : undefined;
 }
@@ -270,12 +270,12 @@ function capabilityScopeLabel(scope: CapabilityScope): string {
 function capabilitySelectionLabel(mode: "relevant" | "always"): string {
   return mode === "always" ? "Always active" : "Selected when semantically relevant";
 }
-function capabilityFacets(revision: CapabilityRevision | undefined): readonly TuiCapabilityFacet[] {
+function capabilityFacets(revision: CapabilityRevision | undefined): readonly CapabilityFacet[] {
   return revision ? Object.freeze(revision.effects.map((effect) => effect.kind)) : Object.freeze([]);
 }
 function facetCountLabel(revision: CapabilityRevision): string {
   const effects = revision.effects;
-  const counts = new Map<TuiCapabilityFacet, number>();
+  const counts = new Map<CapabilityFacet, number>();
   for (const effect of effects) counts.set(effect.kind, (counts.get(effect.kind) ?? 0) + 1);
   return [...counts.entries()]
     .map(([kind, count]) => `${String(count)} ${kind}${count === 1 ? "" : "s"}`)
@@ -349,7 +349,7 @@ function reflectionReason(job: DurableJobRecord): string {
   if (reason === "sensitive") return "The turn was too sensitive for ambient learning.";
   return reason ?? job.lastError?.message ?? `The reflection is ${job.status.replaceAll("_", " ")}.`;
 }
-function reflectionDetails(job: DurableJobRecord): readonly TuiLearningDetailSection[] {
+function reflectionDetails(job: DurableJobRecord): readonly LearningDetailSection[] {
   const status = stringField(job.result, "status") ?? job.status;
   if (jobSensitivity(job) !== "normal")
     return Object.freeze(
@@ -425,8 +425,8 @@ async function reflectionPrimitive(
   evidencePreviews: (
     references: readonly EvidenceRef[],
     limit?: number,
-  ) => Promise<readonly TuiLearningEvidencePreview[]>,
-): Promise<TuiLearningPrimitive> {
+  ) => Promise<readonly LearningEvidencePreview[]>,
+): Promise<LearningPrimitive> {
   const sessionId = jobSessionId(job);
   const projectId = jobProjectId(job);
   const reflectionStatus = stringField(job.result, "status") ?? job.status;
@@ -468,7 +468,7 @@ async function reflectionPrimitive(
       .finish(),
   );
 }
-function sortPrimitives(primitives: readonly TuiLearningPrimitive[]): readonly TuiLearningPrimitive[] {
+function sortPrimitives(primitives: readonly LearningPrimitive[]): readonly LearningPrimitive[] {
   return Object.freeze(
     [...primitives].sort(
       (left, right) =>
@@ -481,7 +481,7 @@ function sortPrimitives(primitives: readonly TuiLearningPrimitive[]): readonly T
 export async function loadLearningAuditSnapshot(
   source: LearningAuditSource,
   sessionId: string,
-): Promise<TuiLearningAuditSnapshot> {
+): Promise<LearningAuditSnapshot> {
   const jobs = await listProjectReflectionJobs(source.workspace, source.project.projectId);
   const reflectionByCapabilityId = new Map<string, DurableJobRecord>();
   for (const job of jobs) {
@@ -490,7 +490,7 @@ export async function loadLearningAuditSnapshot(
       reflectionByCapabilityId.set(capabilityId, job);
   }
   const resolveEvidencePreviews = createEvidencePreviewResolver(source.workspace);
-  const primitives: TuiLearningPrimitive[] = await Promise.all(
+  const primitives: LearningPrimitive[] = await Promise.all(
     jobs.map(async (job) => await reflectionPrimitive(job, resolveEvidencePreviews)),
   );
   const [capabilityDefinitions, capabilityBindings, pendingGates] = await Promise.all([
@@ -778,7 +778,7 @@ export async function loadLearningAuditSnapshot(
     );
   // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
   const deduplicated = [...new Map(primitives.map((item) => [item.id, item] as const)).values()];
-  const isRoutineReflection = (item: TuiLearningPrimitive): boolean =>
+  const isRoutineReflection = (item: LearningPrimitive): boolean =>
     item.kind === "reflection" && new Set(["no_change", "scheduled", "running"]).has(item.status);
   const material = sortPrimitives(deduplicated.filter((item) => !isRoutineReflection(item))).slice(
     0,

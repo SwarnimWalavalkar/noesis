@@ -1,3 +1,4 @@
+import type { ExecutionDetail } from "@noesis/protocol";
 import { createConditionalObject, type JsonValue } from "@noesis/domain";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { describe, expect, test, vi } from "vitest";
@@ -8,7 +9,6 @@ import {
   reduceTui,
   renderRunInspector,
   renderRunInspectorFrame,
-  type TuiExecutionDetail,
 } from "../src/index.ts";
 const ESC = String.fromCodePoint(27);
 const YELLOW = `${ESC}[33m`;
@@ -18,7 +18,7 @@ const PROGRAM = [
   "const hits = await tools.files.search({ query: 'timeline' });",
   "return { hits: hits.matches.length };",
 ].join("\n");
-const DETAIL: TuiExecutionDetail = {
+const DETAIL: ExecutionDetail = {
   kind: "codemode",
   executionId: "exec_7d31c0a4",
   label: "execute",
@@ -41,7 +41,7 @@ const DETAIL: TuiExecutionDetail = {
 function stateWithRun(
   options: {
     readonly failed?: boolean;
-    readonly detail?: TuiExecutionDetail;
+    readonly detail?: ExecutionDetail;
     readonly scroll?: number;
   } = {},
 ): NoesisTuiState {
@@ -317,7 +317,7 @@ describe("run inspector panel", () => {
     expect(body).toMatch(/\n│ {4}\S/u);
   });
   test("labels a truncated durable source preview when no exact action source exists", () => {
-    const detail: TuiExecutionDetail = {
+    const detail: ExecutionDetail = {
       ...DETAIL,
       sourceArtifact: {
         artifactId: "artifact-source",
@@ -338,7 +338,7 @@ describe("run inspector panel", () => {
     expect(body).toContain("1  const partial = true;");
   });
   test("keeps durable source and string result readable in raw mode", () => {
-    const detail: TuiExecutionDetail = {
+    const detail: ExecutionDetail = {
       ...DETAIL,
       sourceArtifact: {
         artifactId: "artifact-source-raw",
@@ -519,7 +519,7 @@ describe("run inspector panel", () => {
     expect(body).toContain("execution  exec_7d31c0a4");
   });
   test("sanitizes hostile terminal controls in phase text before rendering", () => {
-    const detail: TuiExecutionDetail = {
+    const detail: ExecutionDetail = {
       ...DETAIL,
       phases: [
         {
@@ -540,7 +540,7 @@ describe("run inspector panel", () => {
   });
   test("sanitizes every scalar metadata boundary without flattening content sections", () => {
     const hostile = `${ESC}]52;c;copied\u0007\nINJECTED`;
-    const detail: TuiExecutionDetail = {
+    const detail: ExecutionDetail = {
       ...DETAIL,
       executionId: `exec${hostile}`,
       parentExecutionId: `parent${hostile}`,
@@ -575,7 +575,7 @@ describe("run inspector panel", () => {
     );
   });
   test("preserves leading, trailing, and whitespace-only artifact preview rows", () => {
-    const detail: TuiExecutionDetail = {
+    const detail: ExecutionDetail = {
       ...DETAIL,
       stdoutArtifact: {
         artifactId: "artifact-1",
@@ -604,7 +604,7 @@ describe("run inspector panel", () => {
     expect(body).not.toContain("(empty)");
   });
   test("renders pending and unknown statuses without success semantics", () => {
-    const detail: TuiExecutionDetail = {
+    const detail: ExecutionDetail = {
       ...DETAIL,
       phases: [
         { index: 0, name: "queued", status: "pending" },

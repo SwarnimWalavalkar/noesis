@@ -1,3 +1,4 @@
+import type { NoesisClientPort } from "@noesis/protocol";
 import {
   type Component,
   type OverlayHandle,
@@ -8,7 +9,6 @@ import {
 } from "@earendil-works/pi-tui";
 import { type } from "arktype";
 import type { AgentContextInspection } from "@noesis/agent-types";
-import type { NoesisTuiRuntime } from "./runtime-port.ts";
 import { ANSI, elideText, safeTerminalText, styled } from "./theme.ts";
 
 const number = (value: number): string => Math.round(value).toLocaleString("en-US");
@@ -194,7 +194,7 @@ export function renderContextDetails(snapshot: AgentContextInspection, width: nu
 }
 
 export function createContextInspector(options: {
-  readonly runtime: NoesisTuiRuntime;
+  readonly runtime: NoesisClientPort;
   readonly tui: TUI;
   readonly colorEnabled: boolean;
   readonly height: () => number;

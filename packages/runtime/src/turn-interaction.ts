@@ -1,3 +1,12 @@
+import type {
+  InteractionActiveTurn,
+  InteractionCommand,
+  InteractionDispatchOptions,
+  InteractionDispatchResult,
+  InteractionPendingIntent,
+  InteractionSnapshot,
+  TurnInteractionEvent,
+} from "@noesis/protocol";
 import {
   createConditionalObject,
   ComposerAttachmentsSchema,
@@ -6,57 +15,6 @@ import {
 } from "@noesis/domain";
 import type { AgentRuntimeEvent, AgentSteerResult, AgentThinkingLevel } from "@noesis/agent-types";
 import type { UserIntentRecord } from "@noesis/workspace";
-export type InteractionCommand =
-  | {
-      readonly type: "submit";
-      readonly text: string;
-      readonly attachments?: readonly ComposerDraftAttachment[];
-    }
-  | {
-      readonly type: "enqueue";
-      readonly text: string;
-      readonly attachments?: readonly ComposerDraftAttachment[];
-    }
-  | {
-      readonly type: "reroute-pending";
-      readonly sourceSessionId: string;
-      readonly intentIds: readonly string[];
-    }
-  | {
-      readonly type: "steer";
-      readonly text?: string;
-      readonly attachments?: readonly ComposerDraftAttachment[];
-    }
-  | {
-      readonly type: "restore-newest";
-    }
-  | {
-      readonly type: "resume-queue";
-    }
-  | {
-      readonly type: "pause-queue";
-    }
-  | {
-      readonly type: "interrupt";
-      readonly turnId: string;
-    };
-export interface InteractionPendingIntent {
-  readonly intentId: string;
-  readonly text: string;
-  readonly attachments?: readonly ComposerAttachment[];
-  readonly mode: "turn" | "steer";
-  readonly status: "pending" | "held" | "dispatching";
-  readonly createdAt: string;
-}
-export interface InteractionActiveTurn {
-  readonly intentId: string;
-  readonly turnId: string;
-  readonly text: string;
-  readonly attachments?: readonly ComposerAttachment[];
-  readonly mode: "turn" | "steer";
-  /** Present when the turn was woken by collaboration reminders rather than a user intent. */
-  readonly origin?: "collaboration";
-}
 /** Claimed collaboration reminders that become the input of one woken foreground turn. */
 export interface CollaborationTurnInput {
   readonly text: string;
@@ -65,79 +23,6 @@ export interface CollaborationTurnInput {
   readonly settle: () => Promise<void>;
   /** Return the claim unchanged when the turn never started. */
   readonly release: () => Promise<void>;
-}
-export interface InteractionSnapshot {
-  readonly sessionId: string;
-  readonly phase: "idle" | "running" | "interrupting";
-  readonly queuePaused: boolean;
-  readonly active?: InteractionActiveTurn;
-  readonly pending: readonly InteractionPendingIntent[];
-}
-export type TurnInteractionEvent =
-  | {
-      readonly type: "state";
-      readonly snapshot: InteractionSnapshot;
-    }
-  | {
-      readonly type: "turn-started";
-      readonly sessionId: string;
-      readonly intentId: string;
-      readonly turnId: string;
-      readonly text: string;
-      readonly attachments?: readonly ComposerAttachment[];
-      readonly origin?: "collaboration";
-    }
-  | {
-      readonly type: "agent";
-      readonly sessionId: string;
-      readonly turnId: string;
-      readonly event: AgentRuntimeEvent;
-    }
-  | {
-      readonly type: "steer-delivered";
-      readonly sessionId: string;
-      readonly intentId: string;
-      readonly turnId: string;
-      readonly text: string;
-      readonly attachments?: readonly ComposerAttachment[];
-      readonly deliveredAt: string;
-    }
-  | {
-      readonly type: "turn-settled";
-      readonly sessionId: string;
-      readonly intentId: string;
-      readonly turnId: string;
-      readonly outcome: "completed" | "aborted" | "failed";
-      readonly error?: string;
-    }
-  | {
-      readonly type: "interaction-failed";
-      readonly sessionId: string;
-      readonly error: string;
-    };
-export interface InteractionDispatchOptions {
-  /**
-   * Replaces the observer currently attached to this controller. It remains active after dispatch
-   * resolves so background turns can continue reporting events without accumulating callbacks.
-   */
-  readonly onEvent?: (event: TurnInteractionEvent) => void;
-  readonly thinkingLevel?: AgentThinkingLevel;
-}
-export interface InteractionDispatchResult {
-  readonly effect:
-    | "queued"
-    | "rerouted"
-    | "steered"
-    | "unresolved"
-    | "restored"
-    | "resumed"
-    | "interrupted"
-    | "idle";
-  readonly snapshot: InteractionSnapshot;
-  readonly intentId?: string;
-  readonly restoredText?: string;
-  readonly restoredAttachments?: readonly ComposerAttachment[];
-  readonly queueWasHeld?: boolean;
 }
 export interface TurnInteractionIntentStore {
   readonly enqueue: (request: {
@@ -285,6 +170,8 @@ export interface TurnInteractionControllerOptions {
     readonly deliveredAt: string;
   }) => Promise<void>;
   readonly interrupt: (sessionId: string) => Promise<void>;
+  /** Receives every event of every session, in order. */
+  readonly onEvent?: (event: TurnInteractionEvent) => void;
   /** Source of collaboration reminders that may wake an idle, unpaused session. */
   readonly collaboration?: {
     readonly claim: (sessionId: string, turnId: string) => Promise<CollaborationTurnInput | undefined>;
@@ -308,7 +195,6 @@ interface SessionInteractionState {
   phase: InteractionSnapshot["phase"];
   queuePaused: boolean;
   active?: InteractionActiveTurn;
-  observer?: (event: TurnInteractionEvent) => void;
   recovery?: Promise<void>;
   commandTail: Promise<void>;
   drain?: Promise<void>;
@@ -365,7 +251,6 @@ export function createTurnInteractionController(
   const now = options.now ?? (() => new Date().toISOString());
   const schedule = options.schedule ?? defaultSchedule;
   const sessions = new Map<string, SessionInteractionState>();
-  let observedSessionId: string | undefined;
   let closed = false;
   let closePromise: Promise<void> | undefined;
   const stateFor = (sessionId: string): SessionInteractionState => {
@@ -385,9 +270,9 @@ export function createTurnInteractionController(
     sessions.set(sessionId, created);
     return created;
   };
-  const notify = (state: SessionInteractionState, event: TurnInteractionEvent): void => {
+  const notify = (event: TurnInteractionEvent): void => {
     try {
-      state.observer?.(event);
+      options.onEvent?.(event);
     } catch {
       // Rendering observers never own the interaction lifecycle.
     }
@@ -435,7 +320,7 @@ export function createTurnInteractionController(
     );
   };
   const notifyState = async (sessionId: string, state: SessionInteractionState): Promise<void> => {
-    notify(state, { type: "state", snapshot: await snapshot(sessionId, state) });
+    notify({ type: "state", snapshot: await snapshot(sessionId, state) });
   };
   const createSteerReadiness = (turnId: string): TurnSteerReadiness => {
     let resolveReady: ((ready: boolean) => void) | undefined;
@@ -512,7 +397,6 @@ export function createTurnInteractionController(
     state.phase = "idle";
     // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
     notify(
-      state,
       createConditionalObject({
         type: "turn-settled",
         sessionId,
@@ -566,13 +450,13 @@ export function createTurnInteractionController(
         } as const)
           .addOptional(thinkingLevel ? { thinkingLevel } : undefined)
           .add({
-            onEvent: (event: AgentRuntimeEvent) => notify(state, { type: "agent", sessionId, turnId, event }),
+            onEvent: (event: AgentRuntimeEvent) => notify({ type: "agent", sessionId, turnId, event }),
             onReady: () => {
               if (state.active?.intentId !== active.intentId) return;
               if (state.steerableIntentId === active.intentId) return;
               state.steerableIntentId = active.intentId;
               steerReadiness.settle(true);
-              notify(state, {
+              notify({
                 type: "turn-started",
                 sessionId,
                 intentId: active.intentId,
@@ -601,7 +485,6 @@ export function createTurnInteractionController(
     state.phase = "idle";
     const failure = [error, steerFailure].filter(Boolean).join("; ");
     notify(
-      state,
       createConditionalObject({
         type: "turn-settled",
         sessionId,
@@ -683,14 +566,13 @@ export function createTurnInteractionController(
           } as const)
             .addOptional(thinkingLevel ? { thinkingLevel } : undefined)
             .add({
-              onEvent: (event: AgentRuntimeEvent) =>
-                notify(state, { type: "agent", sessionId, turnId, event }),
+              onEvent: (event: AgentRuntimeEvent) => notify({ type: "agent", sessionId, turnId, event }),
               onReady: () => {
                 if (state.active?.intentId !== active.intentId) return;
                 if (state.steerableIntentId === active.intentId) return;
                 state.steerableIntentId = active.intentId;
                 steerReadiness.settle(true);
-                notify(state, {
+                notify({
                   type: "turn-started",
                   sessionId,
                   intentId: active.intentId,
@@ -723,7 +605,6 @@ export function createTurnInteractionController(
         if (steerFailure) state.queuePaused = true;
         // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
         notify(
-          state,
           createConditionalObject({
             type: "turn-settled",
             sessionId,
@@ -789,7 +670,7 @@ export function createTurnInteractionController(
         state.drainFailure = failure;
         const message = failure instanceof Error ? failure.message : String(failure);
         if (active)
-          notify(state, {
+          notify({
             type: "turn-settled",
             sessionId,
             intentId: active.intentId,
@@ -797,7 +678,7 @@ export function createTurnInteractionController(
             outcome: "failed",
             error: message,
           });
-        else notify(state, { type: "interaction-failed", sessionId, error: message });
+        else notify({ type: "interaction-failed", sessionId, error: message });
         try {
           await notifyState(sessionId, state);
         } catch {
@@ -839,11 +720,6 @@ export function createTurnInteractionController(
       state.preparation?.abort();
     }
     const cancellationGeneration = state.cancellationGeneration;
-    if (dispatchOptions.onEvent) {
-      if (observedSessionId && observedSessionId !== sessionId) delete stateFor(observedSessionId).observer;
-      observedSessionId = sessionId;
-      state.observer = dispatchOptions.onEvent;
-    }
     type SerializedDispatch =
       | {
           readonly result: InteractionDispatchResult;
@@ -909,7 +785,7 @@ export function createTurnInteractionController(
           reroutedAt: now(),
         });
         const current = await snapshot(sessionId, state);
-        notify(state, { type: "state", snapshot: current });
+        notify({ type: "state", snapshot: current });
         // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
         return Object.freeze({ result: Object.freeze({ effect: "rerouted" as const, snapshot: current }) });
       }
@@ -918,7 +794,7 @@ export function createTurnInteractionController(
         delete state.drainFailure;
         state.resumeGeneration += 1;
         const current = await snapshot(sessionId, state);
-        notify(state, { type: "state", snapshot: current });
+        notify({ type: "state", snapshot: current });
         scheduleDrain(sessionId, state, dispatchOptions.thinkingLevel);
         // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
         return Object.freeze({ result: Object.freeze({ effect: "resumed" as const, snapshot: current }) });
@@ -930,7 +806,7 @@ export function createTurnInteractionController(
         state.cancelScheduled?.();
         delete state.cancelScheduled;
         const current = await snapshot(sessionId, state);
-        notify(state, { type: "state", snapshot: current });
+        notify({ type: "state", snapshot: current });
         // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
         return Object.freeze({
           result: Object.freeze({ effect: "idle" as const, snapshot: current, queueWasHeld }),
@@ -965,7 +841,7 @@ export function createTurnInteractionController(
           });
         }
         const current = await snapshot(sessionId, state);
-        notify(state, { type: "state", snapshot: current });
+        notify({ type: "state", snapshot: current });
         // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
         return Object.freeze(
           restored
@@ -996,7 +872,7 @@ export function createTurnInteractionController(
         const active = state.active;
         if (!active || command.turnId !== active.turnId) {
           const current = await snapshot(sessionId, state);
-          notify(state, { type: "state", snapshot: current });
+          notify({ type: "state", snapshot: current });
           // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
           return Object.freeze({ result: Object.freeze({ effect: "idle" as const, snapshot: current }) });
         }
@@ -1126,7 +1002,7 @@ export function createTurnInteractionController(
               releasedAt: now(),
             });
             const current = await snapshot(sessionId, state);
-            notify(state, { type: "state", snapshot: current });
+            notify({ type: "state", snapshot: current });
             // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
             if (!released) return Object.freeze({ effect: "idle" as const, snapshot: current });
             // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
@@ -1160,7 +1036,7 @@ export function createTurnInteractionController(
           });
           if (!unresolved) throw new Error(`Steer ${intent.intentId} could not be durably marked unresolved`);
           const current = await snapshot(sessionId, state);
-          notify(state, { type: "state", snapshot: current });
+          notify({ type: "state", snapshot: current });
           return Object.freeze({ effect: "unresolved", intentId: intent.intentId, snapshot: current });
         }
         if (receipt.status === "not-consumed") {
@@ -1174,7 +1050,7 @@ export function createTurnInteractionController(
             if (!restored)
               throw new Error(`Unconsumed explicit steer ${intent.intentId} could not be withdrawn`);
             const current = await snapshot(sessionId, state);
-            notify(state, { type: "state", snapshot: current });
+            notify({ type: "state", snapshot: current });
             // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
             return Object.freeze({
               effect: "restored" as const,
@@ -1195,7 +1071,7 @@ export function createTurnInteractionController(
           });
           if (!released) throw new Error(`Unconsumed steer ${intent.intentId} could not be released`);
           const current = await snapshot(sessionId, state);
-          notify(state, { type: "state", snapshot: current });
+          notify({ type: "state", snapshot: current });
           return Object.freeze({ effect: "queued", intentId: intent.intentId, snapshot: current });
         }
         const deliveredAt = receipt.consumedAt;
@@ -1220,10 +1096,10 @@ export function createTurnInteractionController(
           });
           if (!unresolved) throw new Error(`Steer ${intent.intentId} could not be durably marked unresolved`);
           const current = await snapshot(sessionId, state);
-          notify(state, { type: "state", snapshot: current });
+          notify({ type: "state", snapshot: current });
           return Object.freeze({ effect: "unresolved", intentId: intent.intentId, snapshot: current });
         }
-        notify(state, {
+        notify({
           type: "steer-delivered",
           sessionId,
           intentId: intent.intentId,
@@ -1235,7 +1111,7 @@ export function createTurnInteractionController(
           deliveredAt,
         });
         const current = await snapshot(sessionId, state);
-        notify(state, { type: "state", snapshot: current });
+        notify({ type: "state", snapshot: current });
         return Object.freeze({ effect: "steered", intentId: intent.intentId, snapshot: current });
       });
       return Object.freeze({ settlement });
@@ -1269,8 +1145,6 @@ export function createTurnInteractionController(
           ...state.steerDeliveries,
         ]),
       );
-      for (const state of sessions.values()) delete state.observer;
-      observedSessionId = undefined;
       const failure =
         interruptFailures[0] ??
         settlements.find((settlement) => settlement.status === "rejected")?.reason ??
