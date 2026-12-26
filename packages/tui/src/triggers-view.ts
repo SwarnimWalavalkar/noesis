@@ -25,9 +25,11 @@ import {
   distance,
   localTime,
   notifyInWords,
+  onceInWords,
   oneLine,
   refusalInWords,
   since,
+  wakesInWords,
 } from "./triggers.ts";
 
 const REFRESH_MS = 2_000;
@@ -54,8 +56,9 @@ const SCHEMES: Readonly<Record<string, string>> = Object.freeze({
 
 /** What starts a trigger, in plain words. */
 function startInWords({ schedule, once, webhook }: TriggerSummary): string {
-  if (once) return `once at ${localTime(once.at)}`;
-  if (webhook) return SCHEMES[webhook.scheme] ?? `${oneLine(webhook.scheme)} webhook`;
+  if (webhook)
+    return `${SCHEMES[webhook.scheme] ?? `${oneLine(webhook.scheme)} webhook`}${onceInWords(once)}`;
+  if (once?.at !== undefined) return `once at ${localTime(once.at)}`;
   if (!schedule) return "";
   // A schedule without words of its own comes back as it was written.
   return schedule.words === schedule.expression ? `cron ${oneLine(schedule.expression)}` : schedule.words;
@@ -73,11 +76,11 @@ function lastDelivery({ lastRun, skipped }: TriggerSummary): string | undefined 
 function keyTime(trigger: TriggerSummary, paused: boolean, now: number): string {
   if (trigger.lastRun?.state === "running") return "running";
   if (trigger.lastRun?.state === "queued") return "waiting";
+  if (trigger.once?.done && !trigger.deleted) return "done";
   if (trigger.webhook || trigger.deleted) {
     const at = lastDelivery(trigger);
     return at === undefined ? "never" : since(at, now);
   }
-  if (trigger.once?.done) return "done";
   if (!trigger.enabled) return "off";
   if (trigger.nextRun !== undefined) return until(trigger.nextRun, now);
   return paused ? "paused" : "never";
@@ -226,7 +229,7 @@ export function renderTriggersPanel(
           ]),
       ...(trigger.description === undefined ? [] : field("about", oneLine(trigger.description), 2)),
       ...(prompt ? field("does", oneLine(prompt), budget.prompt) : []),
-      ...(schedule || once
+      ...(!webhook && (schedule || once)
         ? [
             ...field("runs", `${startInWords(trigger)}${schedule ? ` (${oneLine(schedule.timezone)})` : ""}`),
             ...field(
@@ -247,6 +250,15 @@ export function renderTriggersPanel(
         ? [
             ...field("runs", `when a delivery arrives at ${webhook.path} · ${startInWords(trigger)}`, 2),
             ...field("secret", `${oneLine(webhook.secret)} ${webhook.secretIsSet ? "is set" : "is not set"}`),
+            ...(once?.done
+              ? field(
+                  "next run",
+                  once.at === undefined
+                    ? "none, it is done. It took its one delivery."
+                    : "none, it is done. A new time in its file starts it again.",
+                  2,
+                )
+              : []),
           ]
         : []),
       ...(refused ? field("refused", paint(ANSI.yellow, `last ${refusalInWords(refused, now)}`), 2) : []),
@@ -290,9 +302,12 @@ export function renderTriggersPanel(
             ...field("alerts", `${notifyInWords(trigger)} (notify: ${trigger.notify ?? "always"})`),
             ...field(
               "session",
-              trigger.session === undefined
-                ? "a new one for every run"
-                : `“${oneLine(trigger.session)}”, the same one for every run`,
+              trigger.wakes !== undefined
+                ? `wakes ${wakesInWords(trigger.wakes)}`
+                : trigger.session === undefined
+                  ? "a new one for every run"
+                  : `“${oneLine(trigger.session)}”, the same one for every run`,
+              2,
             ),
             ...field("project", oneLine(trigger.project ?? "the workspace of the Noesis home"), 2),
           ]

@@ -40,13 +40,22 @@ export const since = (iso: string, now: number): string => `${distance(now - Dat
 const triggerStatus = ({ error, enabled, once }: TriggerSummary): string =>
   error !== undefined ? "error" : once?.done ? "done" : enabled ? "on" : "off";
 
+/** How a webhook that runs once says so, after what it is. */
+export const onceInWords = (once: TriggerSummary["once"]): string =>
+  once === undefined ? "" : once.at === undefined ? ", once" : `, once, or at ${localTime(once.at)}`;
+/** The session a trigger wakes, by its title when it is still there. */
+export const wakesInWords = ({ sessionId, title }: NonNullable<TriggerSummary["wakes"]>): string =>
+  title === undefined
+    ? `${sessionId}, which is gone, so a run gets a new session`
+    : `“${oneLine(title)}” (${sessionId})`;
+
 const triggerStart = ({ schedule, once, webhook }: TriggerSummary): string =>
   schedule
     ? `${oneLine(schedule.words)} (${schedule.timezone})`
-    : once
-      ? `once at ${localTime(once.at)}`
-      : webhook
-        ? `${webhook.scheme} webhook`
+    : webhook
+      ? `${webhook.scheme} webhook${onceInWords(once)}`
+      : once?.at !== undefined
+        ? `once at ${localTime(once.at)}`
         : "";
 
 const REFUSALS = {
@@ -73,7 +82,7 @@ export const notifyInWords = ({ notify }: Pick<TriggerSummary, "notify">): strin
 
 /** Everything there is to say about one trigger, as `noesis triggers` prints it. */
 export function describeTrigger(trigger: TriggerSummary, now = Date.now()): readonly string[] {
-  const { error, webhook, project, session, nextRun, lastRun, skipped, refused, deleted } = trigger;
+  const { error, webhook, project, session, wakes, nextRun, lastRun, skipped, refused, deleted } = trigger;
   const start = triggerStart(trigger);
   const fact = (name: string, value: string | undefined): readonly string[] =>
     value === undefined ? [] : [`  ${name.padEnd(8)} ${oneLine(value)}`];
@@ -102,6 +111,7 @@ export function describeTrigger(trigger: TriggerSummary, now = Date.now()): read
     ...fact("alerts", trigger.notify && notifyInWords(trigger)),
     ...fact("project", project),
     ...fact("session", session),
+    ...fact("wakes", wakes && wakesInWords(wakes)),
     ...(deleted ? [] : fact("file", trigger.path)),
   ];
 }

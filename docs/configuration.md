@@ -170,7 +170,7 @@ If no check fails, answer exactly [silent].
 | `source`      | `cron`, `once` for [work for one time](#run-work-once), or `webhook` for [work that starts on an event](#run-work-when-a-webhook-arrives).                                                                                                                                                                                                                           |
 | `schedule`    | Five cron fields: minute, hour, day of the month, month, day of the week.                                                                                                                                                                                                                                                                                            |
 | `timezone`    | An IANA time zone. The default is the one of the computer that runs Noesis.                                                                                                                                                                                                                                                                                          |
-| `session`     | `fresh`, the default, gives every run a new session. Any other name is one session that the runs of this trigger share.                                                                                                                                                                                                                                              |
+| `session`     | `fresh`, the default, gives every run a new session. The ID of one of your sessions [wakes that session](#wait-and-go-on-in-the-same-conversation). Any other name is one session that the runs of this trigger share.                                                                                                                                               |
 | `project`     | The absolute directory the run works in. The default is `<home>/workspace`.                                                                                                                                                                                                                                                                                          |
 | `enabled`     | `false` turns the trigger off and takes back its runs that wait. The default is `true`.                                                                                                                                                                                                                                                                              |
 
@@ -231,11 +231,44 @@ at: 2027-03-31 09:00
 Remind me to call the dentist.
 ```
 
-`at` is a day and a time to the minute. It counts in `timezone`, which is the time zone of the computer that runs Noesis when you leave it out. You can also write an offset, as in `2027-03-31T09:00+02:00`, or `Z` for UTC. The other settings are the same.
+`at` is a day and a time to the minute, or with seconds. It counts in `timezone`, which is the time zone of the computer that runs Noesis when you leave it out. You can also write an offset, as in `2027-03-31T09:00+02:00`, or `Z` for UTC. The other settings are the same.
 
 It runs once. When Noesis was not running at that time, the computer slept, or triggers were paused, it runs as soon as it can, and it waits for a run of the same trigger that still goes. So a time that has already passed runs at once. Afterwards the file stays, and `/triggers` shows it as done. Changing something else in the file, or its name, does not run it again. A new time does. A run that could not start, that failed, or that `/pause` stopped or took back also counts as done, and `/triggers` says what happened.
 
 Noesis uses the same for its own waiting. When it has to look at something again later, it writes such a file and ends the turn.
+
+### Wait and go on in the same conversation
+
+A trigger can wake a conversation that already exists. Then Noesis goes on with a task where it stopped, with everything that was said before. Ask for it: "push this, and when CI is done, tag the release". Noesis writes a trigger with the ID of the session it is in, ends the turn, and the trigger starts the next one there:
+
+```markdown
+---
+source: webhook
+scheme: github
+secret: github
+once: true
+at: 2027-03-31 18:00
+session: trail_3f0c9a52-6d1e-4b7a-9c35-1e2f4a5b6c7d
+filter:
+  header.x-github-event: workflow_run
+  action: completed
+---
+
+You pushed commit 3f2a9c1 of me/app and waited for its CI run. If it passed, tag v2.4.0.
+If it failed, or if no event came, tell me what is wrong.
+```
+
+| Setting   | What it does                                                                                                                                                                                                                                                            |
+| --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `session` | A session's ID, which starts with `trail_`. The prompt arrives in that session as a message from the trigger. It works with every `source`. With `source: once` it goes on after a time.                                                                                |
+| `once`    | For a webhook only. `true` runs the trigger for the first event that passes `filter` and `ignore`. Then it is done, and later events get the answer `404`, like those for a trigger that is off. It is not the same as `source: once`, which is a trigger for one time. |
+| `at`      | Optional, with `once: true`. Until when it waits, written like the `at` of `source: once`, with `timezone` if you like. When no event came by then, it runs once without one, the prompt is followed by a line that says so, and it is done.                            |
+
+The turn that the trigger starts is not yours. It runs like every run of a trigger, with the same [review of its actions](#review-the-agents-actions), and it waits behind a turn that still runs in that session. What you write there goes first. So Noesis writes the trigger before it starts what it waits for, and an event that comes early is not lost.
+
+`/triggers` and `noesis triggers` show which session a trigger wakes, by its title. When that session was deleted, the run happens in a new session, and its first line says that the old one is gone.
+
+A trigger that had its event or its time is done, and `/triggers` shows that. A new `at` starts it again, as for `source: once`. Without `at` it stays done under its name. An event that a `/pause` dropped, or whose run could not start, does not count, so the trigger keeps waiting.
 
 ## Run work when a webhook arrives
 
@@ -287,7 +320,7 @@ The listener takes `POST /hooks/NAME` and nothing else. It is not the address fo
 | `200`  | Nothing to do: a ping or test of the address, an event that `filter` or `ignore` dropped, one that came before, or triggers are paused. |
 | `400`  | The signature is right and the body is not JSON, or has no id.                                                                          |
 | `401`  | The signature is wrong. For `slack` and `standard`, also when it is more than 5 minutes old. Nothing of it is stored.                   |
-| `404`  | No such trigger, it is turned off, its file has a mistake, or its secret is not set. `noesis triggers check` says which.                |
+| `404`  | No such trigger, it is turned off, it is done, its file has a mistake, or its secret is not set. `noesis triggers check` says which.    |
 | `413`  | The body is larger than 5 MiB.                                                                                                          |
 | `503`  | 100 events of this trigger already wait, or the server cannot read its secrets now.                                                     |
 

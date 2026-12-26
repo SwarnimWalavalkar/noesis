@@ -95,6 +95,8 @@ test("one time is local without an offset, and anything that is no time is an er
   ]);
   // The clock jumps from 02:00 to 03:00 there.
   expect(due("2026-03-08 02:30")).toBe("2026-03-08T07:00:00.000Z");
+  // A time that was counted from now may have seconds.
+  expect(due("2026-03-08T09:00:30-04:00")).toBe("2026-03-08T13:00:30.000Z");
   for (const at of ["tomorrow at 9", "2026-02-30 09:00", "2026-03-08", "2026-03-08 24:30", "09:00"])
     expect(due(at)).toContain("at: must be a day and a time");
 });

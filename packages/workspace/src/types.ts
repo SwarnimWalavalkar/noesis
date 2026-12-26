@@ -800,6 +800,11 @@ export interface OperationalRepositories {
       readonly scheduledAt: string;
       readonly intentId: string;
     }) => Promise<boolean>;
+    /**
+     * Whether a delivery to a webhook started a run that was not taken back. With a time, only a run
+     * recorded for that time counts, which is how a webhook that waits until a time records its delivery.
+     */
+    readonly hadDelivery: (name: string, scheduledAt?: string) => Promise<boolean>;
     /** Records the run of one inbox item. Again it changes nothing. */
     readonly recordFire: (fire: {
       readonly name: string;
