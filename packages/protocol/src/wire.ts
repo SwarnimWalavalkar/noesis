@@ -1,4 +1,12 @@
+import type { ClientPortErrorCode } from "./errors.ts";
 import type { ClientPortFrame } from "./port.ts";
+
+/**
+ * Every call names the instance the client shook hands with. A server that is another instance
+ * answers `server-restarted` before it does anything, so the client can shake hands again and repeat
+ * the call.
+ */
+export const INSTANCE_HEADER = "noesis-instance";
 
 /**
  * How the client port travels over HTTP. `GET /handshake` returns the handshake. Every other member
@@ -17,12 +25,11 @@ export interface WireError {
 }
 
 export type WireErrorCode =
-  /** The body is not JSON, or an argument does not have the right shape. */
-  | "invalid-request"
+  | Extract<ClientPortErrorCode, "not-found" | "invalid-request" | "failed">
   | "unknown-route"
-  /** The runtime turned the call down or could not complete it. The message is for a person. */
-  | "failed";
+  | "server-restarted";
 
 /** Whether a stream has nothing more to say after this frame. */
 export const isLastFrame = (frame: ClientPortFrame): boolean =>
-  "type" in frame && (frame.type === "reset" || frame.type === "ended" || frame.type === "settled");
+  "type" in frame &&
+  (frame.type === "reset" || frame.type === "ended" || frame.type === "settled" || frame.type === "released");

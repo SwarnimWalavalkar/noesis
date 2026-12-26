@@ -106,6 +106,8 @@ These choices were made on 2026-12-19 and shape everything below.
 4. **Triggers are plain files** that the user can read and edit, like Capabilities and Programs, without revision or approval machinery around them.
 5. **Reflection moves from every turn to a regular interval.** One scheduled reflection pass reads many turns at once. The change is also the chance to fix known weaknesses in learning.
 6. **The server runs on the laptop** until webhooks need an inbound address.
+7. **One server for everything.** The server is not tied to a project or to any similar grouping. Every project, session, and client belongs to the one server for a home, and clients on other devices connect to that same server.
+8. **Tailscale for networking.** Devices reach the server over the user's own tailnet. The plan does not build its own tunnel, relay, or account system.
 
 ## Target design
 
@@ -145,7 +147,11 @@ The first transport is HTTP with server-sent events on a Unix socket in a privat
 - A Unix socket is not reachable from a web page. This removes the kind of bug behind the four OpenCode advisories at no cost.
 - It is plain `node:http`. There are about 40 routes of one shape, so a router would add an adapter and save nothing.
 
-Webhooks arrive on a second listener that has only ingest routes. A TCP listener for remote clients is left for later.
+Clients on other devices use the same routes over TCP. `noesis serve --listen <address>` adds a TCP listener, meant to be bound to the machine's Tailscale address, and a client on another device runs `noesis --server <url>`. Tailscale supplies the encryption and decides which devices can reach the port. Two cheap checks are still needed, because any device or shared user on the tailnet, and any web page open in a browser on one of those devices, can reach that port: every request carries a token that the server keeps in the home, and a request with a browser `Origin` header is refused. The Unix socket stays the default for clients on the same machine and needs no token.
+
+A client on another device has no access to the server's files. Projects are directories on the server's machine, so a remote client picks a project the server knows instead of using its own working directory. Attachments are sent as bytes.
+
+Webhooks arrive on a separate listener that has only ingest routes.
 
 We do not adopt `@earendil-works/pi-server` as the server. It is experimental and has no compatibility guarantees. The dependency stays in `package.json`, because Pi's coding agent package imports it without declaring it.
 
@@ -280,7 +286,7 @@ Each phase ships by itself and leaves the product working.
 
 **Phase 1. Extract the contract (built 2026-12-19, under review fixes).** Create `packages/protocol` and move the client port into it. Replace the single observer with a per-session numbered event log and many subscribers. Turn forms and sign-in prompts into stored requests. Build the in-process host and run the TUI on it. No user-visible change.
 
-**Phase 2. The server (first part built 2026-12-19).** `noesis serve`, the socket transport, `packages/client`, and attaching the TUI to a running server are in place for one project per server. Starting a server automatically, sessions that record their project, `noesis run`, and removing the load-all-sessions step are still to do. The whole phase: First make every member of the port a request or a stream of plain data, so it can cross a process boundary. Then add `noesis serve`, the Unix socket transport, discovery and auto-start, and a small client package. The TUI attaches over the socket. Sessions record their project. Add `noesis run` for one headless turn. Remove the load-all-sessions startup step.
+**Phase 2. The server (first two parts built 2026-12-19).** Built: every member of the port is a request or a stream of plain data, `noesis serve`, the Unix socket transport, `packages/client`, and a TUI that attaches to a running server. One server serves every project of a home. Each session records its project directory in `sessions.project_root`, and the permission manifest, skills, and MCP servers are kept per project. Sessions load when they are first used. Still to do, in this order: the TCP listener for other devices on the tailnet, starting a server automatically, and `noesis run` for one headless turn. Trusting a project loads code from the server's disk, so the TCP listener must not offer `trustProject`.
 
 **Phase 3. Action review.** Add the reviewer hook at the Broker, the rules file, the stored request for a flagged action, and the fixed approval screen in the TUI. Measure the reviewer's delay and its rate of wrong flags on real sessions. This phase is useful in the TUI before any trigger exists, and it must be in place before unattended turns are.
 
@@ -290,7 +296,7 @@ Each phase ships by itself and leaves the product working.
 
 **Phase 6. Webhooks.** Add the ingest listener, signature checks, and the generic, GitHub, and Slack sources. Choose here between a tunnel, outbound-only sources such as Slack Socket Mode, and an always-on host.
 
-**Later, when there is a need.** Peer agents, A2A and ACP adapters, a TCP listener for remote clients, service install for launchd and systemd, and mid-turn resume.
+**Later, when there is a need.** Peer agents, A2A and ACP adapters, service install for launchd and systemd, and mid-turn resume.
 
 Phases 1 and 2 are the client-server experiment and can be judged before any trigger work starts. Phase 5 does not depend on Phase 3, so the two can be built in either order.
 
@@ -324,7 +330,7 @@ None are open. The last two were settled on 2026-12-19:
 - **Cost with nobody watching.** The spend cap limits this.
 - **The agent talks too much.** One source calls over-responding the main failure of chat agents. The model must be free to end a turn with no message.
 - **The contract changes under clients.** OpenCode's rewrite broke every integration. Keep the contract small and carry a version in the handshake.
-- **The composition root.** `apps/noesis/src/runtime-composition.ts` is about 6,500 lines and assumes one project and one observer. Phases 1 and 2 will touch much of it.
+- **The composition root.** `apps/noesis/src/runtime-composition.ts` is about 6,700 lines. Phase 2 took the single project out of it and did not split it up.
 
 ## Sources
 

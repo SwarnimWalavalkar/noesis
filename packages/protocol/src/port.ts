@@ -6,6 +6,7 @@ import type {
   InteractionDispatchOptions,
   InteractionDispatchResult,
   InteractionSnapshot,
+  QueueHoldFrame,
 } from "./interaction.ts";
 import type {
   CapabilityManagementIntent,
@@ -31,30 +32,56 @@ import type {
 } from "./mcp.ts";
 import type { ModelRoute, ProviderAuthStatus } from "./models.ts";
 import type { ClientRequest, RequestAnswer, RequestAnswerResult } from "./requests.ts";
-import type { RuntimeTranscriptEntry, StartTrailInput, TrailState, TrailSummary } from "./sessions.ts";
+import type {
+  ListTrailsInput,
+  RuntimeTranscriptEntry,
+  StartTrailInput,
+  TrailState,
+  TrailSummary,
+} from "./sessions.ts";
 import type { SignInFrame, SignInTarget } from "./sign-in.ts";
 
 /** The members that send frames until stopped. Every other member besides the handshake is a request. */
-export type ClientPortStream = "followSession" | "followRequests" | "followSubAgents" | "signIn";
+export type ClientPortStream =
+  | "followSession"
+  | "followRequests"
+  | "followSubAgents"
+  | "holdQueue"
+  | "signIn";
 export type ClientPortRequest = Exclude<keyof NoesisClientPort, ClientPortStream | "handshake">;
 /** Anything a request can resolve to, and anything a stream can send. */
 export type ClientPortResult = Awaited<ReturnType<NoesisClientPort[ClientPortRequest]>>;
-export type ClientPortFrame = SessionFrame | SubAgentFrame | SignInFrame | readonly ClientRequest[];
+export type ClientPortFrame =
+  | SessionFrame
+  | SubAgentFrame
+  | SignInFrame
+  | QueueHoldFrame
+  | readonly ClientRequest[];
 
 /**
  * Everything a client can ask of a Noesis runtime. Any number of clients may hold one port, and a
  * client may live in another process. So besides the handshake, every member is one of two things:
  *
  * - a request: JSON arguments in, a promise of a JSON result out;
- * - a stream, `signIn` and every `follow…`: JSON frames to a listener until the client calls the
- *   returned stop.
+ * - a stream, `signIn`, `holdQueue` and every `follow…`: JSON frames to a listener until the client
+ *   calls the returned stop.
+ *
+ * Each session works in one project. A member that takes a session answers for that project, so a
+ * client never has to say where a session is. A client need not share the runtime's disk: the one
+ * path it names is the project directory.
  */
 export interface NoesisClientPort {
   readonly handshake: ProtocolHandshake;
 
+  /**
+   * Trusts what the directory's own files select: its skills and its MCP servers. It holds until the
+   * runtime stops, and only a client on the runtime's machine may grant it.
+   */
+  readonly trustProject: (directory: string) => Promise<void>;
+
   readonly startTrail: (input: StartTrailInput) => Promise<TrailState>;
-  /** Returns at most SESSION_PICKER_LIMIT sessions, newest activity first. */
-  readonly listTrailSummaries: () => Promise<readonly TrailSummary[]>;
+  /** Sessions of one project, or of every project when no directory is given. Newest activity first. */
+  readonly listTrailSummaries: (input?: ListTrailsInput) => Promise<readonly TrailSummary[]>;
   readonly getTrail: (trailId: string) => Promise<TrailState>;
   /** Loads the SQLite-authoritative conversation and action projection for this session. */
   readonly getTranscript: (trailId: string) => Promise<readonly RuntimeTranscriptEntry[]>;
@@ -72,6 +99,7 @@ export interface NoesisClientPort {
   readonly discardTrailIfEmpty: (trailId: string) => Promise<boolean>;
   readonly forkTrail: (trailId: string, title?: string) => Promise<TrailState>;
   readonly setTrailThinkingLevel: (trailId: string, thinkingLevel: AgentThinkingLevel) => Promise<TrailState>;
+  /** Queued messages wait until it ends. It goes on when the client that asked leaves. */
   readonly compact: (trailId: string, focus?: string) => Promise<void>;
   readonly inspectContext: (sessionId: string) => Promise<AgentContextInspection>;
 
@@ -80,6 +108,11 @@ export interface NoesisClientPort {
     command: InteractionCommand,
     options?: InteractionDispatchOptions,
   ) => Promise<InteractionDispatchResult>;
+  /**
+   * Keeps queued messages from starting until the returned function is called or the client goes
+   * away, for example while a person picks the session they should go to.
+   */
+  readonly holdQueue: (sessionId: string, listener: (frame: QueueHoldFrame) => void) => () => void;
   readonly inspectInteraction: (trailId: string) => Promise<InteractionSnapshot>;
   /** Reads a session together with the sequence number to follow it from. */
   readonly readSession: (sessionId: string) => Promise<SessionView>;
@@ -113,20 +146,33 @@ export interface NoesisClientPort {
     clientId?: string,
   ) => Promise<RequestAnswerResult>;
 
-  /** Reads the project's subagents together with the sequence number to follow them from. */
-  readonly readSubAgents: () => Promise<SubAgentView>;
-  readonly inspectSubAgent: (agentId: string, taskId?: string) => Promise<SubAgentInspection>;
+  /** Reads the subagents of the session's project, with the sequence number to follow them from. */
+  readonly readSubAgents: (sessionId: string) => Promise<SubAgentView>;
+  readonly inspectSubAgent: (
+    sessionId: string,
+    agentId: string,
+    taskId?: string,
+  ) => Promise<SubAgentInspection>;
   readonly getSubAgentTranscript: (
+    sessionId: string,
     agentId: string,
     taskId?: string,
   ) => Promise<readonly RuntimeTranscriptEntry[]>;
-  /** Follows every subagent of the project, with the same rules as `followSession`. */
-  readonly followSubAgents: (listener: (frame: SubAgentFrame) => void, after?: number) => () => void;
+  /** Follows every subagent of the session's project, with the same rules as `followSession`. */
+  readonly followSubAgents: (
+    sessionId: string,
+    listener: (frame: SubAgentFrame) => void,
+    after?: number,
+  ) => () => void;
 
-  readonly listSkills: () => Promise<readonly SkillSummary[]>;
-  readonly inspectSkill: (name: string) => Promise<SkillDetail | undefined>;
-  readonly listPrograms: () => Promise<readonly ProgramSummary[]>;
-  readonly inspectProgram: (mode: "script" | "workflow", name: string) => Promise<ProgramDetail | undefined>;
+  readonly listSkills: (sessionId: string) => Promise<readonly SkillSummary[]>;
+  readonly inspectSkill: (sessionId: string, name: string) => Promise<SkillDetail | undefined>;
+  readonly listPrograms: (sessionId: string) => Promise<readonly ProgramSummary[]>;
+  readonly inspectProgram: (
+    sessionId: string,
+    mode: "script" | "workflow",
+    name: string,
+  ) => Promise<ProgramDetail | undefined>;
   readonly listExecutions: (sessionId: string) => Promise<readonly ExecutionSummary[]>;
   readonly inspectExecution: (sessionId: string, executionId: string) => Promise<ExecutionDetail | undefined>;
 
@@ -152,7 +198,12 @@ export interface NoesisClientPort {
     jobId: string,
   ) => Promise<LearningActivitySummary | undefined>;
 
-  readonly listMcpServers: () => Promise<readonly McpServerSummary[]>;
-  readonly inspectMcpServer: (scope: McpScope, name: string) => Promise<McpServerDetail | undefined>;
-  readonly mutateMcp: (intent: McpMutationIntent) => Promise<McpMutationResult>;
+  /** The global MCP servers and those of the session's project. */
+  readonly listMcpServers: (sessionId: string) => Promise<readonly McpServerSummary[]>;
+  readonly inspectMcpServer: (
+    sessionId: string,
+    scope: McpScope,
+    name: string,
+  ) => Promise<McpServerDetail | undefined>;
+  readonly mutateMcp: (sessionId: string, intent: McpMutationIntent) => Promise<McpMutationResult>;
 }

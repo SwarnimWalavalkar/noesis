@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { statSync } from "node:fs";
 import { type IncomingMessage, request as openRequest } from "node:http";
 import { text } from "node:stream/consumers";
 import { setTimeout as delay } from "node:timers/promises";
@@ -7,19 +7,23 @@ import {
   type ClientPortRequest,
   type ClientRequest,
   type ClientPortStream,
+  clientPortError,
+  hasErrorCode,
+  INSTANCE_HEADER,
   isLastFrame,
   type NoesisClientPort,
   PROTOCOL_VERSION,
   type ProtocolHandshake,
   type SessionFrame,
   type SubAgentFrame,
-  type WireErrorCode,
   type WireReply,
 } from "@noesis/protocol";
 
 /** How long to wait before each try to pick up a stream that broke off. */
 const RESUME_DELAYS_MS = [0, 250, 1_000];
 const LONGEST_RETRY_MS = 10_000;
+/** A handshake does no work, so a server this slow to answer one is stuck. */
+const HANDSHAKE_TIMEOUT_MS = 5_000;
 
 export interface NoesisConnection {
   readonly port: NoesisClientPort;
@@ -27,12 +31,8 @@ export interface NoesisConnection {
   readonly close: () => void;
 }
 
-/** Every failure is an ordinary error with a message for a person. The code is for a program. */
-const clientError = (message: string, code: WireErrorCode | "unreachable" | "version-mismatch"): Error =>
-  Object.assign(new Error(message), { code });
-
 const unreachable = (): Error =>
-  clientError("The Noesis server isn't answering. Start it again with `noesis serve`.", "unreachable");
+  clientPortError("The Noesis server isn't answering. Start it again with `noesis serve`.", "unreachable");
 
 /** There is no socket, or the program that made it is gone. */
 const nobodyListens = (cause: unknown): boolean =>
@@ -44,17 +44,22 @@ async function readReply<Result>(response: IncomingMessage): Promise<Result> {
     throw unreachable();
   });
   const reply: WireReply<Result> = JSON.parse(body);
-  if ("error" in reply) throw clientError(reply.error.message, reply.error.code);
-  return reply.result;
+  if (!("error" in reply)) return reply.result;
+  const { code, message } = reply.error;
+  // Both are about this exchange between client and server, which a caller cannot act on.
+  throw clientPortError(message, code === "unknown-route" || code === "server-restarted" ? "failed" : code);
 }
 
 /**
  * Attaches to the Noesis server on a Unix socket. Resolves to undefined when none is running, and
  * rejects when the one that answers speaks another version of the protocol.
+ *
+ * The connection outlives a restart of the server. The first call the new server sees is refused,
+ * which makes this client shake hands again before it repeats the call.
  */
 export async function connectToServer(socketPath: string): Promise<NoesisConnection | undefined> {
   // Asked first because Node throws, outside any promise, for a path too long to be a socket.
-  if (!existsSync(socketPath)) return undefined;
+  if (!statSync(socketPath, { throwIfNoEntry: false })?.isSocket()) return undefined;
   const closing = new AbortController();
 
   const send = async (
@@ -62,14 +67,75 @@ export async function connectToServer(socketPath: string): Promise<NoesisConnect
     name: string,
     signal: AbortSignal,
     body?: string,
+    headers: Readonly<Record<string, string>> = {},
   ): Promise<IncomingMessage> =>
     await new Promise((resolve, reject) => {
       // Without an agent each call has its own connection, and none is reused as the server closes it.
-      const outgoing = openRequest({ socketPath, method, path: `/${name}`, agent: false, signal });
+      const outgoing = openRequest({ socketPath, method, path: `/${name}`, agent: false, signal, headers });
       outgoing.once("response", resolve);
       outgoing.on("error", reject);
       outgoing.end(body);
     });
+
+  /** Resolves to undefined when nobody listens. */
+  const shakeHands = async (): Promise<ProtocolHandshake | undefined> => {
+    const timeout = AbortSignal.timeout(HANDSHAKE_TIMEOUT_MS);
+    const explain = (cause: unknown): never => {
+      if (timeout.aborted)
+        throw clientPortError(
+          `The Noesis server on ${socketPath} took the connection but didn't answer within ${String(HANDSHAKE_TIMEOUT_MS / 1_000)} seconds. Stop that process and start it again with \`noesis serve\`.`,
+          "unreachable",
+        );
+      throw cause;
+    };
+    const response = await send("GET", "handshake", AbortSignal.any([timeout, closing.signal])).catch(
+      (cause: unknown) => {
+        if (nobodyListens(cause)) return undefined;
+        return explain(unreachable());
+      },
+    );
+    if (!response) return undefined;
+    const handshake = await readReply<ProtocolHandshake>(response).catch(explain);
+    if (handshake.protocolVersion !== PROTOCOL_VERSION)
+      throw clientPortError(
+        `The running Noesis server uses protocol version ${String(handshake.protocolVersion)} and this program uses ${String(PROTOCOL_VERSION)}. Stop the server and start it again with the version of Noesis you want.`,
+        "version-mismatch",
+      );
+    return Object.freeze(handshake);
+  };
+
+  const first = await shakeHands();
+  if (!first) return undefined;
+  let handshake = first;
+  /** What this client was told to trust. A server forgets it when it stops. */
+  const trusted = new Set<string>();
+
+  const call = async (
+    name: ClientPortRequest | ClientPortStream,
+    body: string,
+    signal: AbortSignal,
+    instanceId: string,
+  ): Promise<IncomingMessage> =>
+    await send("POST", name, signal, body, { [INSTANCE_HEADER]: instanceId }).catch(() => {
+      throw unreachable();
+    });
+
+  let reconnecting: Promise<void> | undefined;
+  const reconnect = async (): Promise<void> => {
+    const restarted = await shakeHands();
+    if (!restarted) throw unreachable();
+    for (const directory of trusted) {
+      const granted = await call(
+        "trustProject",
+        JSON.stringify([directory]),
+        closing.signal,
+        restarted.instanceId,
+      );
+      // A directory that is gone cannot be trusted, and nothing can run in it either.
+      await readReply(granted).catch(() => undefined);
+    }
+    handshake = restarted;
+  };
 
   const post = async (
     name: ClientPortRequest | ClientPortStream,
@@ -77,9 +143,18 @@ export async function connectToServer(socketPath: string): Promise<NoesisConnect
     signal: AbortSignal,
   ): Promise<IncomingMessage> => {
     const given = input.slice(0, input.findLastIndex((argument) => argument !== undefined) + 1);
-    return await send("POST", name, signal, JSON.stringify(given)).catch(() => {
-      throw unreachable();
-    });
+    const body = JSON.stringify(given);
+    const { instanceId } = handshake;
+    const response = await call(name, body, signal, instanceId);
+    if (response.statusCode !== 409) return response;
+    response.resume();
+    if (handshake.instanceId === instanceId) {
+      reconnecting ??= reconnect().finally(() => {
+        reconnecting = undefined;
+      });
+      await reconnecting;
+    }
+    return await call(name, body, signal, handshake.instanceId);
   };
 
   const request =
@@ -156,6 +231,7 @@ export async function connectToServer(socketPath: string): Promise<NoesisConnect
       let sequence = after;
       let failures = 0;
       do {
+        // The read that follows a reset hears what is wrong, so the cause is not needed here.
         const finished = await readFrames<Frame>(name, inputAfter(sequence), signal, (frame) => {
           failures = 0;
           if (frame.type === "event") sequence = frame.sequence;
@@ -170,20 +246,14 @@ export async function connectToServer(socketPath: string): Promise<NoesisConnect
       emit({ type: "reset" });
     });
 
-  const response = await send("GET", "handshake", closing.signal).catch((cause: unknown) => {
-    if (nobodyListens(cause)) return undefined;
-    throw unreachable();
-  });
-  if (!response) return undefined;
-  const handshake = await readReply<ProtocolHandshake>(response);
-  if (handshake.protocolVersion !== PROTOCOL_VERSION)
-    throw clientError(
-      `The running Noesis server uses protocol version ${String(handshake.protocolVersion)} and this program uses ${String(PROTOCOL_VERSION)}. Stop the server and start it again with the version of Noesis you want.`,
-      "version-mismatch",
-    );
-
   const port: NoesisClientPort = {
-    handshake: Object.freeze(handshake),
+    get handshake() {
+      return handshake;
+    },
+    trustProject: async (directory) => {
+      await request<[string], void>("trustProject")(directory);
+      trusted.add(directory);
+    },
     startTrail: request("startTrail"),
     listTrailSummaries: request("listTrailSummaries"),
     getTrail: request("getTrail"),
@@ -196,6 +266,15 @@ export async function connectToServer(socketPath: string): Promise<NoesisConnect
     compact: request("compact"),
     inspectContext: request("inspectContext"),
     interact: request("interact"),
+    holdQueue: (sessionId, listener) =>
+      stream(listener, async (signal, emit) => {
+        // The hold ends with its connection, so there is nothing to resume.
+        const reason = await readFrames("holdQueue", [sessionId], signal, emit).then(
+          (finished) => (finished ? undefined : unreachable().message),
+          (cause: unknown) => (cause instanceof Error ? cause.message : String(cause)),
+        );
+        if (reason !== undefined) emit({ type: "released", reason });
+      }),
     inspectInteraction: request("inspectInteraction"),
     readSession: request("readSession"),
     followSession: (sessionId, listener, after) =>
@@ -208,7 +287,10 @@ export async function connectToServer(socketPath: string): Promise<NoesisConnect
           await readFrames<readonly ClientRequest[]>("followRequests", [clientId], signal, (pending) => {
             failures = 0;
             emit(pending);
-          }).catch(() => false);
+          }).catch((cause: unknown) => {
+            // Asking this server again cannot help. The session's own follow tells the person.
+            if (hasErrorCode(cause, "version-mismatch")) throw cause;
+          });
           await pause(Math.min(250 * 2 ** failures, LONGEST_RETRY_MS), signal);
         }
       }),
@@ -216,8 +298,8 @@ export async function connectToServer(socketPath: string): Promise<NoesisConnect
     readSubAgents: request("readSubAgents"),
     inspectSubAgent: request("inspectSubAgent"),
     getSubAgentTranscript: request("getSubAgentTranscript"),
-    followSubAgents: (listener, after) =>
-      follow("followSubAgents", (sequence) => [sequence], listener, after),
+    followSubAgents: (sessionId, listener, after) =>
+      follow("followSubAgents", (sequence) => [sessionId, sequence], listener, after),
     listSkills: request("listSkills"),
     inspectSkill: request("inspectSkill"),
     listPrograms: request("listPrograms"),

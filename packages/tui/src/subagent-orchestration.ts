@@ -26,6 +26,8 @@ export function foregroundMessageNotice(
 }
 
 export interface TuiSubAgentOrchestration {
+  /** Shows the agents of the project this session works in, from now on. */
+  readonly follow: (sessionId: string) => void;
   /** Opens an agent's transcript; `nested` keeps the current agent as the Esc destination. */
   readonly open: (agentId: string, options?: { readonly nested?: boolean }) => void;
   /** Esc: return to the agent this one was opened from, or to the session. */
@@ -49,6 +51,7 @@ export function createTuiSubAgentOrchestration(options: {
 }): TuiSubAgentOrchestration {
   const { view, tui } = options;
   let disposed = false;
+  let sessionId = "";
   let bounds = { maxScroll: 0, documentRows: 0 };
   // Each parent's position, saved when a nested agent opens from it and restored on return.
   const parentNavigation = new Map<string, TuiAgentViewNavigation>();
@@ -72,8 +75,8 @@ export function createTuiSubAgentOrchestration(options: {
       !disposed && generation === hydration && view.state.agentView?.agentId === agentId;
     try {
       const [inspection, transcript] = await Promise.all([
-        options.runtime.inspectSubAgent(agentId),
-        options.runtime.getSubAgentTranscript(agentId),
+        options.runtime.inspectSubAgent(sessionId, agentId),
+        options.runtime.getSubAgentTranscript(sessionId, agentId),
       ]);
       if (!current()) return;
       const failure = inspection.tasks.at(-1)?.error;
@@ -150,8 +153,9 @@ export function createTuiSubAgentOrchestration(options: {
     if (next) show(next.agentId, current.parents);
   };
   const refresh = async (): Promise<number> => {
-    const { sequence, agents } = await options.runtime.readSubAgents();
-    if (!disposed) {
+    const requestedFor = sessionId;
+    const { sequence, agents } = await options.runtime.readSubAgents(requestedFor);
+    if (!disposed && sessionId === requestedFor) {
       view.dispatch({ type: "subagents-hydrated", subAgents: agents });
       tui.requestRender();
     }
@@ -179,20 +183,31 @@ export function createTuiSubAgentOrchestration(options: {
     if (view.state.agentView?.agentId === event.agentId) void hydrate(event.agentId);
   };
   let stopFollowing = (): void => undefined;
-  const follow = async (): Promise<void> => {
-    const sequence = await retryWhile(
-      () => !disposed,
-      refresh,
-      (cause, failures) => {
-        if (keepsFailing(failures)) options.notify(`Subagents aren't updating. ${errorMessage(cause)}`);
+  const followProject = async (followed: string): Promise<void> => {
+    const isCurrent = (): boolean => !disposed && sessionId === followed;
+    const sequence = await retryWhile(isCurrent, refresh, (cause, failures) => {
+      if (keepsFailing(failures)) options.notify(`Subagents aren't updating. ${errorMessage(cause)}`);
+    });
+    if (!isCurrent() || sequence === undefined) return;
+    stopFollowing = options.runtime.followSubAgents(
+      followed,
+      (frame) => {
+        if (!isCurrent()) return;
+        if (frame.type === "event") onEvent(frame.event);
+        // A server that stopped may start again.
+        else if (frame.type === "reset" || options.attached) start(followed);
       },
+      sequence,
     );
-    if (disposed || sequence === undefined) return;
-    stopFollowing = options.runtime.followSubAgents((frame) => {
-      if (frame.type === "event") onEvent(frame.event);
-      // A server that stopped may start again.
-      else if (frame.type === "reset" || options.attached) void follow();
-    }, sequence);
+  };
+  // It ends only for a reason that also ends the session's own follow, which tells the person.
+  const start = (followed: string): void => void followProject(followed).catch(() => undefined);
+  const follow = (next: string): void => {
+    if (next === sessionId) return;
+    stopFollowing();
+    stopFollowing = () => undefined;
+    sessionId = next;
+    start(next);
   };
   // Agents keep their own clock: elapsed time and the pulse advance even while the session idles.
   const stopClock = startWorkingAnimation(
@@ -202,8 +217,8 @@ export function createTuiSubAgentOrchestration(options: {
       tui.requestRender();
     },
   );
-  void follow();
   return Object.freeze({
+    follow,
     open,
     back,
     cycle,

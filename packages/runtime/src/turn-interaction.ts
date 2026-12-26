@@ -189,11 +189,19 @@ export interface TurnInteractionController {
    * failure, or recovery stays paused; its reminders join the next turn the user starts.
    */
   readonly wake: (sessionId: string) => void;
+  /**
+   * Keeps the queue from starting a turn until every hold on it is released. A hold belongs to an
+   * operation and is never recorded as a pause, so it cannot outlive what it was taken for.
+   */
+  readonly hold: (
+    sessionId: string,
+  ) => Promise<{ readonly alreadyPaused: boolean; readonly release: () => void }>;
   readonly close: () => Promise<void>;
 }
 interface SessionInteractionState {
   phase: InteractionSnapshot["phase"];
   queuePaused: boolean;
+  holds: number;
   active?: InteractionActiveTurn;
   recovery?: Promise<void>;
   commandTail: Promise<void>;
@@ -259,6 +267,7 @@ export function createTurnInteractionController(
     const created: SessionInteractionState = {
       phase: "idle",
       queuePaused: true,
+      holds: 0,
       commandTail: Promise.resolve(),
       steerDeliveries: new Set(),
       steerDeliveryTail: Promise.resolve(),
@@ -270,6 +279,8 @@ export function createTurnInteractionController(
     sessions.set(sessionId, created);
     return created;
   };
+  /** Nothing in the queue starts while a person paused it or an operation holds it. */
+  const waits = (state: SessionInteractionState): boolean => state.queuePaused || state.holds > 0;
   const notify = (event: TurnInteractionEvent): void => {
     try {
       options.onEvent?.(event);
@@ -310,7 +321,7 @@ export function createTurnInteractionController(
       createConditionalObject({
         sessionId,
         phase: state.phase,
-        queuePaused: state.queuePaused,
+        queuePaused: waits(state),
       } as const)
         .addOptional(state.active ? { active: Object.freeze({ ...state.active }) } : undefined)
         .add({
@@ -502,7 +513,7 @@ export function createTurnInteractionController(
     state: SessionInteractionState,
     thinkingLevel?: AgentThinkingLevel,
   ): Promise<void> => {
-    while (!closed && !state.queuePaused) {
+    while (!closed && !waits(state)) {
       state.wakeRequested = false;
       const turnId = options.createTurnId();
       const cancellationGenerationAtClaim = state.cancellationGeneration;
@@ -515,7 +526,7 @@ export function createTurnInteractionController(
         // User intents always go first; pending collaboration reminders wake an otherwise idle session.
         const collaboration = await options.collaboration?.claim(sessionId, turnId);
         if (!collaboration) return;
-        if (closed || state.queuePaused || state.cancellationGeneration !== cancellationGenerationAtClaim) {
+        if (closed || waits(state) || state.cancellationGeneration !== cancellationGenerationAtClaim) {
           await collaboration.release();
           if (!closed) await notifyState(sessionId, state);
           return;
@@ -523,7 +534,7 @@ export function createTurnInteractionController(
         await runCollaborationTurn(sessionId, state, turnId, collaboration, thinkingLevel);
         continue;
       }
-      if (closed || state.queuePaused || state.cancellationGeneration !== cancellationGenerationAtClaim) {
+      if (closed || waits(state) || state.cancellationGeneration !== cancellationGenerationAtClaim) {
         const released = await options.intents.releaseUnconsumedDispatch({
           sessionId,
           intentId: claimed.intentId,
@@ -636,13 +647,14 @@ export function createTurnInteractionController(
   ): void => {
     if (closed || state.queuePaused) return;
     if (thinkingLevel) state.thinkingLevel = thinkingLevel;
+    if (waits(state)) return;
     if (state.drain || state.cancelScheduled) {
       state.wakeRequested = true;
       return;
     }
     state.cancelScheduled = schedule(() => {
       delete state.cancelScheduled;
-      if (closed || state.queuePaused) return;
+      if (closed || waits(state)) return;
       const running = drain(sessionId, state, thinkingLevel).catch(async (cause: unknown) => {
         state.queuePaused = true;
         const active = state.active;
@@ -802,7 +814,6 @@ export function createTurnInteractionController(
         return Object.freeze({ result: Object.freeze({ effect: "resumed" as const, snapshot: current }) });
       }
       if (command.type === "pause-queue") {
-        const queueWasHeld = state.queuePaused && (await snapshot(sessionId, state)).pending.length > 0;
         state.preparation?.abort();
         state.queuePaused = true;
         state.cancelScheduled?.();
@@ -811,7 +822,7 @@ export function createTurnInteractionController(
         notify({ type: "state", snapshot: current });
         // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
         return Object.freeze({
-          result: Object.freeze({ effect: "idle" as const, snapshot: current, queueWasHeld }),
+          result: Object.freeze({ effect: "idle" as const, snapshot: current }),
         });
       }
       if (command.type === "restore-newest") {
@@ -1155,10 +1166,33 @@ export function createTurnInteractionController(
     })();
     return closePromise;
   };
+  const hold: TurnInteractionController["hold"] = async (sessionId) => {
+    const state = stateFor(sessionId);
+    state.holds += 1;
+    let released = false;
+    const release = (): void => {
+      if (released) return;
+      released = true;
+      state.holds -= 1;
+      if (closed) return;
+      void notifyState(sessionId, state).catch(() => undefined);
+      scheduleDrain(sessionId, state, state.thinkingLevel);
+    };
+    try {
+      return await serialize(state, async () => {
+        await ensureRecovered(sessionId, state);
+        const { pending } = await snapshot(sessionId, state);
+        return Object.freeze({ alreadyPaused: state.queuePaused && pending.length > 0, release });
+      });
+    } catch (error) {
+      release();
+      throw error;
+    }
+  };
   const wake = (sessionId: string): void => {
     if (closed) return;
     const state = stateFor(sessionId);
     scheduleDrain(sessionId, state, state.thinkingLevel);
   };
-  return Object.freeze({ inspect, dispatch, wake, close });
+  return Object.freeze({ inspect, dispatch, hold, wake, close });
 }

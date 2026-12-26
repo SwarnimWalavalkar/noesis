@@ -46,6 +46,7 @@ export interface CreateMcpManagerOverlayOptions {
     NoesisClientPort,
     "listMcpServers" | "inspectMcpServer" | "mutateMcp" | "signIn" | "cancelSignIn"
   >;
+  readonly sessionId: string;
   /** Opens the sign-in page. Without it, or when it fails, the overlay shows the address instead. */
   readonly openUrl?: (url: string) => Promise<void>;
   readonly colorEnabled: boolean;
@@ -56,7 +57,7 @@ export interface CreateMcpManagerOverlayOptions {
   readonly mutationDisposeGraceMs?: number;
 }
 export function createMcpManagerOverlay(options: CreateMcpManagerOverlayOptions): McpManagerOverlay {
-  const { runtime } = options;
+  const { runtime, sessionId } = options;
   let disposed = false;
   let generation = 0;
   let servers: readonly McpServerSummary[] = Object.freeze([]);
@@ -92,7 +93,7 @@ export function createMcpManagerOverlay(options: CreateMcpManagerOverlayOptions)
     busy = "Refreshing MCP servers…";
     render();
     try {
-      const next = await runtime.listMcpServers();
+      const next = await runtime.listMcpServers(sessionId);
       if (disposed || generation !== request) return;
       servers = Object.freeze([...next]);
       busy = "";
@@ -107,7 +108,7 @@ export function createMcpManagerOverlay(options: CreateMcpManagerOverlayOptions)
     busy = `Inspecting ${safeMcpScalar(summary.name)}…`;
     render();
     try {
-      const detail = await runtime.inspectMcpServer(summary.scope, summary.name);
+      const detail = await runtime.inspectMcpServer(sessionId, summary.scope, summary.name);
       if (disposed || generation !== request) return;
       busy = "";
       if (!detail) {
@@ -141,12 +142,12 @@ export function createMcpManagerOverlay(options: CreateMcpManagerOverlayOptions)
         const message = await operation();
         if (disposed || generation !== request) return;
         notice = message;
-        const nextServers = await runtime.listMcpServers();
+        const nextServers = await runtime.listMcpServers(sessionId);
         if (disposed || generation !== request) return;
         servers = Object.freeze([...nextServers]);
         busy = "";
         if (target) {
-          const detail = await runtime.inspectMcpServer(target.scope, target.name);
+          const detail = await runtime.inspectMcpServer(sessionId, target.scope, target.name);
           if (disposed || generation !== request) return;
           if (detail) moveTo({ kind: "server", detail });
           else moveTo({ kind: "list" });
@@ -168,7 +169,7 @@ export function createMcpManagerOverlay(options: CreateMcpManagerOverlayOptions)
   ): Promise<void> =>
     await perform(
       intent.type.replaceAll("-", " "),
-      async () => (await runtime.mutateMcp(intent)).message,
+      async () => (await runtime.mutateMcp(sessionId, intent)).message,
       target,
     );
   const authenticate = async (target: Pick<McpServerSummary, "scope" | "name">): Promise<void> => {
@@ -180,7 +181,7 @@ export function createMcpManagerOverlay(options: CreateMcpManagerOverlayOptions)
       "authenticate",
       async () => {
         let page = "";
-        stop = runtime.signIn({ kind: "mcp", scope, name }, (frame) => {
+        stop = runtime.signIn({ kind: "mcp", sessionId, scope, name }, (frame) => {
           if (frame.type === "started") signInId = frame.signInId;
           else if (frame.type === "notice") {
             if (frame.notice.type !== "auth_url") return;

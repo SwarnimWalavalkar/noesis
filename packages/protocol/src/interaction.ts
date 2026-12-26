@@ -131,5 +131,13 @@ export interface InteractionDispatchResult {
   readonly intentId?: string;
   readonly restoredText?: string;
   readonly restoredAttachments?: readonly ComposerAttachment[];
-  readonly queueWasHeld?: boolean;
 }
+
+export type QueueHoldFrame =
+  /**
+   * From here on no queued message starts a turn. `alreadyPaused` says the queue was paused with
+   * messages in it before, so whoever paused it decides when it goes on.
+   */
+  | { readonly type: "held"; readonly alreadyPaused: boolean }
+  /** The hold was refused or its connection was lost. Last frame. */
+  | { readonly type: "released"; readonly reason: string };

@@ -4,7 +4,9 @@ import {
   type InteractionSnapshot,
   type NoesisClientPort,
   type SessionView,
+  type TrailState,
   type TurnInteractionEvent,
+  hasErrorCode,
 } from "@noesis/protocol";
 import { lastContentEntryIndex, tuiUserInputAction } from "./timeline-adapter.ts";
 import { errorMessage, keepsFailing, retryWhile } from "./retry.ts";
@@ -70,7 +72,7 @@ export async function startNoesisTui(
   waitForClosingFeedback: () => Promise<void> = () =>
     new Promise((resolve) => setTimeout(resolve, TUI_TIMINGS.closingFeedbackMs)),
 ): Promise<void> {
-  const session = await resolveTuiSessionRequest(runtime, options.session);
+  const session = await resolveTuiSessionRequest(runtime, options.session, options.directory);
   const tui = new TuiMainScreen(terminal);
   tui.setClearOnShrink(false);
   const root = new Container();
@@ -164,6 +166,7 @@ export async function startNoesisTui(
     colorEnabled,
     height: () => terminal.rows,
     currentTrailId: () => view.state.trailId,
+    directory: options.directory,
     openUrl: options.openUrl,
   });
   const interactions = createTuiInteractionOrchestration(
@@ -183,7 +186,6 @@ export async function startNoesisTui(
   const inputLabelView = createInputLabelView(view, () => terminal.rows);
   const helpView = createHelpView(view, () => terminal.rows);
   let phase: "picker" | "main" | "stopped" = session.mode === "pick" ? "picker" : "main";
-  enrichEditorSkills(editor, runtime.listSkills, () => phase !== "stopped");
   let exclusiveCommands: ExclusiveCommandBarrier | undefined;
   let turnGeneration = 0,
     inspectorGeneration = 0;
@@ -219,6 +221,8 @@ export async function startNoesisTui(
   };
   /** The session whose events are arriving. A selected session has none until it has been read. */
   let followedSessionId: string | undefined;
+  /** The session whose project's agents and skills are shown. */
+  let enteredSessionId: string | undefined;
   let terminalStopped = false;
   let shutdownPromise: Promise<void> | undefined;
   const stopWorkingAnimation = startWorkingAnimation(
@@ -238,6 +242,18 @@ export async function startNoesisTui(
     resolveShutdown = resolve;
     rejectShutdown = reject;
   });
+  const discardEmptySession = async (trailId: string): Promise<void> => {
+    const discarded = runtime.discardTrailIfEmpty(trailId);
+    if (!options.attached) {
+      await discarded;
+      return;
+    }
+    // A server that is away or slow must not hold up a quit. It discards the session when it stops.
+    await Promise.race([
+      discarded.catch(() => undefined),
+      new Promise<void>((resolve) => setTimeout(resolve, TUI_TIMINGS.detachGraceMs)),
+    ]);
+  };
   const shutdown = (): Promise<void> => {
     if (shutdownPromise) return shutdownPromise;
     const visibleTurnId = view.state.interaction.active?.turnId;
@@ -299,10 +315,9 @@ export async function startNoesisTui(
           if (settlement.status === "rejected") shutdownFailures.push(settlement.error);
           if (settlement.status === "timed-out") void abortAndSettle;
         }
-        if (exclusiveCommand) {
-          await attemptCleanup(() => exclusiveCommand);
-        }
-        if (shutdownFailures.length === 0 && trailId) await runtime.discardTrailIfEmpty(trailId);
+        // An attached server finishes the command by itself and goes on with the queue after it.
+        if (exclusiveCommand && !options.attached) await attemptCleanup(() => exclusiveCommand);
+        if (shutdownFailures.length === 0 && trailId) await discardEmptySession(trailId);
       } catch (error) {
         shutdownFailures.push(error);
       } finally {
@@ -521,6 +536,15 @@ export async function startNoesisTui(
     view.dispatch({ type: "transcript-hydrated", trailId: sessionId, transcript: session.transcript });
     applyInteractionSnapshot(session.interaction);
     followedSessionId = sessionId;
+    if (enteredSessionId !== sessionId) {
+      enteredSessionId = sessionId;
+      subAgents.follow(sessionId);
+      enrichEditorSkills(
+        editor,
+        async () => await runtime.listSkills(sessionId),
+        () => phase !== "stopped" && view.state.trailId === sessionId,
+      );
+    }
     stopFollowing = runtime.followSession(
       sessionId,
       (frame) => {
@@ -530,14 +554,50 @@ export async function startNoesisTui(
         }
         followedSessionId = undefined;
         if (phase !== "main" || view.state.trailId !== sessionId) return;
-        if (frame.type === "ended")
-          notify(frame.reason === "deleted" ? "This session was deleted." : "Noesis stopped.");
-        // A server that stopped may start again, and the session is then still there.
-        if (frame.type === "reset" || (frame.reason === "closed" && options.attached))
-          void attachSession(sessionId);
+        if (frame.type === "ended" && frame.reason === "deleted") {
+          void replaceSession(sessionId);
+          return;
+        }
+        if (frame.type === "ended") notify("Noesis stopped.");
+        // A server that stopped may start again.
+        if (frame.type === "reset" || options.attached) void attachSession(sessionId);
       },
       session.sequence,
     );
+  };
+  const startSession = async (): Promise<TrailState> =>
+    await runtime.startTrail(
+      createConditionalObject({
+        title: "Noesis session",
+        provider: requestedProvider,
+        model: options.model ?? runtime.handshake.agentDefaults.model,
+        thinkingLevel: requestedReasoning,
+      })
+        .addOptional(options.directory ? { directory: options.directory } : undefined)
+        .finish(),
+    );
+  /**
+   * Opens a new session in place of one that no longer exists: another client deleted it, or it was
+   * still empty when the server stopped. The draft in the composer stays.
+   */
+  const replaceSession = async (goneSessionId: string): Promise<void> => {
+    const isWanted = (): boolean => phase === "main" && view.state.trailId === goneSessionId;
+    try {
+      const trail = await retryWhile(isWanted, startSession, (cause, failures) => {
+        if (keepsFailing(failures)) notify(`Can't start a new session. ${errorMessage(cause)}`);
+      });
+      if (!trail) return;
+      if (!isWanted()) {
+        await runtime.discardTrailIfEmpty(trail.trailId);
+        return;
+      }
+      inspectorGeneration += 1;
+      view.dispatch({ type: "trail-selected", trail });
+      await attachSession(trail.trailId);
+      notify("The last session no longer exists, so this is a new one.");
+    } catch (cause) {
+      reportFailure(cause);
+    }
   };
   /**
    * Follows the selected session in place of the last one. Resolves after the first try: a read that
@@ -558,7 +618,10 @@ export async function startNoesisTui(
         if (session && phase === "main" && view.state.trailId === sessionId && !followedSessionId)
           showSession(session);
       })
-      .catch(reportFailure)
+      .catch(async (cause: unknown) => {
+        if (hasErrorCode(cause, "not-found")) await replaceSession(sessionId);
+        else reportFailure(cause);
+      })
       .finally(firstTry.resolve);
     await firstTry.promise;
   };
@@ -597,6 +660,7 @@ export async function startNoesisTui(
     currentSessionId: () => view.state.trailId,
     canDeliver: () => phase === "main",
     interact: interactWithSession,
+    holdQueue: runtime.holdQueue,
     onPromptFailure: reportFailure,
     discardSessionIfEmpty: runtime.discardTrailIfEmpty,
   });
@@ -792,7 +856,7 @@ export async function startNoesisTui(
             requestRender: () => {
               if (isCurrentSubmission()) tui.requestRender();
             },
-            openMcpManager: mcp.openManager,
+            openMcpManager: () => mcp.openManager(submittedTrailId),
             openContextInspector: () => contextInspector.open(submittedTrailId),
             openLearningAudit: (activeOnly?: boolean) => learning.open(submittedTrailId, activeOnly),
             selectRoute: selection.selectRoute,
@@ -871,14 +935,7 @@ export async function startNoesisTui(
       }
     } else {
       const trail =
-        session.mode === "resume"
-          ? await resumableTrail(runtime, session.trailId)
-          : await runtime.startTrail({
-              title: "Noesis session",
-              provider: requestedProvider,
-              model: options.model ?? runtime.handshake.agentDefaults.model,
-              thinkingLevel: requestedReasoning,
-            });
+        session.mode === "resume" ? await resumableTrail(runtime, session.trailId) : await startSession();
       mountMain(await runtime.readSession(trail.trailId));
       tui.start();
     }

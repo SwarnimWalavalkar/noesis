@@ -47,6 +47,8 @@ export type RuntimeTranscriptEntry =
 export interface TrailState {
   readonly trailId: string;
   readonly parentTrailId?: string;
+  /** The directory the session works in. Without one it works in the home's own workspace. */
+  readonly projectRoot?: string;
   readonly title: string;
   readonly status: TrailStatus;
   readonly provider: string;
@@ -64,6 +66,7 @@ export interface TrailState {
 export interface TrailSummary {
   readonly trailId: string;
   readonly parentTrailId?: string;
+  readonly projectRoot?: string;
   readonly title: string;
   readonly status: TrailStatus;
   readonly provider: string;
@@ -87,11 +90,23 @@ export function compareTrailRecency(left: TrailRecency, right: TrailRecency): nu
   return right.updatedAt.localeCompare(left.updatedAt) || left.trailId.localeCompare(right.trailId);
 }
 
+export interface ListTrailsInput {
+  /** Only the sessions of the project in this directory on the runtime's machine. */
+  readonly directory?: string;
+  /** At most this many, up to SESSION_PICKER_LIMIT. */
+  readonly limit?: number;
+}
+
 /** Maximum number of recent sessions returned for interactive selection. */
 export const SESSION_PICKER_LIMIT = 100;
 
 export interface StartTrailInput {
   readonly title: string;
+  /**
+   * The project to work in: an absolute directory on the runtime's machine. The session keeps it for
+   * good. Without one it works in the home's own workspace.
+   */
+  readonly directory?: string;
   readonly provider?: string;
   readonly model?: string;
   readonly thinkingLevel?: AgentThinkingLevel;

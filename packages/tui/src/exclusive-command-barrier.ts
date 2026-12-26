@@ -1,3 +1,4 @@
+import type { NoesisClientPort } from "@noesis/protocol";
 import { routeSubmission } from "./submission-routing.ts";
 
 export type ExclusiveCommandScope = "current-session" | "resulting-session";
@@ -9,12 +10,10 @@ type BarrierInteractionCommand =
       readonly sourceSessionId: string;
       readonly intentIds: readonly string[];
     }
-  | { readonly type: "pause-queue" }
   | { readonly type: "resume-queue" };
 
 interface BarrierInteractionResult {
   readonly intentId?: string;
-  readonly queueWasHeld?: boolean;
 }
 
 interface ActiveExclusiveCommand {
@@ -23,6 +22,8 @@ interface ActiveExclusiveCommand {
   readonly queuedIntentIds: string[];
   reroutedIntentCount: number;
   destinationSessionId?: string;
+  /** Ends each queue hold this command took. */
+  readonly releases: (() => void)[];
   promptTail: Promise<void>;
   work: Promise<void>;
 }
@@ -43,8 +44,10 @@ type ExclusiveCommandStart = Parameters<ExclusiveCommandBarrier["start"]>[0];
 
 /**
  * Serializes session-changing commands while routing accepted prompts through the durable turn
- * queue. A resulting-session command first records prompts in its paused source queue, then
+ * queue. A resulting-session command first records prompts in its held source queue, then
  * atomically reroutes those exact intents after the destination session exists.
+ *
+ * The runtime ends a hold when its client goes away, so a queue never stays held by a TUI that quit.
  */
 export function createExclusiveCommandBarrier(options: {
   readonly currentSessionId: () => string | undefined;
@@ -53,10 +56,16 @@ export function createExclusiveCommandBarrier(options: {
     sessionId: string,
     command: BarrierInteractionCommand,
   ) => Promise<BarrierInteractionResult>;
+  readonly holdQueue: NoesisClientPort["holdQueue"];
   readonly onPromptFailure: (cause: unknown) => void;
   readonly discardSessionIfEmpty?: (sessionId: string) => Promise<boolean>;
 }): ExclusiveCommandBarrier {
   let active: ActiveExclusiveCommand | undefined;
+
+  /** A TUI that is closing keeps its holds, so no queued message starts in a runtime about to stop. */
+  const releaseQueues = (state: ActiveExclusiveCommand): void => {
+    if (options.canDeliver()) for (const release of state.releases.splice(0)) release();
+  };
 
   const reportPromptFailure = (cause: unknown): void => {
     try {
@@ -64,6 +73,25 @@ export function createExclusiveCommandBarrier(options: {
     } catch {
       // Presentation failures never own later prompt delivery.
     }
+  };
+
+  /**
+   * Holds a queue until the command ends. A queue the person had not paused is told to go on now,
+   * which it does once the hold ends, however that happens.
+   */
+  const holdQueue = async (
+    state: ActiveExclusiveCommand,
+    sessionId: string,
+    keepPaused: boolean,
+  ): Promise<void> => {
+    const alreadyPaused = await new Promise<boolean>((resolve, reject) => {
+      const release = options.holdQueue(sessionId, (frame) => {
+        if (frame.type === "held") resolve(frame.alreadyPaused);
+        else reject(new Error(frame.reason));
+      });
+      state.releases.push(release);
+    });
+    if (!(keepPaused && alreadyPaused)) await options.interact(sessionId, { type: "resume-queue" });
   };
 
   const enqueueOnSource = (state: ActiveExclusiveCommand, text: string): void => {
@@ -107,16 +135,15 @@ export function createExclusiveCommandBarrier(options: {
         scope: request.scope,
         queuedIntentIds: [],
         reroutedIntentCount: 0,
+        releases: [],
         promptTail: Promise.resolve(),
         work: Promise.resolve(),
       };
       active = state;
       state.work = (async () => {
         let commandFailure: unknown;
-        let sourceQueueWasHeld = false;
         try {
-          const paused = await options.interact(request.sourceSessionId, { type: "pause-queue" });
-          sourceQueueWasHeld = paused.queueWasHeld === true;
+          await holdQueue(state, request.sourceSessionId, true);
           try {
             await request.execute();
           } catch (error) {
@@ -130,18 +157,14 @@ export function createExclusiveCommandBarrier(options: {
             break;
           }
 
-          const releases: Promise<BarrierInteractionResult>[] = [];
-          if (!sourceQueueWasHeld && options.canDeliver())
-            releases.push(options.interact(request.sourceSessionId, { type: "resume-queue" }));
-          if (state.destinationSessionId && options.canDeliver())
-            releases.push(options.interact(state.destinationSessionId, { type: "resume-queue" }));
           if (active === state) active = undefined;
-          await Promise.all(releases);
+          releaseQueues(state);
           if (state.destinationSessionId) await options.discardSessionIfEmpty?.(state.sourceSessionId);
         } catch (error) {
           if (commandFailure === undefined) commandFailure = error;
         } finally {
           if (active === state) active = undefined;
+          releaseQueues(state);
         }
         if (commandFailure !== undefined) throw commandFailure;
       })();
@@ -162,7 +185,7 @@ export function createExclusiveCommandBarrier(options: {
         state.destinationSessionId === sessionId
       )
         return;
-      await options.interact(sessionId, { type: "pause-queue" });
+      await holdQueue(state, sessionId, false);
       while (true) {
         const tail = state.promptTail;
         await tail;

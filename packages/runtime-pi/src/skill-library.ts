@@ -46,6 +46,8 @@ export interface PiSkillLibrary {
   ) => Promise<PiSkillSnapshot>;
   readonly claimPinnedSnapshot: (key: string) => PiSkillSnapshot | undefined;
   readonly discardPinnedSnapshot: (key: string) => void;
+  /** Loads workspace-selected skills from now on. Snapshots already taken stay as they are. */
+  readonly trustWorkspace: () => void;
   readonly install: (source: string, scope: "personal" | "workspace") => Promise<void>;
   readonly remove: (source: string, scope: "personal" | "workspace") => Promise<boolean>;
   readonly update: (source: string | undefined, scope: "personal" | "workspace") => Promise<void>;
@@ -84,7 +86,7 @@ export function createPiSkillLibrary(input: {
   readonly readSkillFile?: (path: string) => Promise<string>;
   readonly builtInSkills?: readonly PiBuiltInSkill[];
 }): PiSkillLibrary {
-  const workspaceTrusted = input.workspaceTrusted ?? false;
+  let workspaceTrusted = input.workspaceTrusted ?? false;
   const settings = SettingsManager.create(input.cwd, input.agentDirectory, {
     projectTrusted: workspaceTrusted,
   });
@@ -324,6 +326,10 @@ export function createPiSkillLibrary(input: {
       const captured = pinned.get(key);
       pinned.delete(key);
       return captured;
+    },
+    trustWorkspace: () => {
+      workspaceTrusted = true;
+      settings.setProjectTrusted(true);
     },
     discardPinnedSnapshot: (key: string) => {
       pinned.delete(key);

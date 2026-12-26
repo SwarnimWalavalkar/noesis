@@ -1,6 +1,7 @@
 import {
   PROTOCOL_VERSION,
   SESSION_PICKER_LIMIT,
+  clientPortError,
   compareTrailRecency,
   type InteractionCommand,
   type InteractionDispatchResult,
@@ -31,6 +32,7 @@ export interface TestNoesisRuntime extends NoesisRuntime {
 interface TestInteractionState {
   phase: InteractionSnapshot["phase"];
   queuePaused: boolean;
+  holds: number;
   active?: {
     readonly intentId: string;
     readonly turnId: string;
@@ -61,7 +63,7 @@ export function createInMemoryTestRuntime(
   const timestamp = (): string => new Date(Date.now() + sequence).toISOString();
   const getStored = (trailId: string): StoredTrail => {
     const trail = trails.get(trailId);
-    if (!trail) throw new Error(`Trail not found: ${trailId}`);
+    if (!trail) throw clientPortError(`Trail not found: ${trailId}`, "not-found");
     return trail;
   };
   const replaceState = (stored: StoredTrail, state: TrailState): TrailState => {
@@ -295,6 +297,7 @@ export function createInMemoryTestRuntime(
         .finish(),
     );
   };
+  const waits = (state: TestInteractionState): boolean => state.queuePaused || state.holds > 0;
   const interactionState = (trailId: string): TestInteractionState => {
     const existing = interactions.get(trailId);
     if (existing) return existing;
@@ -302,6 +305,7 @@ export function createInMemoryTestRuntime(
     const created: TestInteractionState = {
       phase: "idle",
       queuePaused: true,
+      holds: 0,
       pending: [],
     };
     interactions.set(trailId, created);
@@ -313,7 +317,7 @@ export function createInMemoryTestRuntime(
       createConditionalObject({
         sessionId: trailId,
         phase: state.phase,
-        queuePaused: state.queuePaused,
+        queuePaused: waits(state),
       } as const)
         .addOptional(state.active ? { active: Object.freeze({ ...state.active }) } : undefined)
         .add({
@@ -407,9 +411,9 @@ export function createInMemoryTestRuntime(
     return durableEvent;
   };
   const scheduleInteractionDrain = (trailId: string, state: TestInteractionState): void => {
-    if (state.drain || state.queuePaused || state.pending.length === 0) return;
+    if (state.drain || waits(state) || state.pending.length === 0) return;
     const drain = new Promise<void>((resolve) => setTimeout(resolve, 0)).then(async () => {
-      while (!state.queuePaused) {
+      while (!waits(state)) {
         const intent = state.pending.shift();
         if (!intent) break;
         interactionSequence += 1;
@@ -481,7 +485,7 @@ export function createInMemoryTestRuntime(
     state.drain = drain;
     void drain.finally(() => {
       delete state.drain;
-      if (!state.queuePaused && state.pending.length > 0) scheduleInteractionDrain(trailId, state);
+      if (!waits(state) && state.pending.length > 0) scheduleInteractionDrain(trailId, state);
     });
   };
   const inspectInteraction: NoesisRuntime["inspectInteraction"] = async (trailId) =>
@@ -494,7 +498,6 @@ export function createInMemoryTestRuntime(
     let effect: InteractionDispatchResult["effect"] = "idle";
     let restoredText: string | undefined;
     let intentId: string | undefined;
-    let queueWasHeld: boolean | undefined;
     if (command.type === "submit" || command.type === "enqueue") {
       interactionSequence += 1;
       intentId = `${trailId}:intent:${String(interactionSequence)}`;
@@ -571,7 +574,6 @@ export function createInMemoryTestRuntime(
       emitInteractionState(trailId, state);
       scheduleInteractionDrain(trailId, state);
     } else if (command.type === "pause-queue") {
-      queueWasHeld = state.queuePaused && state.pending.length > 0;
       state.queuePaused = true;
       emitInteractionState(trailId, state);
     } else if (command.type === "interrupt") {
@@ -592,9 +594,21 @@ export function createInMemoryTestRuntime(
       } as const)
         .addOptional(!(restoredText === undefined) ? { restoredText } : undefined)
         .addOptional(!(intentId === undefined) ? { intentId } : undefined)
-        .addOptional(!(queueWasHeld === undefined) ? { queueWasHeld } : undefined)
         .finish(),
     );
+  };
+  const holdQueue: NoesisRuntime["holdQueue"] = (trailId, listener) => {
+    const state = interactionState(trailId);
+    state.holds += 1;
+    listener({ type: "held", alreadyPaused: state.queuePaused && state.pending.length > 0 });
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      state.holds -= 1;
+      emitInteractionState(trailId, state);
+      scheduleInteractionDrain(trailId, state);
+    };
   };
   const signIns = createSignIns({
     ask: async () => ({ action: "cancel" }),
@@ -606,7 +620,7 @@ export function createInMemoryTestRuntime(
     handshake: Object.freeze({
       protocolVersion: PROTOCOL_VERSION,
       home: "/test/noesis-home",
-      projectRoot: "/test/project",
+      instanceId: "instance_test",
       agentName: agent.name,
       agentDefaults: Object.freeze({
         provider: "test-provider",
@@ -614,12 +628,14 @@ export function createInMemoryTestRuntime(
         thinkingLevel: "off",
       }),
     }),
+    trustProject: async () => undefined,
     startTrail,
     listTrails,
     listTrailSummaries,
     getTrail: async (trailId: string) => getTrail(trailId),
     getTranscript,
     interact,
+    holdQueue,
     inspectInteraction,
     readSession: async (trailId: string) =>
       await events.read(trailId, async () => ({
@@ -645,7 +661,7 @@ export function createInMemoryTestRuntime(
       throw new Error("No context has been prepared for this session.");
     },
     readSubAgents: async () => Object.freeze({ sequence: 0, agents: Object.freeze([]) }),
-    inspectSubAgent: async (agentId: string) => {
+    inspectSubAgent: async (_sessionId: string, agentId: string) => {
       throw new Error(`Subagent not found: ${agentId}`);
     },
     getSubAgentTranscript: async () => Object.freeze([]),

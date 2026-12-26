@@ -107,7 +107,7 @@ const mcpMutation = z.discriminatedUnion("type", [
 ]);
 const signInTarget = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("provider"), providerId: id, requestId: id.exactOptional() }),
-  z.strictObject({ kind: z.literal("mcp"), ...mcpServer }),
+  z.strictObject({ kind: z.literal("mcp"), sessionId: id, ...mcpServer }),
 ]);
 
 const binding = { capabilityId: id, expectedBindingRevision: z.number().int() };
@@ -118,11 +118,11 @@ const capabilityIntent = z.union([
     ...binding,
     mode: z.enum(["relevant", "always"]),
   }),
-  z.strictObject({ type: z.literal("set-scope"), ...binding, scope: z.enum(["global", "project"]) }),
+  z.strictObject({ type: z.literal("set-scope"), ...binding, scope: z.literal("global") }),
   z.strictObject({
     type: z.literal("set-scope"),
     ...binding,
-    scope: z.literal("session"),
+    scope: z.enum(["session", "project"]),
     sessionId: id,
   }),
   z.strictObject({
@@ -142,18 +142,30 @@ const capabilityIntent = z.union([
 /** Every member of the port besides the handshake, with a check of the arguments it is sent. */
 export function createServerRoutes(port: NoesisClientPort) {
   return {
+    trustProject: request(port.trustProject, oneId),
     startTrail: request(
       port.startTrail,
       z.tuple([
         z.strictObject({
           title: z.string(),
+          directory: id.exactOptional(),
           provider: z.string().exactOptional(),
           model: z.string().exactOptional(),
           thinkingLevel: thinkingLevel.exactOptional(),
         }),
       ]),
     ),
-    listTrailSummaries: request(port.listTrailSummaries, none),
+    listTrailSummaries: request(
+      port.listTrailSummaries,
+      z.tuple([
+        z
+          .strictObject({
+            directory: id.exactOptional(),
+            limit: z.number().int().positive().exactOptional(),
+          })
+          .optional(),
+      ]),
+    ),
     getTrail: request(port.getTrail, oneId),
     getTranscript: request(port.getTranscript, oneId),
     resumeTrail: request(port.resumeTrail, oneId),
@@ -171,6 +183,7 @@ export function createServerRoutes(port: NoesisClientPort) {
         z.strictObject({ thinkingLevel: thinkingLevel.exactOptional() }).optional(),
       ]),
     ),
+    holdQueue: stream((send, sessionId) => port.holdQueue(sessionId, send), oneId),
     inspectInteraction: request(port.inspectInteraction, oneId),
     readSession: request(port.readSession, oneId),
     followSession: stream(
@@ -180,14 +193,17 @@ export function createServerRoutes(port: NoesisClientPort) {
     listRequests: request(port.listRequests, none),
     followRequests: stream(port.followRequests, z.tuple([id.optional()])),
     answerRequest: request(port.answerRequest, z.tuple([id, requestAnswer, id.optional()])),
-    readSubAgents: request(port.readSubAgents, none),
-    inspectSubAgent: request(port.inspectSubAgent, z.tuple([id, id.optional()])),
-    getSubAgentTranscript: request(port.getSubAgentTranscript, z.tuple([id, id.optional()])),
-    followSubAgents: stream(port.followSubAgents, z.tuple([sequence.optional()])),
-    listSkills: request(port.listSkills, none),
-    inspectSkill: request(port.inspectSkill, oneId),
-    listPrograms: request(port.listPrograms, none),
-    inspectProgram: request(port.inspectProgram, z.tuple([z.enum(["script", "workflow"]), id])),
+    readSubAgents: request(port.readSubAgents, oneId),
+    inspectSubAgent: request(port.inspectSubAgent, z.tuple([id, id, id.optional()])),
+    getSubAgentTranscript: request(port.getSubAgentTranscript, z.tuple([id, id, id.optional()])),
+    followSubAgents: stream(
+      (send, sessionId, after?: number) => port.followSubAgents(sessionId, send, after),
+      z.tuple([id, sequence.optional()]),
+    ),
+    listSkills: request(port.listSkills, oneId),
+    inspectSkill: request(port.inspectSkill, z.tuple([id, id])),
+    listPrograms: request(port.listPrograms, oneId),
+    inspectProgram: request(port.inspectProgram, z.tuple([id, z.enum(["script", "workflow"]), id])),
     listExecutions: request(port.listExecutions, oneId),
     inspectExecution: request(port.inspectExecution, z.tuple([id, id])),
     listModelRoutes: request(port.listModelRoutes, none),
@@ -201,8 +217,8 @@ export function createServerRoutes(port: NoesisClientPort) {
     inspectLearningAudit: request(port.inspectLearningAudit, oneId),
     manageCapability: request(port.manageCapability, z.tuple([capabilityIntent])),
     waitForLearningActivity: request(port.waitForLearningActivity, z.tuple([id, id])),
-    listMcpServers: request(port.listMcpServers, none),
-    inspectMcpServer: request(port.inspectMcpServer, z.tuple([mcpScope, id])),
-    mutateMcp: request(port.mutateMcp, z.tuple([mcpMutation])),
+    listMcpServers: request(port.listMcpServers, oneId),
+    inspectMcpServer: request(port.inspectMcpServer, z.tuple([id, mcpScope, id])),
+    mutateMcp: request(port.mutateMcp, z.tuple([id, mcpMutation])),
   } satisfies Record<ClientPortRequest | ClientPortStream, ServerRoute>;
 }

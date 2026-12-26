@@ -1,10 +1,11 @@
 import type {
   FormField,
   McpRecentError,
+  McpMutationIntent,
+  McpMutationResult,
   McpServerConfig as ClientMcpServerConfig,
   McpServerDetail as ClientMcpServerDetail,
   McpServerSummary,
-  NoesisClientPort,
 } from "@noesis/protocol";
 import type { ClientRequestStore, SignInCallbacks } from "@noesis/runtime";
 import {
@@ -44,13 +45,21 @@ import {
   type JsonValue,
   toJsonValue,
 } from "@noesis/domain";
+/** The MCP servers one project has: the global ones and, when it is trusted, its own. */
 export interface ApplicationMcpIntegration {
   readonly host: McpHostManager;
   readonly start: () => Promise<void>;
   readonly close: () => Promise<void>;
-  readonly listMcpServers: NoesisClientPort["listMcpServers"];
-  readonly inspectMcpServer: NoesisClientPort["inspectMcpServer"];
-  readonly mutateMcp: NoesisClientPort["mutateMcp"];
+  /** Lets the project's own servers connect from now on. */
+  readonly trustWorkspace: () => Promise<void>;
+  /** Picks up a change another project made to a global server. */
+  readonly refreshGlobalServer: (name: string) => Promise<void>;
+  readonly listMcpServers: () => Promise<readonly McpServerSummary[]>;
+  readonly inspectMcpServer: (
+    scope: McpConfigScope,
+    name: string,
+  ) => Promise<ClientMcpServerDetail | undefined>;
+  readonly mutateMcp: (intent: McpMutationIntent) => Promise<McpMutationResult>;
   readonly readMcpConfiguration: (
     scope: McpConfigScope,
     name: string,
@@ -318,7 +327,11 @@ export function createApplicationMcpIntegration(input: {
   readonly sampling: PiMcpSamplingPort;
   readonly requests: ClientRequestStore;
   readonly workspaceTrusted: boolean;
+  /** A global server or its credentials changed here, which other projects also use. */
+  readonly onGlobalChange?: (name: string) => void;
+  readonly onClose?: () => void;
 }): ApplicationMcpIntegration {
+  let { workspaceTrusted } = input;
   const secretStore = createSecureMcpSecretCredentialStore(mcpSecretCredentialPath(input.home));
   /** Where the newest sign-in to each server sends the page its user has to see. */
   const signInPages = new Map<string, (url: string) => void>();
@@ -407,7 +420,7 @@ export function createApplicationMcpIntegration(input: {
     });
   };
   const hostPromise = configPromise.then((config) => {
-    const activeConfig = hostConfig(config, input.workspaceTrusted);
+    const activeConfig = hostConfig(config, workspaceTrusted);
     eventConfig = activeConfig;
     host = createMcpHostManager({
       home: input.home,
@@ -499,24 +512,27 @@ export function createApplicationMcpIntegration(input: {
   // rejection immediately while retaining the original promise for every later consumer.
   void hostPromise.catch(() => undefined);
   const currentHost = async (): Promise<McpHostManager> => await hostPromise;
-  const reload = async (): Promise<void> => {
+  const reload = async (only?: string): Promise<void> => {
     configPromise = loadMcpConfig(input);
     const config = await configPromise;
-    const activeConfig = hostConfig(config, input.workspaceTrusted);
+    const activeConfig = hostConfig(config, workspaceTrusted);
     eventConfig = activeConfig;
     for (const [key, history] of recentErrors) {
       const installed = config.installed.find((server) => scopedServerKey(server.scope, server.name) === key);
       if (!installed || history.identity !== serverIdentity(installed)) recentErrors.delete(key);
     }
-    await (await currentHost()).reload(activeConfig);
+    await (await currentHost()).reload(activeConfig, only);
+  };
+  const globalChanged = (scope: McpConfigScope, name: string): void => {
+    if (scope === "global") input.onGlobalChange?.(name);
   };
   const listMcpServers: ApplicationMcpIntegration["listMcpServers"] = async () => {
     const [config, manager] = await Promise.all([configPromise, currentHost()]);
     const live = new Map(manager.listServers().map((server) => [server.name, server]));
     return Object.freeze(
       config.installed.map((installed): McpServerSummary => {
-        const projectBlocked = installed.scope === "project" && !input.workspaceTrusted;
-        const shadowed = input.workspaceTrusted && installed.shadowed;
+        const projectBlocked = installed.scope === "project" && !workspaceTrusted;
+        const shadowed = workspaceTrusted && installed.shadowed;
         const summary = shadowed || projectBlocked ? undefined : live.get(installed.name);
         // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
         return Object.freeze(
@@ -555,8 +571,8 @@ export function createApplicationMcpIntegration(input: {
     const [config, manager] = await Promise.all([configPromise, currentHost()]);
     const installed = config.installed.find((entry) => entry.scope === scope && entry.name === name);
     if (!installed) return undefined;
-    const projectBlocked = installed.scope === "project" && !input.workspaceTrusted;
-    const shadowed = input.workspaceTrusted && installed.shadowed;
+    const projectBlocked = installed.scope === "project" && !workspaceTrusted;
+    const shadowed = workspaceTrusted && installed.shadowed;
     const live = projectBlocked || shadowed ? undefined : manager.inspectServer(name);
     const summary = (await listMcpServers()).find((entry) => entry.scope === scope && entry.name === name);
     if (!summary) return undefined;
@@ -656,9 +672,9 @@ export function createApplicationMcpIntegration(input: {
     return Object.freeze(detail);
   };
   const usableServer = async (scope: McpConfigScope, name: string) => {
-    if (scope === "project" && !input.workspaceTrusted)
+    if (scope === "project" && !workspaceTrusted)
       throw new Error("Project MCP servers require a trusted workspace");
-    const effective = hostConfig(await configPromise, input.workspaceTrusted).servers.get(name);
+    const effective = hostConfig(await configPromise, workspaceTrusted).servers.get(name);
     if (!effective || effective.scope !== scope)
       throw new Error(`MCP server ${scope}/${name} is shadowed or not installed`);
     return effective;
@@ -690,6 +706,7 @@ export function createApplicationMcpIntegration(input: {
         }
       },
     });
+    globalChanged(scope, name);
   };
   const signInMcp: ApplicationMcpIntegration["signInMcp"] = async (server, { signal, notify }) =>
     await signInWithOAuth(server, signal, (url) => notify({ type: "auth_url", url }));
@@ -727,6 +744,7 @@ export function createApplicationMcpIntegration(input: {
             return null;
           },
         });
+      if (intent.type === "logout") globalChanged(intent.scope, intent.name);
       return {
         message: `${intent.type === "logout" ? "Logged out of" : "Reconnected"} ${intent.name}.`,
       };
@@ -840,11 +858,12 @@ export function createApplicationMcpIntegration(input: {
       });
     } else throw new Error(`Unsupported MCP mutation ${intent.type}`);
     await reload();
+    globalChanged(intent.scope, intent.name);
     return { message: `${intent.type.replaceAll("-", " ")} ${"name" in intent ? intent.name : "MCP"}.` };
   };
   const configureMcp: ApplicationMcpIntegration["configureMcp"] = async (scope, name, value, signal) => {
     signal.throwIfAborted();
-    if (scope === "project" && !input.workspaceTrusted)
+    if (scope === "project" && !workspaceTrusted)
       throw new Error("Project MCP servers require a trusted workspace");
     const config = McpServerConfigSchema.parse(value);
     if (config.type === "remote") validatedRemoteUrl(config.url);
@@ -860,12 +879,13 @@ export function createApplicationMcpIntegration(input: {
       },
     });
     await reload();
+    globalChanged(scope, name);
   };
   const authenticateMcp: ApplicationMcpIntegration["authenticateMcp"] = async (scope, name, signal) => {
     signal.throwIfAborted();
-    if (scope === "project" && !input.workspaceTrusted)
+    if (scope === "project" && !workspaceTrusted)
       throw new Error("Project MCP servers require a trusted workspace");
-    const installed = hostConfig(await configPromise, input.workspaceTrusted).servers.get(name);
+    const installed = hostConfig(await configPromise, workspaceTrusted).servers.get(name);
     if (!installed || installed.scope !== scope || installed.config.enabled === false)
       throw new Error(`MCP server ${scope}/${name} is disabled, shadowed, or not installed`);
     const config = installed.config;
@@ -898,7 +918,7 @@ export function createApplicationMcpIntegration(input: {
         return { name, value };
       });
       // A concurrent edit must never redirect newly entered credentials to another server.
-      const current = hostConfig(await configPromise, input.workspaceTrusted).servers.get(name);
+      const current = hostConfig(await configPromise, workspaceTrusted).servers.get(name);
       if (
         !current ||
         serverIdentity({ ...current, shadowed: false }) !== serverIdentity({ ...installed, shadowed: false })
@@ -918,6 +938,7 @@ export function createApplicationMcpIntegration(input: {
           return null;
         },
       });
+      globalChanged(scope, name);
     }
     if (config.type === "remote" && config.oauth !== false) {
       // The page request is withdrawn when the sign-in ends, however it ends.
@@ -942,9 +963,15 @@ export function createApplicationMcpIntegration(input: {
     },
     start: async () => await (await currentHost()).start(),
     close: async () => {
-      input.requests.shutdown();
+      input.onClose?.();
       await (await currentHost()).close();
     },
+    trustWorkspace: async () => {
+      if (workspaceTrusted) return;
+      workspaceTrusted = true;
+      await reload();
+    },
+    refreshGlobalServer: async (name: string) => await reload(name),
     listMcpServers,
     inspectMcpServer,
     mutateMcp,

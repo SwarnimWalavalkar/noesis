@@ -165,7 +165,7 @@ describe("Noesis CLI grammar", { timeout: CLI_TEST_TIMEOUT_MS }, () => {
     expect(result.output).toContain("Pair with --model when changing providers");
     expect(result.output).toContain("Reasoning level (default: high)");
     expect(result.output).toContain("noesis --continue");
-    expect(result.output).toContain("single most recently active session");
+    expect(result.output).toContain("most recently active session of this directory");
     expect(result.output).toContain("full trail ID ascending on ties");
     expect(result.output).toContain("still marked running is not recovered or resumed automatically");
     expect(result.output).toContain("--trust-workspace");

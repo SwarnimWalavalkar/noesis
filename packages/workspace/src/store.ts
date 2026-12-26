@@ -1841,14 +1841,16 @@ function createOperationalRepositories(
   const putSession = async (record: SessionRecord): Promise<DatabaseRowRef> => {
     database.transaction(() => {
       db.prepare(`INSERT INTO sessions(
-          session_id, parent_session_id, title, status, provider, model, runtime, created_at, updated_at, metadata_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          session_id, parent_session_id, project_root, title, status, provider, model, runtime,
+          created_at, updated_at, metadata_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(session_id) DO UPDATE SET
           title = excluded.title, status = excluded.status, provider = excluded.provider,
           model = excluded.model, runtime = excluded.runtime, updated_at = excluded.updated_at,
           metadata_json = excluded.metadata_json`).run(
         record.sessionId,
         record.parentSessionId ?? null,
+        record.projectRoot ?? null,
         record.title,
         record.status,
         record.provider,
@@ -3950,6 +3952,25 @@ function createOperationalRepositories(
       put: putSession,
       list: async () =>
         db.prepare("SELECT * FROM sessions ORDER BY created_at, session_id").all().map(decodeSession),
+      listRecent: async ({ projectRoot, limit }: { readonly projectRoot?: string; readonly limit: number }) =>
+        db
+          .prepare(`SELECT * FROM sessions
+             WHERE ${projectRoot === undefined ? "? IS NULL" : "project_root = ?"}
+               AND json_type(metadata_json, '$.deletedAt') IS NULL
+               AND json_extract(metadata_json, '$.kind') IS NOT 'subagent'
+               AND json_extract(metadata_json, '$.hidden') IS NOT 1
+               AND (
+                 EXISTS(SELECT 1 FROM messages WHERE messages.session_id = sessions.session_id)
+                 OR EXISTS(SELECT 1 FROM foreground_turns WHERE foreground_turns.session_id = sessions.session_id)
+                 OR EXISTS(
+                   SELECT 1 FROM user_intents
+                   WHERE user_intents.session_id = sessions.session_id AND user_intents.status != 'withdrawn'
+                 )
+               )
+             ORDER BY updated_at DESC, session_id
+             LIMIT ?`)
+          .all(projectRoot ?? null, limit)
+          .map(decodeSession),
       delete: deleteSession,
       deleteIfEmpty: deleteEmptySession,
     }),
@@ -4168,11 +4189,12 @@ function createOperationalRepositories(
           )
             throw new Error("Subagent admission records do not share one identity");
           db.prepare(`INSERT INTO sessions(
-              session_id, parent_session_id, title, status, provider, model, runtime,
+              session_id, parent_session_id, project_root, title, status, provider, model, runtime,
               created_at, updated_at, metadata_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
             childSession.sessionId,
             childSession.parentSessionId ?? null,
+            childSession.projectRoot ?? null,
             childSession.title,
             childSession.status,
             childSession.provider,

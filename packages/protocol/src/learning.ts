@@ -119,13 +119,14 @@ export type CapabilityManagementIntent =
   | {
       readonly type: "set-scope";
       readonly capabilityId: string;
-      readonly scope: "global" | "project";
+      readonly scope: "global";
       readonly expectedBindingRevision: number;
     }
   | {
       readonly type: "set-scope";
       readonly capabilityId: string;
-      readonly scope: "session";
+      /** Only this session, or every session of its project. */
+      readonly scope: "session" | "project";
       readonly sessionId: string;
       readonly expectedBindingRevision: number;
     }

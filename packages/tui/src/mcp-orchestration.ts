@@ -3,7 +3,8 @@ import type { NoesisClientPort } from "@noesis/protocol";
 import type { OverlayHandle, TUI } from "@earendil-works/pi-tui";
 import { createMcpManagerOverlay, type McpManagerOverlay } from "./mcp-manager.ts";
 export interface TuiMcpOrchestration {
-  readonly openManager: () => void;
+  /** Shows the servers of the project the session works in. */
+  readonly openManager: (sessionId: string) => void;
   readonly ownsKeyboardFocus: () => boolean;
   readonly dispose: () => Promise<void>;
 }
@@ -27,7 +28,7 @@ export function createTuiMcpOrchestration(options: {
     await overlay?.dispose();
   };
   return Object.freeze({
-    openManager() {
+    openManager(sessionId: string) {
       if (managerHandle) {
         managerHandle.focus();
         return;
@@ -35,6 +36,7 @@ export function createTuiMcpOrchestration(options: {
       managerOverlay = createMcpManagerOverlay(
         createConditionalObject({
           runtime: options.runtime,
+          sessionId,
           colorEnabled: options.colorEnabled,
           height: options.height,
           mutationsEnabled: options.mutationsEnabled,

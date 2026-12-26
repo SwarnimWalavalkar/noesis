@@ -36,11 +36,8 @@ import {
 } from "../../../packages/runtime-pi/test/support/controlled-pi-models.ts";
 import { createScriptedAgentRoleRunner } from "../../../packages/runtime-pi/test/support/scripted-role-runner.ts";
 import { createWorkspaceRuntimeInternals } from "../../../packages/workspace/src/protected-runtime.ts";
-import { createApplicationMcpIntegration } from "../src/mcp-integration.ts";
-import {
-  type ApplicationRuntimeCompositionOptions,
-  createApplicationRuntimeComposition,
-} from "../src/runtime-composition.ts";
+import { type ApplicationMcpIntegration, createApplicationMcpIntegration } from "../src/mcp-integration.ts";
+import { createApplicationRuntimeComposition, resolveActiveProject } from "../src/runtime-composition.ts";
 import { researchLoopControlledResponse } from "./support/research-loop-controlled-response.ts";
 const roots: string[] = [];
 function scriptedRoleResponse(request: RoleBackendRequest): {
@@ -437,7 +434,7 @@ describe("apps/noesis production control-plane composition", () => {
       }),
     });
     let closes = 0;
-    const mcp: NonNullable<ApplicationRuntimeCompositionOptions["mcp"]> = Object.freeze({
+    const mcp: ApplicationMcpIntegration = Object.freeze({
       host,
       start: async () => {
         throw new Error("controlled MCP startup failure");
@@ -446,6 +443,8 @@ describe("apps/noesis production control-plane composition", () => {
         closes += 1;
         await host.close();
       },
+      trustWorkspace: async () => undefined,
+      refreshGlobalServer: async () => undefined,
       listMcpServers: async () => Object.freeze([]),
       inspectMcpServer: async () => undefined,
       mutateMcp: async () => Object.freeze({ message: "unused" }),
@@ -457,16 +456,15 @@ describe("apps/noesis production control-plane composition", () => {
       setLifecycleAuthorizer: () => undefined,
     });
     const controlled = createControlledPiModels();
-    await expect(
-      createApplicationRuntimeComposition({
-        config,
-        mcp,
-        agent: createPiAgentRuntime(home, controlled.models),
-        createRoleRunner: (configurations) =>
-          createPiAgentRoleRunner(home, controlled.models, configurations),
-      }),
-    ).rejects.toThrow("controlled MCP startup failure");
+    const runtime = await createApplicationRuntimeComposition({
+      config,
+      openProject: () => ({ mcp }),
+      agent: createPiAgentRuntime(home, controlled.models),
+      createRoleRunner: (configurations) => createPiAgentRoleRunner(home, controlled.models, configurations),
+    });
+    await expect(runtime.startTrail({ title: "Refused" })).rejects.toThrow("controlled MCP startup failure");
     expect(closes).toBe(1);
+    await runtime.shutdown();
   });
   test("persists and replays a large MCP result without host projection", async () => {
     const home = await mkdtemp(join(tmpdir(), "noesis-app-mcp-large-result-"));
@@ -493,7 +491,6 @@ describe("apps/noesis production control-plane composition", () => {
       cli: Object.freeze({ provider: CONTROLLED_PI_PROVIDER, model: CONTROLLED_PI_MODEL }),
     });
     const config = resolved;
-    const project: ProjectRef = Object.freeze({ projectId: "project_mcp_large", root: projectRoot });
     const returned: JsonValue[] = [];
     const controlled = createControlledPiModels();
     const compose = async () => {
@@ -511,8 +508,7 @@ describe("apps/noesis production control-plane composition", () => {
       // SAFETY: This test fixture intentionally supplies a controlled representation at this boundary.
       return await createApplicationRuntimeComposition({
         config,
-        project,
-        mcp,
+        openProject: () => ({ mcp }),
         createAgent: (codeExecution) =>
           Object.freeze({
             name: "mcp-large-result-agent",
@@ -558,7 +554,7 @@ describe("apps/noesis production control-plane composition", () => {
     const invokeOnce = async (title: string): Promise<void> => {
       const runtime = await compose();
       try {
-        const trail = await runtime.startTrail({ title });
+        const trail = await runtime.startTrail({ title, directory: projectRoot });
         await runtime.debug.runTurn(trail.trailId, "Call the large MCP tool.");
       } finally {
         await runtime.shutdown();
@@ -682,7 +678,7 @@ describe("apps/noesis production control-plane composition", () => {
     await first.shutdown();
 
     const reopened = await create();
-    expect(reopened.listTrails()).toEqual([]);
+    expect(await reopened.listTrails()).toEqual([]);
     expect(await reopened.listTrailSummaries()).toEqual([]);
     expect(await reopened.debug.workspace.operational.sessions.get(empty.trailId)).toBeUndefined();
     expect(await reopened.debug.workspace.operational.sessions.get(retained.trailId)).toMatchObject({
@@ -1035,16 +1031,17 @@ describe("apps/noesis production control-plane composition", () => {
       createRoleRunner: (configurations) =>
         createPiAgentRoleRunner(process.cwd(), controlled.models, configurations),
     });
-    await expect(runtime.getTrail("session-before-admission")).rejects.toThrow(
-      "Trail not found: session-before-admission",
-    );
+    expect(await runtime.getTrail("session-before-admission")).toMatchObject({
+      status: "aborted",
+      turns: [],
+    });
+    const listed = await runtime.listTrailSummaries();
+    expect(listed.map(({ trailId }) => trailId)).toEqual(["session-after-settlement"]);
     expect(await runtime.getTrail("session-after-settlement")).toMatchObject({
       status: "aborted",
       turns: [{ input: "A completed request", output: "A completed response" }],
     });
-    await expect(runtime.resumeTrail("session-before-admission")).rejects.toThrow(
-      "Trail not found: session-before-admission",
-    );
+    await expect(runtime.resumeTrail("session-before-admission")).resolves.toMatchObject({ status: "idle" });
     await expect(runtime.resumeTrail("session-after-settlement")).resolves.toMatchObject({
       status: "idle",
       turns: [{ input: "A completed request", output: "A completed response" }],
@@ -1052,9 +1049,6 @@ describe("apps/noesis production control-plane composition", () => {
     expect(
       await runtime.debug.workspace.operational.outcomes.listForSession("session-before-admission"),
     ).toEqual([]);
-    expect(
-      await runtime.debug.workspace.operational.sessions.get("session-before-admission"),
-    ).toBeUndefined();
     await runtime.shutdown();
   });
   test("persists every top-level model action and exposes the same transcript after restart", async () => {
@@ -1805,7 +1799,7 @@ describe("apps/noesis production control-plane composition", () => {
     const preparedCatalogs: PiFrozenToolCatalog[] = [];
     const runtime = await createApplicationRuntimeComposition({
       config,
-      skills,
+      openProject: () => ({ skills }),
       createAgent: (codeExecution, skillLibrary) => {
         const capturingCodeExecution = Object.freeze({
           ...codeExecution,
@@ -1935,7 +1929,7 @@ describe("apps/noesis production control-plane composition", () => {
     // SAFETY: This test fixture intentionally supplies a controlled representation at this boundary.
     const runtime = await createApplicationRuntimeComposition({
       config,
-      skills,
+      openProject: () => ({ skills }),
       createAgent: (codeExecution, skillLibrary) =>
         createPiAgentRuntime(
           process.cwd(),
@@ -2018,7 +2012,7 @@ describe("apps/noesis production control-plane composition", () => {
     // SAFETY: This test fixture intentionally supplies a controlled representation at this boundary.
     const runtime = await createApplicationRuntimeComposition({
       config,
-      skills: observedSkills,
+      openProject: () => ({ skills: observedSkills }),
       createAgent: (codeExecution, skillLibrary) =>
         createPiAgentRuntime(
           process.cwd(),
@@ -2038,8 +2032,7 @@ describe("apps/noesis production control-plane composition", () => {
     let backgroundListing: ReturnType<NonNullable<typeof runtime.listSkills>> | undefined;
     try {
       const trail = await runtime.startTrail({ title: "Stalled skill discovery" });
-      if (!runtime.listSkills) throw new Error("Expected production skill listing support");
-      backgroundListing = runtime.listSkills();
+      backgroundListing = runtime.listSkills(trail.trailId);
       await readStarted;
       await expect(runtime.debug.runTurn(trail.trailId, "Answer this normal prompt.")).resolves.toMatchObject(
         {
@@ -2095,7 +2088,7 @@ describe("apps/noesis production control-plane composition", () => {
     // SAFETY: This test fixture intentionally supplies a controlled representation at this boundary.
     const runtime = await createApplicationRuntimeComposition({
       config,
-      skills,
+      openProject: () => ({ skills }),
       createAgent: (codeExecution, skillLibrary) =>
         createPiAgentRuntime(
           process.cwd(),
@@ -2143,7 +2136,7 @@ describe("apps/noesis production control-plane composition", () => {
     // SAFETY: This test fixture intentionally supplies a controlled representation at this boundary.
     const reopened = await createApplicationRuntimeComposition({
       config,
-      skills: reopenedSkills,
+      openProject: () => ({ skills: reopenedSkills }),
       createAgent: (codeExecution, skillLibrary) =>
         createPiAgentRuntime(
           process.cwd(),
@@ -2186,8 +2179,8 @@ describe("apps/noesis production control-plane composition", () => {
       mkdir(projectRoot, { recursive: true }),
       mkdir(otherProjectRoot, { recursive: true }),
     ]);
-    const project = Object.freeze({ projectId: "project-p", root: projectRoot });
-    const otherProject = Object.freeze({ projectId: "project-q", root: otherProjectRoot });
+    const project = await resolveActiveProject(projectRoot);
+    const otherProject = await resolveActiveProject(otherProjectRoot);
     const config = reflectImmediately(
       await resolveNoesisConfig({
         home,
@@ -2236,14 +2229,13 @@ describe("apps/noesis production control-plane composition", () => {
     const compose = async (activeProject: ProjectRef) =>
       await createApplicationRuntimeComposition({
         config,
-        project: activeProject,
         createAgent: (codeExecution) =>
           createPiAgentRuntime(activeProject.root, controlled.models, { codeExecution }),
         createRoleRunner: (configurations) =>
           createPiAgentRoleRunner(activeProject.root, controlled.models, configurations),
       });
     const first = await compose(project);
-    const firstTrail = await first.startTrail({ title: "Project P source" });
+    const firstTrail = await first.startTrail({ title: "Project P source", directory: project.root });
     const source = await first.debug.runTurn(firstTrail.trailId, "Finish the first project task.");
     await first.controlPlane.idle();
     if (!source.frozenTurnPlan) throw new Error("Expected the source turn to retain its frozen plan");
@@ -2261,7 +2253,7 @@ describe("apps/noesis production control-plane composition", () => {
     if (!active) throw new Error("Expected the source reflection to activate a Capability");
     await first.shutdown();
     const resumed = await compose(project);
-    const resumedTrail = await resumed.startTrail({ title: "Project P resumed" });
+    const resumedTrail = await resumed.startTrail({ title: "Project P resumed", directory: project.root });
     const served = await resumed.debug.runTurn(resumedTrail.trailId, "Continue in a new session.");
     expect(served.frozenTurnPlan).toMatchObject({ project });
     expect(
@@ -2308,7 +2300,7 @@ describe("apps/noesis production control-plane composition", () => {
     expect(reflectorContexts.at(-1)).toContain(next.frozenTurnPlan?.turnId);
     await resumed.shutdown();
     const isolated = await compose(otherProject);
-    const isolatedTrail = await isolated.startTrail({ title: "Project Q" });
+    const isolatedTrail = await isolated.startTrail({ title: "Project Q", directory: otherProject.root });
     const isolatedTurn = await isolated.debug.runTurn(isolatedTrail.trailId, "Work in another project.");
     expect(isolatedTurn.frozenTurnPlan).toMatchObject({ project: otherProject });
     expect(

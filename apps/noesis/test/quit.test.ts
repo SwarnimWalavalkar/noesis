@@ -227,7 +227,10 @@ describe.skipIf(process.platform === "win32")("Noesis TUI process lifecycle", { 
         "quit-lf",
         async (home) => {
           const runtime = await createTestRuntime(home);
-          const historical = await runtime.startTrail({ title: "retained history" });
+          const historical = await runtime.startTrail({
+            title: "retained history",
+            directory: repositoryRoot,
+          });
           await retainTrail(runtime, historical.trailId, "historical-only-message");
           await runtime.shutdown();
           return [];
@@ -243,8 +246,8 @@ describe.skipIf(process.platform === "win32")("Noesis TUI process lifecycle", { 
       expect(output).toContain("● IDLE");
       expect(result).toEqual({ code: 0, signal: null });
       const reopened = await createTestRuntime(home);
-      expect(reopened.listTrails()).toMatchObject([{ title: "retained history" }]);
-      expect(reopened.listTrails()).toHaveLength(1);
+      expect(await reopened.listTrails()).toMatchObject([{ title: "retained history" }]);
+      expect(await reopened.listTrails()).toHaveLength(1);
       await reopened.shutdown();
     },
     PTY_TEST_TIMEOUT_MS,
@@ -300,9 +303,9 @@ describe.skipIf(process.platform === "win32")("Noesis TUI process lifecycle", { 
     async ({ runPtyExit }) => {
       const { output, result } = await runPtyExit("picker-select-quit", async (home) => {
         const runtime = await createTestRuntime(home);
-        const older = await runtime.startTrail({ title: "older" });
+        const older = await runtime.startTrail({ title: "older", directory: repositoryRoot });
         await runtime.debug.runTurn(older.trailId, "older real PTY history");
-        const selected = await runtime.startTrail({ title: "newer" });
+        const selected = await runtime.startTrail({ title: "newer", directory: repositoryRoot });
         await runtime.debug.runTurn(selected.trailId, "selected real PTY history");
         await runtime.shutdown();
         return ["--resume"];
@@ -323,11 +326,9 @@ describe.skipIf(process.platform === "win32")("Noesis TUI process lifecycle", { 
     async (action, { runPtyExit }) => {
       const { output, result } = await runPtyExit(action, async (home) => {
         const runtime = await createTestRuntime(home);
-        const older = await runtime.startTrail({ title: "older continue" });
+        const older = await runtime.startTrail({ title: "older continue", directory: repositoryRoot });
         await runtime.debug.runTurn(older.trailId, "older continue PTY history");
-        const selected = await runtime.startTrail({
-          title: "latest continue",
-        });
+        const selected = await runtime.startTrail({ directory: repositoryRoot, title: "latest continue" });
         await runtime.debug.runTurn(selected.trailId, "latest continue PTY history");
         await runtime.shutdown();
         return ["--continue"];
@@ -344,9 +345,9 @@ describe.skipIf(process.platform === "win32")("Noesis TUI process lifecycle", { 
     async ({ runPtyExit }) => {
       const direct = await runPtyExit("quit-lf", async (home) => {
         const runtime = await createTestRuntime(home);
-        const selected = await runtime.startTrail({ title: "direct" });
+        const selected = await runtime.startTrail({ title: "direct", directory: repositoryRoot });
         await runtime.debug.runTurn(selected.trailId, "direct real PTY history");
-        const other = await runtime.startTrail({ title: "other direct" });
+        const other = await runtime.startTrail({ title: "other direct", directory: repositoryRoot });
         await runtime.debug.runTurn(other.trailId, "other direct PTY history");
         await runtime.shutdown();
         return ["--resume", selected.trailId];
@@ -359,7 +360,7 @@ describe.skipIf(process.platform === "win32")("Noesis TUI process lifecycle", { 
         "picker-cancel",
         async (home) => {
           const runtime = await createTestRuntime(home);
-          const trail = await runtime.startTrail({ title: "cancel me" });
+          const trail = await runtime.startTrail({ title: "cancel me", directory: repositoryRoot });
           await retainTrail(runtime, trail.trailId, "cancelled picker history");
           await runtime.shutdown();
           return ["--resume"];
@@ -370,7 +371,7 @@ describe.skipIf(process.platform === "win32")("Noesis TUI process lifecycle", { 
       expect(cancelled.output).toContain("↑/↓ move · enter resume · d delete · esc cancel");
       expect(cancelled.result).toEqual({ code: 0, signal: null });
       const reopened = await createTestRuntime(cancelled.home);
-      expect(reopened.listTrails()).toMatchObject([{ title: "cancel me", status: "idle" }]);
+      expect(await reopened.listTrails()).toMatchObject([{ title: "cancel me", status: "idle" }]);
       await reopened.shutdown();
       // Two sequential PTY sessions.
     },
@@ -446,7 +447,7 @@ describe.skipIf(process.platform === "win32")("Noesis TUI process lifecycle", { 
     async ([_variant, action, expected], { runPtyExit }) => {
       const { home, output, result } = await runPtyExit(action);
       const reopened = await createTestRuntime(home);
-      const trail = reopened.listTrails()[0];
+      const trail = (await reopened.listTrails())[0];
       if (!trail) throw new Error("Expected the edited prompt to create one trail");
       const submitted = (await reopened.getTrail(trail.trailId)).turns[0]?.input ?? "";
       await reopened.shutdown();
@@ -466,7 +467,7 @@ describe.skipIf(process.platform === "win32")("Noesis TUI process lifecycle", { 
         rows: 22,
       });
       const reopened = await createTestRuntime(home);
-      const trail = reopened.listTrails()[0];
+      const trail = (await reopened.listTrails())[0];
       if (!trail) throw new Error("Expected the pasted prompt to create one trail");
       const submitted = (await reopened.getTrail(trail.trailId)).turns[0]?.input ?? "";
       await reopened.shutdown();
@@ -485,7 +486,7 @@ describe.skipIf(process.platform === "win32")("Noesis TUI process lifecycle", { 
     async ({ runPtyExit }) => {
       const { home, output, result } = await runPtyExit("fragmented-hostile-paste-quit");
       const reopened = await createTestRuntime(home);
-      const trail = reopened.listTrails()[0];
+      const trail = (await reopened.listTrails())[0];
       if (!trail) throw new Error("Expected the sanitized prompt to create one trail");
       const turns = (await reopened.getTrail(trail.trailId)).turns;
       await reopened.shutdown();
@@ -506,9 +507,7 @@ describe.skipIf(process.platform === "win32")("Noesis TUI process lifecycle", { 
         "quit-lf",
         async (home) => {
           const runtime = await createTestRuntime(home);
-          const selected = await runtime.startTrail({
-            title: "narrow resumed",
-          });
+          const selected = await runtime.startTrail({ directory: repositoryRoot, title: "narrow resumed" });
           await runtime.debug.runTurn(selected.trailId, "narrow history");
           await runtime.shutdown();
           return ["--resume", selected.trailId];
@@ -556,6 +555,7 @@ describe.skipIf(process.platform === "win32")("Noesis TUI process lifecycle", { 
           const runtime = await createTestRuntime(home);
           for (let index = 0; index < 12; index += 1) {
             const trail = await runtime.startTrail({
+              directory: repositoryRoot,
               title: `resize picker ${String(index).padStart(2, "0")}`,
             });
             await retainTrail(runtime, trail.trailId, `resize picker history ${String(index)}`);

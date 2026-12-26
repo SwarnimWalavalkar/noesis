@@ -76,15 +76,13 @@ describe("production codemode journey", () => {
     });
     const runtime = await createApplicationRuntimeComposition({
       config,
-      skills,
-      createAgent: (codeExecution, skillLibrary) => {
-        if (!skillLibrary) throw new Error("Expected the production skill library");
-        return createPiAgentRuntime(process.cwd(), controlled.models, {
+      openProject: () => ({ skills }),
+      createAgent: (codeExecution, skillLibrary) =>
+        createPiAgentRuntime(process.cwd(), controlled.models, {
           codeExecution,
           skills: skillLibrary,
           requirePinnedSkillSnapshot: true,
-        });
-      },
+        }),
       createRoleRunner: (configurations) =>
         createScriptedAgentRoleRunner({
           variants: configurations,
@@ -93,7 +91,7 @@ describe("production codemode journey", () => {
           }),
         }),
     });
-    const trail = await runtime.startTrail({ title: "Execute skill acceptance" });
+    const trail = await runtime.startTrail({ title: "Execute skill acceptance", directory: process.cwd() });
 
     await expect(runtime.debug.runTurn(trail.trailId, "Load the execute guidance.")).resolves.toMatchObject({
       output: "The frozen execute skill is loaded.",
@@ -178,8 +176,8 @@ describe("production codemode journey", () => {
       throw new Error(
         JSON.stringify(
           await Promise.all(
-            (await runtime.readSubAgents()).agents.map(
-              async (agent) => await runtime.inspectSubAgent(agent.agentId),
+            (await runtime.readSubAgents(trail.trailId)).agents.map(
+              async (agent) => await runtime.inspectSubAgent(trail.trailId, agent.agentId),
             ),
           ),
         ),
@@ -197,7 +195,7 @@ describe("production codemode journey", () => {
       model: CONTROLLED_PI_MODEL,
       thinkingLevel: "xhigh",
     });
-    const [summary] = (await runtime.readSubAgents()).agents;
+    const [summary] = (await runtime.readSubAgents(trail.trailId)).agents;
     if (!summary?.latestTaskId) throw new Error("Expected the retained subagent task");
     const modelCalls = await runtime.debug.workspace.operational.subAgents.listModelCalls(
       summary.latestTaskId,
@@ -261,7 +259,7 @@ describe("production codemode journey", () => {
         }),
     });
     const { operational } = runtime.debug.workspace;
-    const past = await runtime.startTrail({ title: "Past session" });
+    const past = await runtime.startTrail({ title: "Past session", directory: process.cwd() });
     const seed = await runtime.debug.runTurn(past.trailId, "Seed the launch phrase vermilion-otter.");
     const seedTurnId = seed.frozenTurnPlan?.turnId;
     if (!seedTurnId) throw new Error("Expected the seed turn's identity");
@@ -277,11 +275,11 @@ describe("production codemode journey", () => {
       });
     await label("message-private-row", "private-marmot-content", "private");
     await label("message-secret-row", "secret-falcon-content", "secret");
-    const removed = await runtime.startTrail({ title: "Deleted session" });
+    const removed = await runtime.startTrail({ title: "Deleted session", directory: process.cwd() });
     await runtime.debug.runTurn(removed.trailId, "Seed something to delete.");
     await operational.sessions.delete(removed.trailId, "2030-01-02T00:00:00.000Z");
 
-    const current = await runtime.startTrail({ title: "Current session" });
+    const current = await runtime.startTrail({ title: "Current session", directory: process.cwd() });
     const rejection = (call: string) =>
       `await (async () => { try { await ${call}; return "allowed"; } catch (error) { return error.message; } })()`;
     currentSource = `
@@ -402,9 +400,9 @@ describe("production codemode journey", () => {
         }),
     });
     const { operational } = runtime.debug.workspace;
-    const past = await runtime.startTrail({ title: "Past session" });
+    const past = await runtime.startTrail({ title: "Past session", directory: process.cwd() });
     await runtime.debug.runTurn(past.trailId, "Seed the pinned fact.");
-    const current = await runtime.startTrail({ title: "Workflow session" });
+    const current = await runtime.startTrail({ title: "Workflow session", directory: process.cwd() });
     const open = `tools.history.open_session({ sessionId: ${JSON.stringify(past.trailId)} })`;
     const openSchema = '{ type: "object" }';
     source = `
@@ -516,7 +514,7 @@ describe("production codemode journey", () => {
         }),
     });
     const { operational } = runtime.debug.workspace;
-    const past = await runtime.startTrail({ title: "Past session" });
+    const past = await runtime.startTrail({ title: "Past session", directory: process.cwd() });
     await operational.messages.put({
       messageId: "message-early-secret",
       sessionId: past.trailId,
@@ -532,7 +530,7 @@ describe("production codemode journey", () => {
     const recorded = await operational.codeExecutions.listForSession(past.trailId);
     expect(JSON.stringify(recorded.at(-1)?.result)).toContain("secret-falcon-content");
 
-    const current = await runtime.startTrail({ title: "Current session" });
+    const current = await runtime.startTrail({ title: "Current session", directory: process.cwd() });
     source = `const view = await tools.history.open_session({ sessionId: ${JSON.stringify(past.trailId)} });
       return await view.text();`;
     await runtime.debug.runTurn(current.trailId, "Read the past session.");
@@ -587,10 +585,10 @@ describe("production codemode journey", () => {
         }),
     });
     const { operational } = runtime.debug.workspace;
-    const past = await runtime.startTrail({ title: "Past session" });
+    const past = await runtime.startTrail({ title: "Past session", directory: process.cwd() });
     pastId = past.trailId;
     await runtime.debug.runTurn(past.trailId, "Seed the pinned fact.");
-    const current = await runtime.startTrail({ title: "Workflow session" });
+    const current = await runtime.startTrail({ title: "Workflow session", directory: process.cwd() });
     const schema = '{ type: "object" }';
     source = `
       await tools.programs.save({ mode: "workflow", name: "child-pin",
@@ -697,9 +695,12 @@ describe("production codemode journey", () => {
           }),
         }),
     });
-    const trail = await runtime.startTrail({ title: "Tool-using subagent acceptance" });
+    const trail = await runtime.startTrail({
+      title: "Tool-using subagent acceptance",
+      directory: process.cwd(),
+    });
     const liveActionIds: string[] = [];
-    const stopLive = runtime.followSubAgents((frame) => {
+    const stopLive = runtime.followSubAgents(trail.trailId, (frame) => {
       if (frame.type !== "event" || frame.event.type !== "live") return;
       if (frame.event.event.type === "tool-start") liveActionIds.push(frame.event.event.actionId);
     });
@@ -715,9 +716,9 @@ describe("production codemode journey", () => {
       "agents.spawn",
       "agents.wait",
     ]);
-    const [summary] = (await runtime.readSubAgents()).agents;
+    const [summary] = (await runtime.readSubAgents(trail.trailId)).agents;
     if (!summary?.latestTaskId) throw new Error("Expected a retained subagent task");
-    const childTranscript = await runtime.getSubAgentTranscript(summary.agentId);
+    const childTranscript = await runtime.getSubAgentTranscript(trail.trailId, summary.agentId);
     expect(childTranscript).toContainEqual(
       expect.objectContaining({ kind: "action", name: "files.read", status: "completed" }),
     );
@@ -750,7 +751,7 @@ describe("production codemode journey", () => {
         }),
       ]),
     );
-    const inspected = await runtime.inspectSubAgent(summary.agentId);
+    const inspected = await runtime.inspectSubAgent(trail.trailId, summary.agentId);
     expect(inspected).toMatchObject({
       systemPrompt: expect.stringContaining("Inspect one file."),
       route: { provider: CONTROLLED_PI_PROVIDER, model: CONTROLLED_PI_MODEL },
@@ -761,22 +762,19 @@ describe("production codemode journey", () => {
     await expect(
       runtime.debug.runTurn(trail.trailId, "Delegate one malformed file read."),
     ).resolves.toMatchObject({ output: "The foreground received the rejected subagent result." });
-    const agentsAfterMalformed = (await runtime.readSubAgents()).agents;
+    const agentsAfterMalformed = (await runtime.readSubAgents(trail.trailId)).agents;
     const malformedAgent = agentsAfterMalformed.at(-1);
     if (!malformedAgent) throw new Error("Expected the malformed-read subagent");
-    expect(await runtime.getSubAgentTranscript(malformedAgent.agentId)).toContainEqual(
+    expect(await runtime.getSubAgentTranscript(trail.trailId, malformedAgent.agentId)).toContainEqual(
       expect.objectContaining({ kind: "action", name: "files.read", status: "failed" }),
     );
     await runtime.shutdown();
 
     const otherRoot = await mkdtemp(join(tmpdir(), "noesis-other-subagent-project-"));
     roots.push(otherRoot);
-    const otherProject = await resolveActiveProject(otherRoot);
     const otherRuntime = await createApplicationRuntimeComposition({
       config,
-      project: otherProject,
-      createAgent: (codeExecution) =>
-        createPiAgentRuntime(otherProject.root, controlled.models, { codeExecution }),
+      createAgent: (codeExecution) => createPiAgentRuntime(otherRoot, controlled.models, { codeExecution }),
       createRoleRunner: (configurations) =>
         createScriptedAgentRoleRunner({
           variants: configurations,
@@ -785,7 +783,10 @@ describe("production codemode journey", () => {
           }),
         }),
     });
-    await expect(otherRuntime.inspectSubAgent(summary.agentId)).rejects.toThrow("unavailable");
+    const otherTrail = await otherRuntime.startTrail({ title: "Another project", directory: otherRoot });
+    await expect(otherRuntime.inspectSubAgent(otherTrail.trailId, summary.agentId)).rejects.toThrow(
+      "unavailable",
+    );
     await otherRuntime.shutdown();
   });
 
@@ -862,22 +863,27 @@ describe("production codemode journey", () => {
           }),
         }),
     });
-    const first = await runtime.startTrail({ title: "Retained subagent origin" });
+    const first = await runtime.startTrail({ title: "Retained subagent origin", directory: process.cwd() });
     await expect(runtime.debug.runTurn(first.trailId, "Start retained work.")).resolves.toMatchObject({
       output: "Foreground operation accepted.",
     });
     await childStarted.promise;
-    const [running] = (await runtime.readSubAgents()).agents;
+    const [running] = (await runtime.readSubAgents(first.trailId)).agents;
     if (!running?.activeTaskId) throw new Error("Expected one running retained subagent");
     retainedAgentId = running.agentId;
     retainedTaskId = running.activeTaskId;
 
-    const second = await runtime.startTrail({ title: "Retained subagent collaborator" });
+    const second = await runtime.startTrail({
+      title: "Retained subagent collaborator",
+      directory: process.cwd(),
+    });
     await runtime.debug.runTurn(second.trailId, "List retained work from this session.");
     await expect(runtime.debug.runTurn(second.trailId, "Steer retained work now.")).resolves.toMatchObject({
       output: "Foreground operation accepted.",
     });
-    const acceptedMessage = (await runtime.inspectSubAgent(retainedAgentId)).recentMessages.at(-1);
+    const acceptedMessage = (await runtime.inspectSubAgent(first.trailId, retainedAgentId)).recentMessages.at(
+      -1,
+    );
     expect(acceptedMessage).toMatchObject({
       sender: { kind: "foreground", id: second.trailId },
       content: "Change direction and report cobalt.",
@@ -890,7 +896,8 @@ describe("production codemode journey", () => {
     });
     await vi.waitFor(
       async () => {
-        const messages = (await runtime.inspectSubAgent(retainedAgentId ?? "missing")).recentMessages;
+        const messages = (await runtime.inspectSubAgent(first.trailId, retainedAgentId ?? "missing"))
+          .recentMessages;
         expect(messages.find((message) => message.messageId === acceptedMessage?.messageId)).toMatchObject({
           status: "delivered",
         });
@@ -903,7 +910,7 @@ describe("production codemode journey", () => {
       },
       { timeout: 5_000 },
     );
-    const transcript = await runtime.getSubAgentTranscript(retainedAgentId);
+    const transcript = await runtime.getSubAgentTranscript(first.trailId, retainedAgentId);
     expect(transcript).toContainEqual(
       expect.objectContaining({ kind: "message", role: "assistant", text: "Steering received: cobalt." }),
     );
@@ -986,48 +993,58 @@ describe("production codemode journey", () => {
           }),
         }),
     });
-    const trail = await runtime.startTrail({ title: "Peer subagent acceptance" });
+    const trail = await runtime.startTrail({ title: "Peer subagent acceptance", directory: process.cwd() });
     await runtime.debug.runTurn(trail.trailId, "Create receiver.");
     await vi.waitFor(
       async () => {
         expect(
-          (await runtime.readSubAgents()).agents.find((agent) => agent.name === "receiver")?.status,
+          (await runtime.readSubAgents(trail.trailId)).agents.find((agent) => agent.name === "receiver")
+            ?.status,
         ).toBe("idle");
       },
       { timeout: 20_000 },
     );
-    receiverId = (await runtime.readSubAgents()).agents.find((agent) => agent.name === "receiver")?.agentId;
+    receiverId = (await runtime.readSubAgents(trail.trailId)).agents.find(
+      (agent) => agent.name === "receiver",
+    )?.agentId;
     if (!receiverId) throw new Error("Expected the retained receiver");
 
-    const unrelatedTrail = await runtime.startTrail({ title: "Unrelated subagent acceptance" });
+    const unrelatedTrail = await runtime.startTrail({
+      title: "Unrelated subagent acceptance",
+      directory: process.cwd(),
+    });
     await runtime.debug.runTurn(unrelatedTrail.trailId, "Create outsider.");
     await vi.waitFor(
       async () => {
         expect(
-          (await runtime.readSubAgents()).agents.find((agent) => agent.name === "outsider")?.status,
+          (await runtime.readSubAgents(trail.trailId)).agents.find((agent) => agent.name === "outsider")
+            ?.status,
         ).toBe("idle");
       },
       { timeout: 20_000 },
     );
-    outsiderId = (await runtime.readSubAgents()).agents.find((agent) => agent.name === "outsider")?.agentId;
+    outsiderId = (await runtime.readSubAgents(trail.trailId)).agents.find(
+      (agent) => agent.name === "outsider",
+    )?.agentId;
     if (!outsiderId) throw new Error("Expected the unrelated retained outsider");
 
     await runtime.debug.runTurn(trail.trailId, "Create sender.");
     await vi.waitFor(
       async () => {
-        const receiver = await runtime.inspectSubAgent(receiverId ?? "missing");
+        const receiver = await runtime.inspectSubAgent(trail.trailId, receiverId ?? "missing");
         expect(receiver.tasks).toHaveLength(2);
         expect(receiver.tasks.at(-1)?.status).toBe("completed");
       },
       { timeout: 20_000 },
     );
-    const agents = (await runtime.readSubAgents()).agents;
+    const agents = (await runtime.readSubAgents(trail.trailId)).agents;
     const sender = agents.find((agent) => agent.name === "sender");
     if (!sender) throw new Error("Expected the retained sender");
     // Read the delivered message once it is recorded, not at a single instant.
     await vi.waitFor(
       async () => {
-        const receiverMessages = (await runtime.inspectSubAgent(receiverId ?? "missing")).recentMessages;
+        const receiverMessages = (await runtime.inspectSubAgent(trail.trailId, receiverId ?? "missing"))
+          .recentMessages;
         expect(
           receiverMessages.find(
             (message) => message.kind === "message" && message.sender.id === sender.agentId,
@@ -1044,14 +1061,14 @@ describe("production codemode journey", () => {
     await vi.waitFor(
       async () => {
         expect(
-          (await runtime.inspectSubAgent(receiverId ?? "missing")).recentMessages.find(
+          (await runtime.inspectSubAgent(trail.trailId, receiverId ?? "missing")).recentMessages.find(
             (message) => message.kind === "completion" && message.recipient.id === sender.agentId,
           ),
         ).toMatchObject({
           content: expect.stringContaining("Receiver processed peer cobalt."),
           status: "delivered",
         });
-        expect(await runtime.getSubAgentTranscript(sender.agentId)).toContainEqual(
+        expect(await runtime.getSubAgentTranscript(trail.trailId, sender.agentId)).toContainEqual(
           expect.objectContaining({
             kind: "message",
             role: "assistant",
@@ -1061,7 +1078,7 @@ describe("production codemode journey", () => {
       },
       { timeout: 20_000 },
     );
-    expect(await runtime.getSubAgentTranscript(receiverId)).toContainEqual(
+    expect(await runtime.getSubAgentTranscript(trail.trailId, receiverId)).toContainEqual(
       expect.objectContaining({
         kind: "message",
         role: "assistant",
@@ -1123,7 +1140,10 @@ describe("production codemode journey", () => {
           }),
         }),
     });
-    const trail = await runtime.startTrail({ title: "Foreground mailbox acceptance" });
+    const trail = await runtime.startTrail({
+      title: "Foreground mailbox acceptance",
+      directory: process.cwd(),
+    });
     foregroundSessionId = trail.trailId;
     await runtime.debug.runTurn(trail.trailId, "Start messenger.");
     releaseReport.resolve();
@@ -1150,9 +1170,9 @@ describe("production codemode journey", () => {
       id: trail.trailId,
     });
     expect(message).toBeUndefined();
-    const [messenger] = (await runtime.readSubAgents()).agents;
+    const [messenger] = (await runtime.readSubAgents(trail.trailId)).agents;
     if (!messenger) throw new Error("Expected the retained messenger");
-    const delivered = (await runtime.inspectSubAgent(messenger.agentId)).recentMessages.filter(
+    const delivered = (await runtime.inspectSubAgent(trail.trailId, messenger.agentId)).recentMessages.filter(
       (message) => message.recipient.kind === "foreground",
     );
     expect(delivered).toMatchObject([
@@ -1216,7 +1236,7 @@ describe("production codemode journey", () => {
           }),
         }),
     });
-    const trail = await runtime.startTrail({ title: "Reminder wake acceptance" });
+    const trail = await runtime.startTrail({ title: "Reminder wake acceptance", directory: process.cwd() });
     const events: TurnInteractionEvent[] = [];
     const stopEvents = runtime.followSession(trail.trailId, (frame) => {
       if (frame.type === "event") events.push(frame.event);
@@ -1243,14 +1263,14 @@ describe("production codemode journey", () => {
     expect(wakeInput).toMatchObject({ role: "user", messageId: expect.stringMatching(/:user$/u) });
     expect(wakeInput?.content).toContain('Task update from subagent "worker"');
     expect(messages.map((message) => message.content)).toContain("Foreground synthesized teal.");
-    const [worker] = (await runtime.readSubAgents()).agents;
-    expect((await runtime.inspectSubAgent(worker?.agentId ?? "missing")).recentMessages.at(-1)).toMatchObject(
-      {
-        kind: "completion",
-        recipient: { kind: "foreground", id: trail.trailId },
-        status: "delivered",
-      },
-    );
+    const [worker] = (await runtime.readSubAgents(trail.trailId)).agents;
+    expect(
+      (await runtime.inspectSubAgent(trail.trailId, worker?.agentId ?? "missing")).recentMessages.at(-1),
+    ).toMatchObject({
+      kind: "completion",
+      recipient: { kind: "foreground", id: trail.trailId },
+      status: "delivered",
+    });
 
     // The reminder stays in replayed history for later user turns.
     const recallEvents: TurnInteractionEvent[] = [];
@@ -1293,7 +1313,7 @@ describe("production codemode journey", () => {
           await vi.waitFor(
             async () => {
               const pending = await runtimeForPolling?.debug.workspace.operational.subAgents.listMessages(
-                (await runtimeForPolling?.readSubAgents())?.agents[0]?.agentId ?? "missing",
+                (await runtimeForPolling?.readSubAgents(trail.trailId))?.agents[0]?.agentId ?? "missing",
               );
               expect(
                 pending?.some((message) => message.kind === "completion" && message.status !== "accepted"),
@@ -1330,7 +1350,7 @@ describe("production codemode journey", () => {
         }),
     });
     runtimeForPolling = runtime;
-    const trail = await runtime.startTrail({ title: "Active reminder acceptance" });
+    const trail = await runtime.startTrail({ title: "Active reminder acceptance", directory: process.cwd() });
     trailId = trail.trailId;
     await expect(runtime.debug.runTurn(trail.trailId, "Start worker and keep going.")).resolves.toMatchObject(
       {
@@ -1422,7 +1442,10 @@ describe("production codemode journey", () => {
           }),
         }),
     });
-    const trail = await runtime.startTrail({ title: "Workflow subagents acceptance" });
+    const trail = await runtime.startTrail({
+      title: "Workflow subagents acceptance",
+      directory: process.cwd(),
+    });
     await expect(runtime.debug.runTurn(trail.trailId, "Review the API.")).resolves.toMatchObject({
       output: "Workflow joined both reports.",
     });
@@ -1491,7 +1514,7 @@ describe("production codemode journey", () => {
           }),
       });
     const first = await createRuntime();
-    const trail = await first.startTrail({ title: "Mailbox recovery acceptance" });
+    const trail = await first.startTrail({ title: "Mailbox recovery acceptance", directory: process.cwd() });
     await first.debug.runTurn(trail.trailId, "Start recovery messenger.");
     releaseReport.resolve();
     await vi.waitFor(
@@ -1515,12 +1538,14 @@ describe("production codemode journey", () => {
       status: "claimed",
       claimedAt: "2026-08-31T00:00:00.000Z",
     });
-    const [messenger] = (await first.readSubAgents()).agents;
+    const [messenger] = (await first.readSubAgents(trail.trailId)).agents;
     if (!messenger) throw new Error("Expected the recovery messenger");
     await first.shutdown();
 
     const recovered = await createRuntime();
-    expect((await recovered.inspectSubAgent(messenger.agentId)).recentMessages.at(-1)).toMatchObject({
+    expect(
+      (await recovered.inspectSubAgent(trail.trailId, messenger.agentId)).recentMessages.at(-1),
+    ).toMatchObject({
       content: "Interrupted report: violet",
       status: "failed",
     });
@@ -1616,7 +1641,10 @@ describe("production codemode journey", () => {
           }),
         }),
     });
-    const trail = await runtime.startTrail({ title: "Saved-program subagent recursion acceptance" });
+    const trail = await runtime.startTrail({
+      title: "Saved-program subagent recursion acceptance",
+      directory: process.cwd(),
+    });
 
     await runtime.debug.runTurn(trail.trailId, "Save subagent programs.");
     await expect(
@@ -1632,14 +1660,14 @@ describe("production codemode journey", () => {
         "programs.describe",
         "programs.run",
       ]);
-    const agents = (await runtime.readSubAgents()).agents;
+    const agents = (await runtime.readSubAgents(trail.trailId)).agents;
     expect(agents).toHaveLength(2);
-    expect(await runtime.getSubAgentTranscript(agents[0]?.agentId ?? "missing")).toContainEqual(
-      expect.objectContaining({ kind: "action", name: "programs.run", status: "completed" }),
-    );
-    expect(await runtime.getSubAgentTranscript(agents[1]?.agentId ?? "missing")).toContainEqual(
-      expect.objectContaining({ kind: "action", name: "programs.run", status: "failed" }),
-    );
+    expect(
+      await runtime.getSubAgentTranscript(trail.trailId, agents[0]?.agentId ?? "missing"),
+    ).toContainEqual(expect.objectContaining({ kind: "action", name: "programs.run", status: "completed" }));
+    expect(
+      await runtime.getSubAgentTranscript(trail.trailId, agents[1]?.agentId ?? "missing"),
+    ).toContainEqual(expect.objectContaining({ kind: "action", name: "programs.run", status: "failed" }));
     await runtime.shutdown();
   });
 
@@ -1692,7 +1720,10 @@ describe("production codemode journey", () => {
           }),
         }),
     });
-    const trail = await runtime.startTrail({ title: "Nested subagent spawn acceptance" });
+    const trail = await runtime.startTrail({
+      title: "Nested subagent spawn acceptance",
+      directory: process.cwd(),
+    });
 
     await expect(
       runtime.debug.runTurn(trail.trailId, "Delegate through a parent agent."),
@@ -1700,7 +1731,7 @@ describe("production codemode journey", () => {
       output: "Foreground delegation settled.",
     });
 
-    const agents = (await runtime.readSubAgents()).agents;
+    const agents = (await runtime.readSubAgents(trail.trailId)).agents;
     const parent = agents.find((agent) => agent.name === "parent");
     const grandchild = agents.find((agent) => agent.name === "grandchild");
     if (!parent || !grandchild) throw new Error("Expected a parent and a grandchild agent");
@@ -1710,8 +1741,10 @@ describe("production codemode journey", () => {
     expect(grandchildRecord?.originSessionId).toBe(parent.childSessionId);
     expect(grandchildRecord?.originTurnId).toBe(parentRecord?.originTurnId);
     expect(grandchildRecord?.frozenPlan.origin).toMatchObject({ parentAgentId: parent.agentId });
-    expect((await runtime.inspectSubAgent(grandchild.agentId)).tasks.at(-1)?.status).toBe("completed");
-    const parentTranscript = await runtime.getSubAgentTranscript(parent.agentId);
+    expect((await runtime.inspectSubAgent(trail.trailId, grandchild.agentId)).tasks.at(-1)?.status).toBe(
+      "completed",
+    );
+    const parentTranscript = await runtime.getSubAgentTranscript(trail.trailId, parent.agentId);
     expect(parentTranscript).toContainEqual(
       expect.objectContaining({ kind: "action", name: "agents.spawn", status: "completed" }),
     );
@@ -1749,7 +1782,7 @@ describe("production codemode journey", () => {
           }),
         }),
     });
-    const trail = await runtime.startTrail({ title: "External read acceptance" });
+    const trail = await runtime.startTrail({ title: "External read acceptance", directory: process.cwd() });
 
     await expect(runtime.debug.runTurn(trail.trailId, "Read an external skill file.")).resolves.toMatchObject(
       {
@@ -1793,7 +1826,10 @@ describe("production codemode journey", () => {
           }),
         }),
     });
-    const trail = await runtime.startTrail({ title: "Invalid direct tool acceptance" });
+    const trail = await runtime.startTrail({
+      title: "Invalid direct tool acceptance",
+      directory: process.cwd(),
+    });
 
     await expect(runtime.debug.runTurn(trail.trailId, "Try an incomplete file read.")).resolves.toMatchObject(
       { output: "The malformed read was rejected." },
@@ -1852,7 +1888,7 @@ describe("production codemode journey", () => {
           }),
         }),
     });
-    const trail = await runtime.startTrail({ title: "Codemode acceptance" });
+    const trail = await runtime.startTrail({ title: "Codemode acceptance", directory: process.cwd() });
 
     const result = await runtime.debug.runTurn(trail.trailId, "Inspect the repository package.");
 
@@ -1963,7 +1999,10 @@ describe("production codemode journey", () => {
           }),
         }),
     });
-    const trail = await runtime.startTrail({ title: "Shell permission acceptance" });
+    const trail = await runtime.startTrail({
+      title: "Shell permission acceptance",
+      directory: process.cwd(),
+    });
 
     const result = await runtime.debug.runTurn(trail.trailId, "Inspect an external host directory.");
 
@@ -2028,7 +2067,10 @@ describe("production codemode journey", () => {
           }),
         }),
     });
-    const trail = await runtime.startTrail({ title: "Shell output recovery acceptance" });
+    const trail = await runtime.startTrail({
+      title: "Shell output recovery acceptance",
+      directory: process.cwd(),
+    });
 
     await expect(
       runtime.debug.runTurn(trail.trailId, "Recover oversized shell output."),
@@ -2158,10 +2200,10 @@ describe("production codemode journey", () => {
           }),
         }),
     });
-    const trail = await runtime.startTrail({ title: "Script acceptance" });
+    const trail = await runtime.startTrail({ title: "Script acceptance", directory: process.cwd() });
 
     const saved = await runtime.debug.runTurn(trail.trailId, "Save a reusable doubling script.");
-    const scripts = await runtime.listPrograms?.();
+    const scripts = await runtime.listPrograms(trail.trailId);
     const inspected = await runtime.debug.runTurn(trail.trailId, "List and inspect the saved script.");
     const run = await runtime.debug.runTurn(trail.trailId, "Reuse the double-value script for 22.");
     const executionsBeforeEdit = await runtime.debug.workspace.operational.codeExecutions.listForSession(
@@ -2178,7 +2220,7 @@ describe("production codemode journey", () => {
     const scriptWorkingPath = scripts?.[0]?.sourceWorkingPath;
     if (!scriptWorkingPath) throw new Error("Expected the saved script working path");
     await writeFile(join(home, scriptWorkingPath), "return { doubled: input.value * 3 };", "utf8");
-    const editedScripts = await runtime.listPrograms?.();
+    const editedScripts = await runtime.listPrograms(trail.trailId);
     const rerun = await runtime.debug.runTurn(
       trail.trailId,
       "Run the double-value script after the direct edit.",
@@ -2196,7 +2238,7 @@ describe("production codemode journey", () => {
       "Run the original immutable double-value revision.",
     );
     await writeFile(join(home, scriptWorkingPath), 'return "invalid";', "utf8");
-    await runtime.listPrograms?.();
+    await runtime.listPrograms(trail.trailId);
     const invalid = await runtime.debug.runTurn(
       trail.trailId,
       "Run the double-value script with invalid output.",
@@ -2292,12 +2334,9 @@ describe("production codemode journey", () => {
 
     const otherRoot = await mkdtemp(join(tmpdir(), "noesis-other-project-"));
     roots.push(otherRoot);
-    const otherProject = await resolveActiveProject(otherRoot);
     const otherRuntime = await createApplicationRuntimeComposition({
       config,
-      project: otherProject,
-      createAgent: (codeExecution) =>
-        createPiAgentRuntime(otherProject.root, controlled.models, { codeExecution }),
+      createAgent: (codeExecution) => createPiAgentRuntime(otherRoot, controlled.models, { codeExecution }),
       createRoleRunner: (configurations) =>
         createScriptedAgentRoleRunner({
           variants: configurations,
@@ -2306,11 +2345,12 @@ describe("production codemode journey", () => {
           }),
         }),
     });
+    const otherTrail = await otherRuntime.startTrail({ title: "Another project", directory: otherRoot });
     expect(
-      (await otherRuntime.listExecutions?.(trail.trailId))?.map((entry) => entry.executionId),
+      (await otherRuntime.listExecutions(otherTrail.trailId))?.map((entry) => entry.executionId),
     ).not.toContain(firstScriptExecution.executionId);
     await expect(
-      otherRuntime.inspectExecution?.(trail.trailId, firstScriptExecution.executionId),
+      otherRuntime.inspectExecution(otherTrail.trailId, firstScriptExecution.executionId),
     ).resolves.toBeUndefined();
     await otherRuntime.shutdown();
   });
@@ -2417,13 +2457,13 @@ describe("production codemode journey", () => {
           }),
         }),
     });
-    const trail = await runtime.startTrail({ title: "Workflow acceptance" });
+    const trail = await runtime.startTrail({ title: "Workflow acceptance", directory: process.cwd() });
 
     const saved = await runtime.debug.runTurn(
       trail.trailId,
       "Save and run a three-phase arithmetic workflow.",
     );
-    const workflows = await runtime.listPrograms?.();
+    const workflows = await runtime.listPrograms(trail.trailId);
     const pausedRuns = await runtime.debug.workspace.operational.workflows.listRunsForSession(trail.trailId);
     const pausedPhases = pausedRuns[0]
       ? await runtime.debug.workspace.operational.workflows.listPhases(pausedRuns[0].runId)
@@ -2551,12 +2591,9 @@ describe("production codemode journey", () => {
 
     const otherRoot = await mkdtemp(join(tmpdir(), "noesis-other-workflow-project-"));
     roots.push(otherRoot);
-    const otherProject = await resolveActiveProject(otherRoot);
     const otherRuntime = await createApplicationRuntimeComposition({
       config,
-      project: otherProject,
-      createAgent: (codeExecution) =>
-        createPiAgentRuntime(otherProject.root, controlled.models, { codeExecution }),
+      createAgent: (codeExecution) => createPiAgentRuntime(otherRoot, controlled.models, { codeExecution }),
       createRoleRunner: (configurations) =>
         createScriptedAgentRoleRunner({
           variants: configurations,
@@ -2565,13 +2602,16 @@ describe("production codemode journey", () => {
           }),
         }),
     });
+    const otherTrail = await otherRuntime.startTrail({ title: "Another project", directory: otherRoot });
     expect(
-      (await otherRuntime.listExecutions?.(trail.trailId))?.map((entry) => entry.executionId),
+      (await otherRuntime.listExecutions(otherTrail.trailId))?.map((entry) => entry.executionId),
     ).not.toEqual(expect.arrayContaining([firstPhaseExecutionId, prelinkExecutionId]));
     await expect(
-      otherRuntime.inspectExecution?.(trail.trailId, firstPhaseExecutionId),
+      otherRuntime.inspectExecution(otherTrail.trailId, firstPhaseExecutionId),
     ).resolves.toBeUndefined();
-    await expect(otherRuntime.inspectExecution?.(trail.trailId, prelinkExecutionId)).resolves.toBeUndefined();
+    await expect(
+      otherRuntime.inspectExecution(otherTrail.trailId, prelinkExecutionId),
+    ).resolves.toBeUndefined();
     await otherRuntime.shutdown();
   });
 
@@ -2640,7 +2680,7 @@ describe("production codemode journey", () => {
           }),
       });
     const initial = await createRuntime();
-    const trail = await initial.startTrail({ title: "Null workflow acceptance" });
+    const trail = await initial.startTrail({ title: "Null workflow acceptance", directory: process.cwd() });
     await initial.debug.runTurn(trail.trailId, "Save and run the null workflow.");
     const [run] = await initial.debug.workspace.operational.workflows.listRunsForSession(trail.trailId);
     if (!run) throw new Error("Expected a paused null workflow run");
@@ -2759,7 +2799,10 @@ describe("production codemode journey", () => {
           },
         }),
     });
-    const trail = await runtime.startTrail({ title: "Foreground refinement acceptance" });
+    const trail = await runtime.startTrail({
+      title: "Foreground refinement acceptance",
+      directory: process.cwd(),
+    });
 
     const published = await runtime.debug.runTurn(
       trail.trailId,
@@ -2829,9 +2872,9 @@ describe("production codemode journey", () => {
       "Delegate an advisory refinement attempt to a subagent.",
     );
     expect(advisory.output).toBe("The subagent could inspect but could not publish.");
-    const latestAgent = (await runtime.readSubAgents()).agents.at(-1);
+    const latestAgent = (await runtime.readSubAgents(trail.trailId)).agents.at(-1);
     if (!latestAgent) throw new Error("Expected the advisory retained subagent");
-    const advisoryActions = (await runtime.getSubAgentTranscript(latestAgent.agentId)).filter(
+    const advisoryActions = (await runtime.getSubAgentTranscript(trail.trailId, latestAgent.agentId)).filter(
       (entry) => entry.kind === "action",
     );
     expect(advisoryActions.find((call) => call.name === "capabilities.refine")).toMatchObject({

@@ -31,7 +31,7 @@ import { createBrowserUrlOpener } from "./browser-auth.ts";
 import { runFirstLaunchOnboarding, shouldAutoOnboard } from "./onboarding.ts";
 import { createSurfaceAuthCallbacks, promptsFromSurface } from "./prompt-surface.ts";
 import { createApplicationHost } from "./host.ts";
-import { findProjectServer, serve } from "./serve.ts";
+import { findServer, serve } from "./serve.ts";
 import { prepareNoesisBuiltInSkills } from "./noesis-skill.ts";
 import { checkForUpdate, NOESIS_VERSION, updateNoesis } from "./update.ts";
 import { type CliInput, parseArgs } from "./cli-args.ts";
@@ -42,7 +42,7 @@ Usage:
   noesis [tui] [--home PATH] [--trust-workspace] [agent options]
   noesis [tui] --continue [--home PATH] [agent options]
   noesis [tui] --resume [SESSION_ID] [--home PATH] [agent options]
-  noesis serve [--home PATH] [--trust-workspace] [agent options]
+  noesis serve [--home PATH] [agent options]
   noesis onboard [--home PATH]
   noesis inspect|rebuild [--home PATH] [agent options]
   noesis config init [--home PATH]
@@ -62,13 +62,14 @@ Updates:
 
 Session startup:
   noesis                       Start a new independent session
-  noesis --continue            Resume the single most recently active session
-  noesis --resume              Choose a prior session interactively
+  noesis --continue            Resume the most recently active session of this directory
+  noesis --resume              Choose a prior session of this directory interactively
   noesis --resume SESSION_ID   Resume that exact prior session
 
 Server:
-  noesis serve                 Run Noesis for this project without a terminal interface
+  noesis serve                 Run Noesis without a terminal interface, for every project
   noesis                       Attach to that server when one is running for the same home
+  A session works in the directory it was started from, whichever terminal opens it.
   Sessions keep running when an attached terminal closes. Stop the server with Ctrl+C or SIGTERM.
 
 Agent options:
@@ -82,7 +83,8 @@ Home:
   --home PATH overrides NOESIS_HOME.
 
 Workspace trust:
-  --trust-workspace  Allow this command to load or mutate workspace-selected skills.
+  --trust-workspace  Load the skills and MCP servers this directory selects. Noesis, or the
+                     server it attaches to, trusts the directory until it stops.
 
 The latest session is ordered by last activity, then full trail ID ascending on ties.
 A session still marked running is not recovered or resumed automatically.
@@ -263,12 +265,9 @@ async function runSkills(input: CliInput): Promise<void> {
 async function attachToServer(
   input: CliInput,
   port: NoesisClientPort,
-  tuiOptions: TuiStartOptions,
+  tuiOptions: TuiStartOptions & { readonly directory: string },
 ): Promise<void> {
-  if (input.workspaceTrusted)
-    throw new Error(
-      "A Noesis server is already running, and it decides what it trusts. Restart it with `noesis serve --trust-workspace`.",
-    );
+  if (input.workspaceTrusted) await port.trustProject(tuiOptions.directory);
   const options = { ...tuiOptions, attached: true };
   if (!hasExplicitAgentSettings(input)) {
     await startNoesisTui(port, options);
@@ -347,9 +346,10 @@ async function main(): Promise<void> {
       openAuthUrl(url);
     },
     session: input.session,
+    directory: process.cwd(),
   };
   // Looked for before any setup, because a server already has its configuration.
-  const server = input.command === "tui" ? await findProjectServer(input.home, process.cwd()) : undefined;
+  const server = input.command === "tui" ? await findServer(input.home) : undefined;
   if (server) {
     try {
       await attachToServer(input, server.port, tuiOptions);
@@ -379,13 +379,11 @@ async function main(): Promise<void> {
     cli: input.overrides,
   });
   if (input.command === "serve") {
-    await serve(config, { directory: process.cwd(), workspaceTrusted: input.workspaceTrusted });
+    await serve(config);
     return;
   }
   const runtime = await createApplicationHost(config, {
-    directory: process.cwd(),
     recoverInterruptedOperations: input.command === "tui",
-    workspaceTrusted: input.workspaceTrusted,
     enableMcp: input.command === "tui",
   });
   try {
@@ -396,14 +394,15 @@ async function main(): Promise<void> {
       console.log(
         JSON.stringify(
           {
-            trails: runtime.listTrails(),
+            trails: await runtime.listTrails(),
             capabilityBindings: await runtime.debug.workspace.capabilities.listBindings(),
           },
           null,
           2,
         ),
       );
-    else if (input.command === "tui")
+    else if (input.command === "tui") {
+      if (input.workspaceTrusted) await runtime.trustProject(tuiOptions.directory);
       await startNoesisTui(runtime, {
         ...tuiOptions,
         provider: config.agent.provider,
@@ -411,7 +410,7 @@ async function main(): Promise<void> {
         thinkingLevel: config.agent.thinkingLevel,
         onShutdown: () => runtime.shutdown(),
       });
-    else
+    } else
       throw new Error(
         `Unknown command ${input.command}. Use tui, serve, onboard, inspect, rebuild, config, auth, skills, learning, update, or help.`,
       );

@@ -1,10 +1,12 @@
-import { mkdtemp, rm, stat } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { text } from "node:stream/consumers";
 import { connectToServer } from "@noesis/client";
 import { resolveNoesisConfig } from "@noesis/config";
+import type { JsonObject } from "@noesis/domain";
 import { PROTOCOL_VERSION, type NoesisClientPort, type SessionFrame } from "@noesis/protocol";
 import { createPiModelServices } from "@noesis/runtime-pi";
 import { startNoesisTui } from "@noesis/tui";
@@ -25,11 +27,11 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).toReversed()) await cleanup();
 });
 
-/** The real host on a real socket, with a controlled provider in place of the network. */
+/** Real hosts of one home on a real socket, with a controlled provider in place of the network. */
 async function startServer(
   respond: (prompt: ControlledPiPrompt) => Promise<string | ReturnType<typeof controlledToolCallResponse>>,
 ) {
-  const root = await mkdtemp(join(tmpdir(), "noesis-srv-"));
+  const root = await realpath(await mkdtemp(join(tmpdir(), "noesis-srv-")));
   cleanups.push(async () => await rm(root, { recursive: true, force: true }));
   const home = join(root, "home");
   const services = await createPiModelServices(home);
@@ -39,20 +41,24 @@ async function startServer(
   const controlled = createControlledPiModels({
     route,
     respond: async (prompt) =>
-      prompt.systemPrompt.includes("role:") ? researchLoopControlledResponse(prompt) : await respond(prompt),
+      prompt.systemPrompt.includes("role:") && !prompt.systemPrompt.includes("role: session_compactor")
+        ? researchLoopControlledResponse(prompt)
+        : await respond(prompt),
   });
-  const host = await createApplicationHost(await resolveNoesisConfig({ home, env: {}, cli: route }), {
-    directory: root,
-    recoverInterruptedOperations: true,
-    workspaceTrusted: false,
-    enableMcp: true,
-    services: { ...services, models: controlled.models },
-  });
-  cleanups.push(host.shutdown);
+  const startHost = async () => {
+    const started = await createApplicationHost(await resolveNoesisConfig({ home, env: {}, cli: route }), {
+      recoverInterruptedOperations: true,
+      enableMcp: true,
+      services: { ...services, models: controlled.models },
+    });
+    cleanups.push(started.shutdown);
+    return started;
+  };
+  const host = await startHost();
   const socketPath = serverSocketPath(home);
   const logged: string[] = [];
-  const listen = async () => {
-    const server = await listenForClients(host, socketPath, (line) => logged.push(line));
+  const listen = async (served = host) => {
+    const server = await listenForClients(served, socketPath, (line) => logged.push(line));
     cleanups.push(server.close);
     return server;
   };
@@ -62,7 +68,7 @@ async function startServer(
     cleanups.push(async () => connection.close());
     return connection;
   };
-  return { home, host, socketPath, logged, listen, connect };
+  return { root, home, host, startHost, socketPath, logged, listen, connect };
 }
 
 function follow(port: NoesisClientPort, sessionId: string, after?: number) {
@@ -173,10 +179,10 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
     await expect(send("/getTrail", '["a", "b"]')).resolves.toEqual(refused(400, "invalid-request"));
     await expect(send("/constructor", "[]")).resolves.toEqual(refused(404, "unknown-route"));
     await expect(two.port.getTrail("none")).rejects.toMatchObject({
-      code: "failed",
+      code: "not-found",
       message: "Trail not found: none",
     });
-    await expect(two.port.inspectSkill("none")).resolves.toBeUndefined();
+    await expect(two.port.inspectSkill(trailId, "none")).resolves.toBeUndefined();
 
     await host.shutdown();
     await vi.waitFor(() => expect(second.frames.at(-1)).toEqual({ type: "ended", reason: "closed" }));
@@ -218,7 +224,8 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
         releaseWorker.resolve();
         await vi.waitFor(
           async () => {
-            const worker = (await host.readSubAgents()).agents[0];
+            const [session] = await host.listTrailSummaries();
+            const worker = (await host.readSubAgents(session?.trailId ?? "")).agents[0];
             const messages = await host.debug.workspace.operational.subAgents.listMessages(
               worker?.agentId ?? "",
             );
@@ -295,20 +302,20 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
       expect(screen.split(shown)).toHaveLength(2);
 
     // What the inspectors read is the same on both sides of the socket.
-    const agentId = (await host.readSubAgents()).agents[0]?.agentId ?? "";
+    const agentId = (await host.readSubAgents(trailId)).agents[0]?.agentId ?? "";
     const executionId = (await host.listExecutions(trailId))[0]?.executionId ?? "";
     const reads = [
       async (port: NoesisClientPort) => await port.readSession(trailId),
       async (port: NoesisClientPort) => await port.listTrailSummaries(),
       async (port: NoesisClientPort) => await port.inspectContext(trailId),
-      async (port: NoesisClientPort) => await port.readSubAgents(),
-      async (port: NoesisClientPort) => await port.inspectSubAgent(agentId),
-      async (port: NoesisClientPort) => await port.getSubAgentTranscript(agentId),
+      async (port: NoesisClientPort) => await port.readSubAgents(trailId),
+      async (port: NoesisClientPort) => await port.inspectSubAgent(trailId, agentId),
+      async (port: NoesisClientPort) => await port.getSubAgentTranscript(trailId, agentId),
       async (port: NoesisClientPort) => await port.listExecutions(trailId),
       async (port: NoesisClientPort) => await port.inspectExecution(trailId, executionId),
-      async (port: NoesisClientPort) => await port.listSkills(),
-      async (port: NoesisClientPort) => await port.inspectSkill("noesis"),
-      async (port: NoesisClientPort) => await port.listPrograms(),
+      async (port: NoesisClientPort) => await port.listSkills(trailId),
+      async (port: NoesisClientPort) => await port.inspectSkill(trailId, "noesis"),
+      async (port: NoesisClientPort) => await port.listPrograms(trailId),
       async (port: NoesisClientPort) => await port.listModelRoutes(),
       async (port: NoesisClientPort) => await port.providerAuthStatus("anthropic"),
       async (port: NoesisClientPort) => await port.listLearningActivity(trailId),
@@ -317,14 +324,151 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
         ...(await port.inspectLearningAudit(trailId)),
         generatedAt: "now",
       }),
-      async (port: NoesisClientPort) => await port.listMcpServers(),
-      async (port: NoesisClientPort) => await port.inspectMcpServer("global", "controlled"),
+      async (port: NoesisClientPort) => await port.listMcpServers(trailId),
+      async (port: NoesisClientPort) => await port.inspectMcpServer(trailId, "global", "controlled"),
     ];
     for (const read of reads) expect(await read(client)).toStrictEqual(await read(host));
-    await client.mutateMcp({ type: "reconnect", scope: "global", name: "controlled" });
+    await client.mutateMcp(trailId, { type: "reconnect", scope: "global", name: "controlled" });
 
     second.terminal.type("/quit\n");
     await second.running;
     expect(JSON.stringify([late.frames, logged])).not.toContain(secret);
   }, 60_000);
+
+  test("sessions of two projects share a server, keep to their own, and go on after a restart", async () => {
+    // Each message is the code to run, and the answer is what it returned.
+    const { root, host, startHost, listen, connect } = await startServer(({ context, lastUserText }) => {
+      const last = context.messages.at(-1);
+      return Promise.resolve(
+        last?.role === "toolResult"
+          ? `Returned ${JSON.stringify(last.content)}`
+          : controlledToolCallResponse("execute", { source: lastUserText }, `call-${randomUUID()}`),
+      );
+    });
+    let server = await listen();
+    const open = async (name: string) => {
+      const directory = join(root, name);
+      await mkdir(join(directory, ".pi", "skills", "local-notes"), { recursive: true });
+      await writeFile(
+        join(directory, ".pi", "skills", "local-notes", "SKILL.md"),
+        `---\nname: local-notes\ndescription: Notes of ${name}.\n---\nRead them.\n`,
+      );
+      await writeFile(join(directory, "here.txt"), `file of ${name}`);
+      const { port } = await connect();
+      const { trailId } = await port.startTrail({ title: name, directory });
+      const run = async (source: string): Promise<string> => {
+        const { sequence } = await port.readSession(trailId);
+        const { settled, stop } = follow(port, trailId, sequence);
+        await port.interact(trailId, { type: "submit", text: source });
+        await settled();
+        stop();
+        const last = (await port.getTranscript(trailId)).at(-1);
+        return last?.kind === "message" ? last.text : "";
+      };
+      const skills = async () => (await port.listSkills(trailId)).map((skill) => skill.name);
+      return { name, directory, port, trailId, run, skills };
+    };
+    const [alpha, beta] = [await open("alpha"), await open("beta")];
+    await alpha.port.trustProject(alpha.directory);
+    expect(await alpha.skills()).toContain("local-notes");
+    expect(await beta.skills()).not.toContain("local-notes");
+
+    const objectSchema = (properties: JsonObject) =>
+      JSON.stringify({ type: "object", properties, additionalProperties: false });
+    const look = (name: string) => `await tools.programs.save({ mode: "script", name: "where",
+      description: "Names the project.", source: "return { project: '${name}' };", requiredTools: [],
+      inputSchema: ${objectSchema({})}, outputSchema: ${objectSchema({ project: { type: "string" } })} });
+      return [await tools.shell.run({ command: "pwd" }), await tools.files.read({ path: "here.txt" })];`;
+    const looked = await Promise.all([alpha, beta].map(async ({ name, run }) => await run(look(name))));
+    const ran = await Promise.all(
+      [alpha, beta].map(
+        async ({ run }) =>
+          await run('return await tools.programs.run({ mode: "script", name: "where", input: {} });'),
+      ),
+    );
+    for (const [index, [own, other]] of [
+      [alpha, beta],
+      [beta, alpha],
+    ].entries()) {
+      if (!own || !other) throw new Error("Expected two projects");
+      for (const shown of [own.directory, `file of ${own.name}`]) expect(looked[index]).toContain(shown);
+      expect(looked[index]).not.toContain(other.name);
+      expect(ran[index]).toContain(own.name);
+      expect(ran[index]).not.toContain(other.name);
+      expect(await own.port.listPrograms(own.trailId)).toHaveLength(1);
+      const listed = await own.port.listTrailSummaries({ directory: own.directory });
+      expect(listed.map(({ trailId }) => trailId)).toEqual([own.trailId]);
+    }
+    await expect(alpha.port.listTrailSummaries()).resolves.toHaveLength(2);
+
+    // The server restarts under a TUI whose session is still empty, and so is gone.
+    const terminal = createTestTerminal();
+    const { port } = await connect();
+    const running = startNoesisTui(port, { directory: beta.directory, attached: true }, terminal);
+    const shows = async (text: string) =>
+      await vi.waitFor(() => expect(terminal.output).toContain(text), { timeout: 10_000 });
+    await shows("● IDLE");
+    await host.shutdown();
+    await server.close();
+    const restarted = await startHost();
+    server = await listen(restarted);
+    await shows("The last session no longer exists, so this is a new one.");
+    terminal.type('return (await tools.shell.run({ command: "cat here.txt" })).output;\r');
+    await shows("file of beta");
+    // The first client notices the new server too, and grants it the same trust.
+    expect(await alpha.run("return 6 * 7;")).toContain("42");
+    expect(await alpha.skills()).toContain("local-notes");
+    expect(await beta.skills()).not.toContain("local-notes");
+
+    // Quitting does not need the server.
+    await restarted.shutdown();
+    await server.close();
+    terminal.type("/quit\n");
+    await running;
+  }, 60_000);
+
+  test("a message queued behind a client's command runs after that client leaves", async () => {
+    const compacting = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const { root, listen, connect } = await startServer(async ({ systemPrompt, lastUserText }) => {
+      if (!systemPrompt.includes("role: session_compactor")) return `Heard: ${lastUserText}`;
+      compacting.resolve();
+      await release.promise;
+      return '{"notes":[{"kind":"goal","text":"Keep going."}]}';
+    });
+    await listen();
+    const { port: client } = await connect();
+    const { trailId } = await client.startTrail({ title: "Compacted", directory: root });
+    const session = follow(client, trailId);
+    const holder = await connect();
+    await new Promise<void>((resolve) => {
+      holder.port.holdQueue(trailId, () => resolve());
+    });
+    await client.interact(trailId, { type: "submit", text: "Behind a hold." });
+    await session.queued("Behind a hold.");
+    holder.close();
+    await session.settled();
+
+    const terminal = createTestTerminal();
+    const quitting = await connect();
+    const running = startNoesisTui(
+      quitting.port,
+      { session: { mode: "resume", trailId }, attached: true },
+      terminal,
+    );
+    await vi.waitFor(() => expect(terminal.output).toContain("Heard: Behind a hold."));
+    terminal.type("/compact\r");
+    await compacting.promise;
+    terminal.type("Behind the compaction.\r");
+    await session.queued("Behind the compaction.");
+    terminal.type("/quit\n");
+    await running;
+    quitting.close();
+    expect((await client.readSession(trailId)).interaction.pending).toHaveLength(1);
+    release.resolve();
+    await session.settled(2);
+    expect((await client.getTranscript(trailId)).at(-1)).toMatchObject({
+      text: "Heard: Behind the compaction.",
+    });
+  }, 30_000);
 });

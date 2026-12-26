@@ -20,6 +20,8 @@ import { validateFormValues } from "@noesis/protocol";
 
 /** How many settled requests a late answer is still told about. */
 const RETAINED_SETTLED = 200;
+/** How long a client that stopped following may take to come back before it counts as gone. */
+const RECONNECT_GRACE_MS = 5_000;
 
 /** The client-facing half, in the form the port exposes it. */
 export type ClientRequestPort = Pick<NoesisClientPort, "listRequests" | "followRequests" | "answerRequest">;
@@ -128,6 +130,8 @@ export function createClientRequestStore(
   >();
   /** Each with the id of the client that shows requests through it, if it does. */
   const followers = new Map<(pending: readonly ClientRequest[]) => void, string | undefined>();
+  /** Clients that showed requests and stopped following just now, perhaps because a connection broke. */
+  const away = new Map<string, NodeJS.Timeout>();
   let closed = false;
 
   const list = (): readonly ClientRequest[] =>
@@ -189,8 +193,25 @@ export function createClientRequestStore(
 
   /** A client that only watches does not count. With nobody left to show a request, it waits for a client. */
   const giveUpIfNobodyCanShow = (entry: PendingRequest, message: string): void => {
-    const presenting = [...followers.values()].filter((clientId) => clientId !== undefined);
+    const presenting = [...followers.values(), ...away.keys()].filter((clientId) => clientId !== undefined);
     if (presenting.every((clientId) => entry.unable.has(clientId))) entry.giveUp(message);
+  };
+  const returned = (clientId: string): void => {
+    clearTimeout(away.get(clientId));
+    away.delete(clientId);
+  };
+  const left = (clientId: string): void => {
+    returned(clientId);
+    if (closed) return;
+    const timer = setTimeout(() => {
+      away.delete(clientId);
+      // With no client left to show them, requests wait for the next one to attach.
+      if (![...followers.values()].some((id) => id !== undefined)) return;
+      for (const entry of Array.from(pending.values()))
+        if (entry.unable.size > 0) giveUpIfNobodyCanShow(entry, "No attached client can show this request.");
+    }, RECONNECT_GRACE_MS);
+    timer.unref();
+    away.set(clientId, timer);
   };
 
   const answer = (requestId: string, response: RequestAnswer, clientId?: string): RequestAnswerResult => {
@@ -294,15 +315,11 @@ export function createClientRequestStore(
     listRequests: async () => list(),
     followRequests(listener: (pending: readonly ClientRequest[]) => void, clientId?: string) {
       const follower = (current: readonly ClientRequest[]): void => listener(current);
+      if (clientId !== undefined) returned(clientId);
       followers.set(follower, clientId);
       send(follower);
       return () => {
-        if (!followers.delete(follower) || clientId === undefined) return;
-        // With no client left to show them, requests wait for the next one to attach.
-        if (![...followers.values()].some((id) => id !== undefined)) return;
-        for (const entry of Array.from(pending.values()))
-          if (entry.unable.size > 0)
-            giveUpIfNobodyCanShow(entry, "No attached client can show this request.");
+        if (followers.delete(follower) && clientId !== undefined) left(clientId);
       };
     },
     answerRequest: async (requestId: string, response: RequestAnswer, clientId?: string) =>
@@ -322,6 +339,7 @@ export function createClientRequestStore(
     },
     shutdown() {
       closed = true;
+      for (const clientId of Array.from(away.keys())) returned(clientId);
       const abandoned = [...pending.values()];
       // Emptied first so a follower never presents a later request while an earlier one settles.
       pending.clear();

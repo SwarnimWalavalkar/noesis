@@ -39,6 +39,11 @@ export interface WorkspacePaths {
 export interface SessionRecord {
   readonly sessionId: string;
   readonly parentSessionId?: string;
+  /**
+   * The absolute directory the session works in, set when it is created and never changed. A session
+   * without one works in the home's own workspace directory.
+   */
+  readonly projectRoot?: string;
   readonly title: string;
   readonly status: SessionStatus;
   readonly provider: string;
@@ -415,6 +420,11 @@ export interface OperationalRepositories {
     readonly sensitivity: (sessionId: string) => Promise<Sensitivity | undefined>;
     readonly put: (record: SessionRecord) => Promise<DatabaseRowRef>;
     readonly list: () => Promise<readonly SessionRecord[]>;
+    /** Sessions a person could pick up again, most recently active first. Leaves empty ones out. */
+    readonly listRecent: (options: {
+      readonly projectRoot?: string;
+      readonly limit: number;
+    }) => Promise<readonly SessionRecord[]>;
     /** Removes a session from user-visible history; referenced evidence is retained as a tombstone. */
     readonly delete: (sessionId: string, deletedAt: string) => Promise<SessionDeletionResult>;
     /** Deletes or tombstones the session only when it contains no conversation or recoverable intent. */

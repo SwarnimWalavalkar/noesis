@@ -376,7 +376,8 @@ export interface McpHostManager {
       timeout?: number;
     }>,
   ) => Promise<void>;
-  readonly reload: (config: LoadedMcpConfig) => Promise<void>;
+  /** Applies a configuration and reconnects its servers, or just the one named in `only`. */
+  readonly reload: (config: LoadedMcpConfig, only?: string) => Promise<void>;
   readonly refreshDiscovery: (signal?: AbortSignal) => Promise<void>;
   readonly finishAuthentication: (name: string, authorizationCode: string) => Promise<void>;
   readonly logout: (name: string) => Promise<void>;
@@ -1253,7 +1254,7 @@ export function createMcpHostManager(input: CreateMcpHostManagerInput): McpHostM
       );
     }
   };
-  const reload = async (config: LoadedMcpConfig): Promise<void> => {
+  const reload = async (config: LoadedMcpConfig, only?: string): Promise<void> => {
     const oldNames = new Set(activeConfig.servers.keys());
     activeConfig = config;
     for (const name of oldNames) {
@@ -1265,6 +1266,7 @@ export function createMcpHostManager(input: CreateMcpHostManagerInput): McpHostM
     }
     await Promise.all(
       [...config.servers.keys()].map(async (name) => {
+        if (only !== undefined && name !== only) return;
         await reconnect(name).catch(async (cause: unknown) => {
           const connection = connections.get(name);
           if (!connection) return;

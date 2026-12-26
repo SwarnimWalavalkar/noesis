@@ -649,7 +649,7 @@ describe("Noesis slash commands", () => {
     let inspected: readonly string[] = [];
     const runtime = Object.freeze({
       ...base,
-      inspectProgram: async (mode: "script" | "workflow", name: string) => {
+      inspectProgram: async (_sessionId: string, mode: "script" | "workflow", name: string) => {
         inspected = [mode, name];
         return undefined;
       },

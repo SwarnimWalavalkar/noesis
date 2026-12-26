@@ -1085,18 +1085,12 @@ describe("agent runtime factories", () => {
       diagnostics: Object.freeze([]),
     });
     let snapshotReads = 0;
-    const skills: PiSkillLibrary = {
+    const skills: Pick<PiSkillLibrary, "snapshot" | "claimPinnedSnapshot"> = {
       snapshot: async () => {
         snapshotReads += 1;
         return pinnedSnapshot;
       },
-      pinSnapshot: async () => pinnedSnapshot,
       claimPinnedSnapshot: (key) => (key === plan.planId ? pinnedSnapshot : undefined),
-      discardPinnedSnapshot: () => undefined,
-      install: async () => undefined,
-      remove: async () => false,
-      update: async () => undefined,
-      configured: () => Object.freeze([]),
     };
     const events: AgentRuntimeEvent[] = [];
     const controlled = createControlledPiModels({
@@ -1269,13 +1263,7 @@ describe("agent runtime factories", () => {
     const runtime = createPiAgentRuntime(process.cwd(), controlled.models, {
       skills: {
         snapshot: async () => snapshot,
-        pinSnapshot: async () => snapshot,
         claimPinnedSnapshot: (key) => (key === plan.planId ? snapshot : undefined),
-        discardPinnedSnapshot: () => undefined,
-        install: async () => undefined,
-        remove: async () => false,
-        update: async () => undefined,
-        configured: () => Object.freeze([]),
       },
       requirePinnedSkillSnapshot: true,
       codeExecution: controlledCodeExecution("budgeted-skill"),
@@ -1328,13 +1316,7 @@ describe("agent runtime factories", () => {
     const runtime = createPiAgentRuntime(process.cwd(), controlled.models, {
       skills: {
         snapshot: async () => snapshot,
-        pinSnapshot: async () => snapshot,
         claimPinnedSnapshot: () => undefined,
-        discardPinnedSnapshot: () => undefined,
-        install: async () => undefined,
-        remove: async () => false,
-        update: async () => undefined,
-        configured: () => Object.freeze([]),
       },
     });
     const events: AgentRuntimeEvent[] = [];
@@ -1731,18 +1713,12 @@ describe("agent runtime factories", () => {
       skills: Object.freeze([]),
       diagnostics: Object.freeze([]),
     });
-    const skills: PiSkillLibrary = {
+    const skills: Pick<PiSkillLibrary, "snapshot" | "claimPinnedSnapshot"> = {
       snapshot: async () => {
         snapshots += 1;
         return emptySnapshot;
       },
-      pinSnapshot: async () => emptySnapshot,
       claimPinnedSnapshot: () => undefined,
-      discardPinnedSnapshot: () => undefined,
-      install: async () => undefined,
-      remove: async () => false,
-      update: async () => undefined,
-      configured: () => Object.freeze([]),
     };
     const runtime = createPiAgentRuntime(process.cwd(), controlled.models, {
       skills,

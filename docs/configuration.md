@@ -94,19 +94,19 @@ The notebook uses at most one quarter of the history allocation, capped at 8,000
 
 ## Reopen a session
 
-Continue the most recently active session:
+Continue the most recently active session of the directory you are in:
 
 ```sh
 noesis --continue
 ```
 
-Choose an older session from the picker:
+Choose an older session of that directory from the picker:
 
 ```sh
 noesis --resume
 ```
 
-Open a specific session:
+Open a specific session, from any directory:
 
 ```sh
 noesis --resume SESSION_ID
@@ -116,15 +116,21 @@ Use `/fork` within a session to create a new session from it. Messages submitted
 
 ## Running a server
 
-`noesis serve` runs Noesis for the current project without a terminal interface:
+`noesis serve` runs Noesis without a terminal interface:
 
 ```sh
 noesis serve
 ```
 
-While it runs, `noesis` started in the same project with the same home attaches to it. Several terminals can attach, and all of them see the same sessions. Closing one leaves its running turn alone. A question from Noesis appears in every terminal, and the first answer counts. Without a server, `noesis` runs everything itself and stops its work when it closes.
+While it runs, every `noesis` started with the same home attaches to it, from any directory. A home has one server, and that server holds all projects and sessions. Closing a terminal leaves its running turn alone. A question from Noesis appears in every attached terminal, and the first answer counts. Without a server, `noesis` runs everything itself and stops its work when it closes.
 
-A home has one server, and a server works in one project. Starting `noesis` in another project with the same home stops with a message. `--trust-workspace` belongs on `noesis serve`, because the server loads the skills. Press Ctrl+C or send SIGTERM to stop the server. This ends its running turns.
+A session belongs to the directory it was started from. Its files, shell, project Programs, project Capabilities, project skills, and project MCP servers come from there, whichever terminal opens it. Sessions created before Noesis recorded this belong to the directory of their last turn. A session without a directory works in `<home>/workspace`. Older sessions whose directory Noesis can't tell also run there. Open them with `noesis --resume SESSION_ID`.
+
+`--trust-workspace` trusts the directory you start `noesis` in. An attached `noesis` passes this to the server, which keeps it until the server stops. Other directories are not affected.
+
+The server reads `config.json` once, when it starts. Changes you ask Noesis to make apply without a restart, as described above. After you edit the file or use `noesis config`, restart the server.
+
+Press Ctrl+C or send SIGTERM to stop the server. This ends its running turns. Attached terminals reconnect when it starts again.
 
 The server listens on `<home>/run/noesis.sock`, which only your user can open. It writes starts, stops, and the names of failed calls to `<home>/logs/server.log`, and never what was sent. Windows is not supported.
 

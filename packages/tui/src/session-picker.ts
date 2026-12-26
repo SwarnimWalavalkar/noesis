@@ -1,5 +1,7 @@
 import {
   compareTrailRecency,
+  hasErrorCode,
+  type ListTrailsInput,
   type NoesisClientPort,
   type RuntimeAgentDefaults,
   type TrailState,
@@ -16,6 +18,8 @@ import {
 import { ANSI, elideText, safeTerminalText, styled } from "./theme.ts";
 
 export interface TuiStartOptions {
+  /** Where new sessions work, and whose sessions are offered. Without it, the home's own workspace and every session. */
+  readonly directory?: string;
   readonly provider?: string;
   readonly model?: string;
   readonly thinkingLevel?: RuntimeAgentDefaults["thinkingLevel"];
@@ -43,8 +47,13 @@ export interface TuiStartOptions {
     | { readonly mode: "resume"; readonly trailId: string };
 }
 
-const noSavedSessions = (runtime: NoesisClientPort): Error =>
-  new Error(`No saved sessions in ${runtime.handshake.home}. Run noesis to start one.`);
+const noSavedSessions = (runtime: NoesisClientPort, directory: string | undefined): Error =>
+  new Error(
+    `No saved sessions${directory === undefined ? "" : ` for ${directory}`} in ${runtime.handshake.home}. Run noesis to start one.`,
+  );
+
+const inDirectory = (directory: string | undefined): ListTrailsInput =>
+  directory === undefined ? {} : { directory };
 
 type TuiSessionRequest = NonNullable<TuiStartOptions["session"]>;
 export type ResolvedTuiSessionRequest = Exclude<TuiSessionRequest, { readonly mode: "continue" }>;
@@ -52,10 +61,11 @@ export type ResolvedTuiSessionRequest = Exclude<TuiSessionRequest, { readonly mo
 export async function resolveTuiSessionRequest(
   runtime: NoesisClientPort,
   requested: TuiSessionRequest = { mode: "new" },
+  directory?: string,
 ): Promise<ResolvedTuiSessionRequest> {
   if (requested.mode !== "continue") return requested;
-  const [latest] = await runtime.listTrailSummaries();
-  if (!latest) throw noSavedSessions(runtime);
+  const [latest] = await runtime.listTrailSummaries({ ...inDirectory(directory), limit: 1 });
+  if (!latest) throw noSavedSessions(runtime, directory);
   return { mode: "resume", trailId: latest.trailId };
 }
 
@@ -113,7 +123,10 @@ export function createTuiSessionPickerOrchestration(input: {
   readonly colorEnabled: boolean;
   readonly height: () => number;
   readonly currentTrailId?: () => string | undefined;
+  readonly directory?: string | undefined;
 }): TuiSessionPickerOrchestration {
+  const listSessions = async (): Promise<readonly TrailSummary[]> =>
+    await input.runtime.listTrailSummaries(inDirectory(input.directory));
   let handle: OverlayHandle | undefined;
   let finish: ((trailId: string | undefined) => void) | undefined;
   let active: Promise<string | undefined> | undefined;
@@ -128,8 +141,8 @@ export function createTuiSessionPickerOrchestration(input: {
     resolve?.(trailId);
   };
   const open = async (options: { readonly startTui?: boolean }): Promise<string | undefined> => {
-    let items = createSessionPickerItems(await input.runtime.listTrailSummaries());
-    if (items.length === 0) throw noSavedSessions(input.runtime);
+    let items = createSessionPickerItems(await listSessions());
+    if (items.length === 0) throw noSavedSessions(input.runtime, input.directory);
     if (disposed) return undefined;
     const selection = new Promise<string | undefined>((resolve) => {
       finish = resolve;
@@ -165,9 +178,7 @@ export function createTuiSessionPickerOrchestration(input: {
       if (!selected || deleting) return;
       deleting = true;
       input.tui.requestRender();
-      const deletion = input.runtime
-        .deleteTrail(selected.value)
-        .then(async () => await input.runtime.listTrailSummaries());
+      const deletion = input.runtime.deleteTrail(selected.value).then(listSessions);
       void deletion.then(
         (summaries) => {
           deleting = false;
@@ -319,7 +330,7 @@ export async function resumableTrail(runtime: NoesisClientPort, trailId: string)
   try {
     return await runtime.resumeTrail(trailId);
   } catch (error) {
-    if (error instanceof Error && error.message === `Trail not found: ${trailId}`)
+    if (hasErrorCode(error, "not-found"))
       throw new Error(`Session ${trailId} not found. Run noesis --resume to pick one.`, { cause: error });
     throw error;
   }

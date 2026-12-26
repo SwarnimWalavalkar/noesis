@@ -50,7 +50,7 @@ test("inspects startup context and the actual Pi request without invoking a mode
   });
   const runtime = await createApplicationRuntimeComposition({
     config,
-    skills,
+    openProject: () => ({ skills }),
     resolveModelContext: () => ({ contextWindow: 200000, maxOutputTokens: 1000 }),
     createAgent: (codeExecution) => createPiAgentRuntime(home, controlled.models, { codeExecution, skills }),
     createRoleRunner: (configurations) => createPiAgentRoleRunner(home, controlled.models, configurations),

@@ -85,11 +85,13 @@ export function decodeFileRevisionRef(row: DatabaseRow | undefined): FileRevisio
 }
 export function decodeSession(row: DatabaseRow | undefined): SessionRecord {
   const parentSessionId = optionalString(row, "parent_session_id");
+  const projectRoot = optionalString(row, "project_root");
   // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
   return createConditionalObject({
     sessionId: requiredString(row, "session_id"),
   } as const)
     .addOptional(!(parentSessionId === undefined) ? { parentSessionId } : undefined)
+    .addOptional(projectRoot === undefined ? undefined : { projectRoot })
     .add({
       title: requiredString(row, "title"),
       status: SessionStatusSchema.parse(requiredString(row, "status")),

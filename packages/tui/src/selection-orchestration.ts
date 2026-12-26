@@ -13,6 +13,7 @@ export function createTuiSelectionOrchestration(options: {
   readonly colorEnabled: boolean;
   readonly height: () => number;
   readonly currentTrailId: () => string | undefined;
+  readonly directory?: string | undefined;
   readonly openUrl?: ((url: string) => Promise<void>) | undefined;
 }) {
   let disposed = false;
@@ -53,6 +54,7 @@ export function createTuiSelectionOrchestration(options: {
     colorEnabled: options.colorEnabled,
     height: options.height,
     currentTrailId: options.currentTrailId,
+    directory: options.directory,
   });
   return Object.freeze({
     selectRoute: withRoutes(route.select),
