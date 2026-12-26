@@ -31,7 +31,7 @@ To update your global npm installation, run:
 noesis update
 ```
 
-At interactive startup, Noesis checks npm in the background and shows available updates beneath the greeting. Offline or failed checks stay silent. Set `NOESIS_NO_UPDATE_CHECK=1` to disable checks. The update command uses npm's configured global prefix and preserves the release channel (`latest` for stable versions, `beta` for prereleases). Source checkouts continue to use their existing development workflow.
+At interactive startup, Noesis checks npm in the background and shows available updates beneath the greeting. Offline or failed checks stay silent. Set `NOESIS_NO_UPDATE_CHECK=1` to disable checks. The update command uses npm's configured global prefix and preserves the release channel (`latest` for stable versions, `beta` for prereleases). It stops a running server first and starts it again with the new release. While the server works on a turn, it changes nothing unless you add `--now`. Source checkouts continue to use their existing development workflow.
 
 ## What you can do today
 

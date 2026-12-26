@@ -92,6 +92,8 @@ export interface ServerState {
     readonly trigger?: string;
     readonly since: string;
   }[];
+  /** Tasks of subagents that have not ended. A server that is older does not say. */
+  readonly agentTasks?: number;
   /** Runs of triggers that wait for their turn. */
   readonly queued: number;
   readonly paused?: { readonly reason: string; readonly at: string };

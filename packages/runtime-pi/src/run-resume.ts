@@ -19,6 +19,11 @@ export function userMessageText({
     .join("");
 }
 
+const RELEASE_PART = "Noesis";
+/** The part of a run's contract that names the Noesis release, so that no run goes on in another one. */
+export const releasePart = (release: string | undefined): Readonly<Record<string, string>> =>
+  release === undefined ? {} : { [RELEASE_PART]: release };
+
 /** Throws unless a run that goes on has exactly what it was accepted with. */
 export function checkRunContract(
   resumed: JournaledPiSession["resumed"],
@@ -26,6 +31,13 @@ export function checkRunContract(
 ): void {
   if (!resumed) return;
   const changed = Object.keys(contract).filter((part) => resumed.contract[part] !== contract[part]);
+  if (changed.includes(RELEASE_PART)) {
+    // An update changes most of the other parts too, and only this one tells the user why.
+    const before = resumed.contract[RELEASE_PART];
+    throw agentRunNotResumable(
+      `Noesis was updated${before === undefined ? "" : ` from ${before}`} to ${contract[RELEASE_PART] ?? ""}, and work does not go on in another version`,
+    );
+  }
   if (changed.length > 0) throw agentRunNotResumable(`these changed: ${changed.join(", ")}`);
 }
 

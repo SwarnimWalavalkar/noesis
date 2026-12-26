@@ -25,7 +25,13 @@ afterEach(async () => {
   }
 });
 
-function runNoesis(args: readonly string[], home: string, cwd = repositoryRoot, input?: string) {
+function runNoesis(
+  args: readonly string[],
+  home: string,
+  cwd = repositoryRoot,
+  input?: string,
+  environment: NodeJS.ProcessEnv = {},
+) {
   const child = spawn(
     process.execPath,
     [
@@ -46,6 +52,7 @@ function runNoesis(args: readonly string[], home: string, cwd = repositoryRoot, 
         OPENROUTER_API_KEY: "test-key",
         NOESIS_PROVIDER: "openrouter",
         NOESIS_MODEL: "anthropic/claude-sonnet-4.5",
+        ...environment,
       },
       stdio: ["pipe", "pipe", "pipe"],
     },
@@ -345,6 +352,55 @@ describe.skipIf(process.platform === "win32")("noesis serve", () => {
       output: expect.stringContaining('"running": false'),
     });
   }, 90_000);
+
+  test("an update changes nothing while a turn runs, and with --now stops the server and starts it again", async () => {
+    const home = await realpath(await mkdtemp(join(tmpdir(), "noesis-serve-")));
+    homes.push(home);
+    // The npm that the update finds installs nothing, so the program that starts the server is this one.
+    await mkdir(join(home, "bin"));
+    await writeFile(join(home, "bin", "npm"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const update = async (...args: string[]) =>
+      await runNoesis(["update", ...args], home, home, undefined, {
+        PATH: `${join(home, "bin")}:${process.env["PATH"] ?? ""}`,
+      }).ended();
+    const status = async (): Promise<string> =>
+      (await runNoesis(["server", "status"], home, home).ended()).output;
+    expect(await runNoesis(["server", "start"], home, home).ended()).toMatchObject({ code: 0 });
+    const before = Number(/Process: +(\d+)/u.exec(await status())?.[1]);
+    const first = await connectToServer(serverSocketPath(home));
+    const { trailId } = (await first?.port.startTrail({ title: "Long work" })) ?? { trailId: "" };
+    await first?.port.interact(trailId, {
+      type: "submit",
+      text: `Call ${JSON.stringify([["shell", { command: "sleep 3" }]])}`,
+    });
+    await vi.waitFor(
+      async () => expect((await first?.port.inspectInteraction(trailId))?.phase).toBe("running"),
+      {
+        timeout: 25_000,
+      },
+    );
+
+    expect(await update()).toMatchObject({
+      code: 1,
+      output: expect.stringMatching(/the turn “Long work”[^]*Nothing was changed[^]*noesis update --now/u),
+    });
+    expect(Number(/Process: +(\d+)/u.exec(await status())?.[1])).toBe(before);
+
+    expect(await update("--now")).toMatchObject({
+      code: 0,
+      output: expect.stringContaining("The server was stopped for that and runs the installed version now."),
+    });
+    first?.close();
+    expect(Number(/Process: +(\d+)/u.exec(await status())?.[1])).not.toBe(before);
+    // The release is the same here, so the turn that was cut off goes on in the new server.
+    const connection = await connectToServer(serverSocketPath(home));
+    await vi.waitFor(
+      async () => expect((await connection?.port.inspectInteraction(trailId))?.phase).toBe("idle"),
+      { timeout: 25_000 },
+    );
+    expect((await connection?.port.getTrail(trailId))?.status).not.toBe("aborted");
+    connection?.close();
+  }, 120_000);
 
   test("an installed server is started by the system, and one that was told to stop stays stopped", async () => {
     const definition = {

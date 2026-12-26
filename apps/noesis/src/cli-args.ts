@@ -28,7 +28,10 @@ export interface CliInput {
   readonly count?: number;
   /** `server logs -f` goes on with the log. */
   readonly follow: boolean;
-  /** `server stop --now` and `server restart --now` do not let running turns finish their step first. */
+  /**
+   * `server stop --now` and `server restart --now` do not let running turns finish their step first.
+   * `update --now` updates although the server is working.
+   */
   readonly now: boolean;
   /** Prints data in place of text. */
   readonly json: boolean;
@@ -318,7 +321,7 @@ export function parseArgs(argv: readonly string[]): CliInput {
     if (unexpected) throw new Error(`Unexpected ${command} argument ${unexpected}`);
   }
   const allowedOptions = new Set<string>(["--help"]);
-  if (command !== "help" && command !== "update") allowedOptions.add("--home");
+  if (command !== "help") allowedOptions.add("--home");
   if (["tui", "run", "serve", "inspect", "rebuild"].includes(command))
     for (const name of AGENT_OPTIONS) allowedOptions.add(name);
   if (command === "config" && (subcommand === "show" || subcommand === "set"))
@@ -328,7 +331,7 @@ export function parseArgs(argv: readonly string[]): CliInput {
   if (command === "triggers" && subcommand === "runs")
     for (const name of ["--count", "--json"]) allowedOptions.add(name);
   if (command === "server" && subcommand === "token") allowedOptions.add("--new");
-  if (command === "server" && (subcommand === "stop" || subcommand === "restart"))
+  if (command === "update" || (command === "server" && (subcommand === "stop" || subcommand === "restart")))
     allowedOptions.add("--now");
   if (command === "server" && subcommand === "status")
     for (const name of ["--json", "--server"]) allowedOptions.add(name);

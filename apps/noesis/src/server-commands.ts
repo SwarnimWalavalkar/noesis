@@ -16,6 +16,7 @@ import {
 import { resolveListenAddress } from "./server-address.ts";
 import { createServerService } from "./server-service.ts";
 import { createServerTokens } from "./server-tokens.ts";
+import { isNewerVersion, NOESIS_VERSION, type ServerToUpdate } from "./update.ts";
 
 const LOG_LINES = 50;
 /** The end of the log is looked for in this much of it. */
@@ -43,10 +44,30 @@ const STARTED_BY = {
   agent: "started by another agent",
 };
 
+/**
+ * One line for a server and a program that talks to it that are of different releases, as plain text
+ * for a terminal or the TUI. On one computer both come from the same installation, so the server only
+ * has to start again. `remote` is a server on another device, where the older side needs the update.
+ */
+export function versionDifference(
+  serverVersion: string,
+  remote: boolean,
+  programVersion = NOESIS_VERSION,
+): string | undefined {
+  if (serverVersion === programVersion) return undefined;
+  const fix = !remote
+    ? "Run noesis server restart to start the server with this version"
+    : isNewerVersion(serverVersion, programVersion)
+      ? "Run noesis update here"
+      : "Run noesis update on the server's computer";
+  return `The server runs Noesis ${serverVersion} and this program is ${programVersion}. ${fix}`;
+}
+
 /** What `noesis server status` prints. */
 export function describeServer(
   { status, home, state, installed }: ServerFacts,
   now = Date.now(),
+  programVersion = NOESIS_VERSION,
 ): readonly string[] {
   const { pid, version, startedAt, url, webhooksUrl } = status;
   const up = durationInWords(now - Date.parse(startedAt));
@@ -60,6 +81,10 @@ export function describeServer(
   const { secrets } = status;
   return [
     `Noesis ${version} is serving ${home}`,
+    // Only a server on another device has no word on whether it is installed.
+    ...[versionDifference(version, installed === undefined, programVersion)].flatMap((difference) =>
+      difference === undefined ? [] : [difference],
+    ),
     // A key that cannot be read stops every model call and webhook, so it comes before everything else.
     ...(secrets?.problem === undefined ? [] : [line("Secrets", `cannot be read. ${secrets.problem}`)]),
     line("Process", `${String(pid)}, up ${up}, since ${localTime(startedAt)}`),
@@ -165,6 +190,24 @@ async function stopHomeServer(home: string, now: boolean): Promise<boolean> {
       `${counted(continues, "turn or agent goes", "turns and agents go")} on when the server starts again.`,
     );
   return stopped !== undefined;
+}
+
+/** The running server of a home as `noesis update` handles it. Undefined when none runs. */
+export async function serverToUpdate(home: string): Promise<ServerToUpdate | undefined> {
+  const facts = await readFacts(home);
+  if (!facts) return undefined;
+  const turns = facts.state?.running ?? [];
+  const tasks = facts.state?.agentTasks ?? 0;
+  return {
+    work: [
+      ...turns.map(({ title }) => `the turn “${title}”`),
+      ...(tasks > 0 ? [counted(tasks, "subagent task")] : []),
+    ],
+    stop: async () => {
+      await stopServer(home, false);
+    },
+    start: ["server", "start", "--home", home, ...listenerOptions(facts.status.startedWith ?? {})],
+  };
 }
 
 /** What was asked for now wins over what the running server was started with, for each listener. */

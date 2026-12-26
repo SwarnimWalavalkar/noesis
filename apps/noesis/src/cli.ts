@@ -53,7 +53,7 @@ import { readTrailState } from "./runtime-composition.ts";
 import { helpFor } from "./help.ts";
 import { findServer, serve, serversAreSupported, serverStatus } from "./serve.ts";
 import { resolveListenAddress, serverUrl } from "./server-address.ts";
-import { runServerCommand, startHomeServer } from "./server-commands.ts";
+import { runServerCommand, serverToUpdate, startHomeServer, versionDifference } from "./server-commands.ts";
 import { serverSocketPath } from "./server.ts";
 import { createServerTokens } from "./server-tokens.ts";
 import { prepareNoesisBuiltInSkills } from "./noesis-skill.ts";
@@ -336,10 +336,14 @@ async function serverNotice(
   home: string,
   port: NoesisClientPort,
   provider: string,
+  remote: boolean,
 ): Promise<string | undefined> {
-  const status = await serverStatus(home);
-  if (status && status.version !== NOESIS_VERSION)
-    return `The running server is Noesis ${status.version} and this is ${NOESIS_VERSION}. Run noesis server restart to use it`;
+  // A server on another device says its release only in its state, and one that is older has none.
+  const version = remote
+    ? (await port.readServerState().catch(() => undefined))?.process.version
+    : (await serverStatus(home))?.version;
+  const difference = version === undefined ? undefined : versionDifference(version, remote);
+  if (difference !== undefined || remote) return difference;
   if ((await port.providerAuthStatus(provider)).configured) return undefined;
   const here = await (await createPiModelServices(home)).auth.status(provider);
   return here.source === "environment"
@@ -389,10 +393,9 @@ async function runClient(input: CliInput, notes: ClientNotes): Promise<void> {
       port.handshake.agentDefaults,
       remote,
     );
-    const notice =
-      attached && !remote
-        ? await serverNotice(input.home, port, agent.provider).catch(() => undefined)
-        : undefined;
+    const notice = attached
+      ? await serverNotice(input.home, port, agent.provider, remote).catch(() => undefined)
+      : undefined;
     if (prompt !== undefined) {
       if (notice) console.error(notice);
       process.exitCode = await runPromptInSession(
@@ -774,9 +777,12 @@ async function main(): Promise<void> {
     return;
   }
   if (input.command === "update") {
-    await updateNoesis();
-    const server = await serverStatus(input.home).catch(() => undefined);
-    if (server) console.log("The running server keeps its old version until `noesis server restart`.");
+    const server = await serverToUpdate(input.home);
+    await updateNoesis(
+      createConditionalObject({ now: input.now })
+        .addOptional(server && { server })
+        .finish(),
+    );
     return;
   }
   if (input.command === "config") {

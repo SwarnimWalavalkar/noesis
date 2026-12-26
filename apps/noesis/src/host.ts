@@ -15,6 +15,7 @@ import {
 } from "@noesis/runtime-pi";
 import { createApplicationMcp } from "./mcp-integration.ts";
 import { prepareNoesisBuiltInSkills } from "./noesis-skill.ts";
+import { NOESIS_VERSION } from "./update.ts";
 import {
   type ApplicationRuntime,
   type ApplicationRuntimeCompositionOptions,
@@ -73,10 +74,11 @@ export async function createApplicationHost(
         codeExecution,
         skills,
         requirePinnedSkillSnapshot: true,
+        release: NOESIS_VERSION,
       }),
     createRoleRunner: (configurations) =>
       createPiAgentRoleRunner(config.home, services.models, configurations),
-    subAgentTaskRunner: createPiSubAgentTaskRunner(config.home, services.models),
+    subAgentTaskRunner: createPiSubAgentTaskRunner(config.home, services.models, { release: NOESIS_VERSION }),
     listModelRoutes: () => listPiModelRoutes(services.catalog),
     refreshModelRoutes: async (signal) => {
       await services.refresh(signal);
