@@ -91,9 +91,11 @@ export function renderSubAgentOutputContract(schema: JsonObject): string {
   ].join("\n");
 }
 
+const REPAIR_HEADING = "Your final answer did not satisfy the required JSON Schema.";
+export const isSubAgentOutputRepair = (text: string): boolean => text.startsWith(REPAIR_HEADING);
 export function renderSubAgentOutputRepair(failure: string): string {
   return [
-    "Your final answer did not satisfy the required JSON Schema.",
+    REPAIR_HEADING,
     `Problem: ${failure}`,
     "Reply again with only the corrected JSON value. Tools are not available for this reply.",
   ].join("\n");

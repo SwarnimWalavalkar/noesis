@@ -53,7 +53,8 @@ const SCHEMES: Readonly<Record<string, string>> = Object.freeze({
 });
 
 /** What starts a trigger, in plain words. */
-function startInWords({ schedule, webhook }: TriggerSummary): string {
+function startInWords({ schedule, once, webhook }: TriggerSummary): string {
+  if (once) return `once at ${localTime(once.at)}`;
   if (webhook) return SCHEMES[webhook.scheme] ?? `${oneLine(webhook.scheme)} webhook`;
   if (!schedule) return "";
   // A schedule without words of its own comes back as it was written.
@@ -76,6 +77,7 @@ function keyTime(trigger: TriggerSummary, paused: boolean, now: number): string 
     const at = lastDelivery(trigger);
     return at === undefined ? "never" : since(at, now);
   }
+  if (trigger.once?.done) return "done";
   if (!trigger.enabled) return "off";
   if (trigger.nextRun !== undefined) return until(trigger.nextRun, now);
   return paused ? "paused" : "never";
@@ -159,9 +161,11 @@ export function renderTriggersPanel(
   const stateMark = (trigger: TriggerSummary): string =>
     trigger.error !== undefined
       ? paint(`${ANSI.bold}${ANSI.red}`, "✗")
-      : trigger.enabled
-        ? paint(ANSI.green, "●")
-        : dim(trigger.deleted ? "–" : "○");
+      : trigger.once?.done
+        ? dim("✓")
+        : trigger.enabled
+          ? paint(ANSI.green, "●")
+          : dim(trigger.deleted ? "–" : "○");
   const nameWidth = Math.min(
     Math.max(8, Math.floor(inner / 3)),
     Math.max(0, ...triggers.map(({ name }) => visibleWidth(name))),
@@ -202,7 +206,7 @@ export function renderTriggersPanel(
     trigger: TriggerSummary,
     budget: { readonly prompt: number; readonly result: number },
   ): readonly string[] => {
-    const { error, webhook, schedule, nextRun, lastRun, skipped, refused, prompt, deleted } = trigger;
+    const { error, webhook, schedule, once, nextRun, lastRun, skipped, refused, prompt, deleted } = trigger;
     const results = newResults(trigger);
     const unreadIn = (sessionId: string | undefined): readonly UnreadResult[] =>
       results.filter((result) => result.sessionId === sessionId);
@@ -211,7 +215,7 @@ export function renderTriggersPanel(
     );
     const marked = (found: readonly UnreadResult[], text: string): string =>
       found.length > 0 ? `${newMark(found)} ${text}` : text;
-    const isReadable = schedule !== undefined || webhook !== undefined;
+    const isReadable = schedule !== undefined || once !== undefined || webhook !== undefined;
     return [
       ...(deleted ? field("deleted", "Its file is gone. What its runs left stays for 30 days.", 2) : []),
       ...(error === undefined
@@ -222,18 +226,20 @@ export function renderTriggersPanel(
           ]),
       ...(trigger.description === undefined ? [] : field("about", oneLine(trigger.description), 2)),
       ...(prompt ? field("does", oneLine(prompt), budget.prompt) : []),
-      ...(schedule
+      ...(schedule || once
         ? [
-            ...field("runs", `${startInWords(trigger)} (${oneLine(schedule.timezone)})`),
+            ...field("runs", `${startInWords(trigger)}${schedule ? ` (${oneLine(schedule.timezone)})` : ""}`),
             ...field(
               "next run",
               nextRun !== undefined
                 ? `${until(nextRun, now)} · ${localTime(nextRun)}`
-                : !trigger.enabled
-                  ? "not while it is off"
-                  : paused
-                    ? "not while triggers are paused"
-                    : "never",
+                : once?.done
+                  ? "none, it is done. A new time in its file starts it again."
+                  : !trigger.enabled
+                    ? "not while it is off"
+                    : paused
+                      ? "not while triggers are paused"
+                      : "never",
             ),
           ]
         : []),
@@ -304,7 +310,7 @@ export function renderTriggersPanel(
 
   const pauseHint = `p ${paused ? "resume" : "pause"} all`;
   const isFile = selected !== undefined && !selected.deleted;
-  const canEdit = isFile && (selected.schedule !== undefined || selected.webhook !== undefined);
+  const canEdit = isFile && (selected.schedule ?? selected.once ?? selected.webhook) !== undefined;
   const hints = frame.hints([
     ...(selected ? ["↑/↓ move", "enter its runs"] : []),
     ...(isFile ? ["space on/off", "r run now", "c check"] : []),

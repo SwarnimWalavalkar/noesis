@@ -86,7 +86,7 @@ A workflow run pins the digest it first reads for each session and disclosure mo
 
 ## Subagent lifecycle
 
-`agents.spawn({ name?, systemPrompt?, prompt, tools?, output?, maxRounds?, thinkingLevel? })` records a subagent task and immediately returns stable `agentId` and `taskId` handles. Agents live within the Noesis process rather than one foreground turn or session.
+`agents.spawn({ name?, systemPrompt?, prompt, tools?, output?, maxRounds?, thinkingLevel? })` records a subagent task and immediately returns stable `agentId` and `taskId` handles. Agents belong to the project rather than to one foreground turn or session.
 
 `prompt` accepts text, a slice of `context` or of a session view, or an array of those.
 
@@ -133,7 +133,7 @@ A process runs at most eight subagent tasks at once. Further tasks stay `pending
 
 ### Results and messages
 
-When a task completes, fails, or is interrupted, Noesis sends a completion notice to the actor that requested it. The requester is the foreground session or agent that spawned the agent or sent the message that started the task. Mailbox messages and notices reach the recipient as one `<system-reminder>` block. The block says that its content comes from named agents and is not a user message.
+When a task completes, fails, or is interrupted, Noesis sends a completion notice to the actor that requested it. The requester is the foreground session or agent that spawned the agent or sent the message that started the task. Mailbox messages and notices reach the recipient in a `<system-reminder>` block. The block says that its content comes from named agents and is not a user message.
 
 - A running foreground turn receives the reminder at its next model step. Tool calls the model already proposed still run. A reminder delivered this way is stored in the session transcript, so later turns see it too.
 - An idle foreground session starts a turn with the reminder as its input. A session whose queue is paused, for example after an interrupt, keeps the reminder until the user's next message.
@@ -159,6 +159,12 @@ return { reports: reports.map((report) => report.result) };
 ```
 
 Subagents use the same Broker, authority, and durable recording paths as other codemode tools. Recursive spawning is available only when explicitly granted.
+
+### After a restart
+
+A task that runs when Noesis stops or crashes goes on at the next start, by the same rules as a turn. It keeps its id, tools, model, messages, and what it did so far. A command that was cut in the middle is not run again, and the agent is told so. A task whose tools, model, or skills changed, or that Noesis stopped during four times, ends as failed with the reason, and its requester gets a notice. A task that was cancelled stays cancelled.
+
+The code of an `execute` does not go on. When it waited for an agent, its result names the wait that was cut off and says that the agent goes on. The parent can join the same `taskId` again or leave it, and then the result arrives as a notice.
 
 ## Model routing
 

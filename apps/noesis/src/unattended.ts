@@ -22,8 +22,9 @@ import type {
 } from "@noesis/workspace";
 import {
   createTriggerFolder,
-  type CronSettings,
   nextDue,
+  onceDue,
+  type OnceSettings,
   scheduleInWords,
   type TriggerFile,
   type TriggerSettings,
@@ -58,6 +59,8 @@ const NO_DELIVERY = "The user started this run by hand, so no webhook delivery c
 const itemId = (trigger: string, event: string): string => `trigger:${trigger}@${event}`;
 /** Names a run that somebody asked for, which its file does not decide about. */
 const runNowItemId = (trigger: string, at: string): string => `trigger:now:${trigger}@${at}`;
+/** An item of a due time. That of a webhook delivery has a second `@`. */
+const SCHEDULED_ITEM = /^trigger:([^:@]+)@([^@]+)$/u;
 /** The name of a trigger has no `:` or `@`, and the id that a sender gave a delivery may have them. */
 const ITEM_ID = /^trigger:(now:)?([^:@]+)@/u;
 /** The trigger of an item. Undefined for one that was moved to another session. */
@@ -78,6 +81,8 @@ const runText = ({ state, detail, reply }: TriggerHistoryRecord): string | undef
     : said;
 };
 
+const shownIn = (timezone: string, time: Date): string =>
+  `${time.toLocaleString("sv-SE", { timeZone: timezone, dateStyle: "short", timeStyle: "short" })} (${timezone})`;
 const oneLine = (text: string): string => text.replace(/\s+/gu, " ").trim().slice(0, PREVIEW_CHARACTERS);
 
 /** Added to the system prompt of a turn in a trigger's session that no person started. */
@@ -250,9 +255,7 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
   };
 
   const fire = async (
-    trigger: Pick<Extract<TriggerFile, { readonly ok: true }>, "name" | "prompt"> & {
-      readonly settings: CronSettings;
-    },
+    trigger: Pick<Extract<TriggerFile, { readonly ok: true }>, "name" | "prompt" | "settings">,
     due: Date,
     run: TriggerRunRecord | undefined,
   ): Promise<void> => {
@@ -261,15 +264,17 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
     const skip = async (reason: string): Promise<void> =>
       await records.recordSkip({ name, startedBy: "schedule", scheduledAt, reason });
     const isReflection = name === options.reflection.name;
-    if (!isReflection && options.now().getTime() - due.getTime() > LATE_MS)
+    // Work for one time is late rather than lost, so what a schedule skips it waits for.
+    const isOnce = settings.source === "once";
+    if (!isReflection && !isOnce && options.now().getTime() - due.getTime() > LATE_MS)
       return await skip("The computer was asleep.");
     try {
       const reason = isReflection ? await options.reflection.reasonNotToRun() : undefined;
       if (reason !== undefined) return await skip(reason);
       if (await stillGoing(name, run?.fired?.sessionId))
-        return await skip("The previous run was still going.");
+        return isOnce ? undefined : await skip("The previous run was still going.");
       const sessionId = await openSession(name, settings);
-      if (await waitsForUser(sessionId)) return await skip(SESSION_PAUSED);
+      if (await waitsForUser(sessionId)) return isOnce ? undefined : await skip(SESSION_PAUSED);
       const intentId = itemId(name, scheduledAt);
       await options.queue.dispatch(sessionId, { type: "enqueue", intentId, text: prompt }, {}, "trigger");
       await records.recordFire({
@@ -284,6 +289,19 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
     } catch (cause) {
       await recordFailedStart(name, "schedule", scheduledAt, run, cause);
     }
+  };
+
+  /**
+   * When a trigger for one time still has to run. Undefined once that time had its run, whatever else
+   * in the file changed. Another time arms it again.
+   */
+  const pendingOnce = async (name: string, settings: OnceSettings): Promise<Date | undefined> => {
+    const due = onceDue(settings);
+    const scheduledAt = due?.toISOString();
+    if (scheduledAt === undefined) return undefined;
+    return (await records.isHandled({ name, scheduledAt, intentId: itemId(name, scheduledAt) }))
+      ? undefined
+      : due;
   };
 
   /**
@@ -443,7 +461,12 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
     for (const trigger of await folder.read()) {
       if (!trigger.ok) continue;
       const { name, settings, prompt } = trigger;
-      if (!settings.enabled || settings.source !== "cron") continue;
+      if (!settings.enabled || settings.source === "webhook") continue;
+      if (settings.source === "once") {
+        const due = await pendingOnce(name, settings);
+        if (due && due <= now && !state.paused) await fire({ name, settings, prompt }, due, runs.get(name));
+        continue;
+      }
       // A name never fires twice for one time, also when its file was edited, replaced, or made anew.
       const run = runs.get(name);
       const handled = new Date(run?.scheduledAt ?? 0);
@@ -483,12 +506,25 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
   /** A process that ended left items marked as running. Those whose turn does not go on are over. */
   const recover = async (goesOn: ReadonlySet<string>): Promise<void> => {
     for (const { intentId, sessionId, status } of await records.listOpenItems()) {
+      // The process may have ended right after it stored the item.
+      const [, name, scheduledAt] = SCHEDULED_ITEM.exec(intentId) ?? [];
+      if (name !== undefined && scheduledAt !== undefined)
+        await records.recordFire({
+          name,
+          startedBy: "schedule",
+          scheduledAt,
+          intentId,
+          sessionId,
+          firedAt: timestamp(),
+        });
       await options.inspect(sessionId);
       if (state.paused) await takeBack(sessionId, intentId, PAUSED);
       if (status === "pending" || goesOn.has(sessionId)) continue;
       if ((await records.listOpenItems()).some((item) => item.intentId === intentId)) continue;
       await reportStopped(intentId, sessionId);
     }
+    // The process may have ended in the middle of a pause.
+    if (state.paused) await Promise.all(Array.from(unattended.keys(), options.stopSubAgents));
     await refreshUnread();
   };
 
@@ -545,7 +581,14 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
   const describeStart = async (
     name: string,
     settings: TriggerSettings,
-  ): Promise<Pick<TriggerSummary, "schedule" | "webhook" | "nextRun" | "error">> => {
+  ): Promise<Pick<TriggerSummary, "schedule" | "once" | "webhook" | "nextRun" | "error">> => {
+    if (settings.source === "once") {
+      const due = await pendingOnce(name, settings);
+      const at = onceDue(settings)?.toISOString() ?? settings.at;
+      return createConditionalObject({ once: { at, done: due === undefined } })
+        .addOptional(due && settings.enabled && !state.paused ? { nextRun: due.toISOString() } : undefined)
+        .finish();
+    }
     if (settings.source === "cron") {
       const { schedule, timezone } = settings;
       const nextRun =
@@ -742,16 +785,25 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
     if (state.paused)
       return failed(`All triggers are paused. ${state.paused.reason}`, `noesis resume${homeOption}`);
     passed("The trigger is on.");
+    if (settings.source === "once") {
+      const due = await pendingOnce(name, settings);
+      if (!due)
+        return failed(
+          "It is done, because it had its run for this time.",
+          `Set at: to a new time in ${trigger.path}`,
+        );
+      passed(
+        due <= options.now()
+          ? "Its time has come, so it runs as soon as it can."
+          : `It runs once, at ${shownIn(settings.timezone, due)}.`,
+      );
+      return Object.freeze(steps);
+    }
     if (settings.source === "cron") {
       let due: Date | undefined = options.now();
       for (let count = 0; due && count < CHECKED_DUE_TIMES; count += 1) {
         due = nextDue(settings, due);
-        const shown = due?.toLocaleString("sv-SE", {
-          timeZone: settings.timezone,
-          dateStyle: "short",
-          timeStyle: "short",
-        });
-        if (shown) passed(`${count === 0 ? "It runs next at" : "Then at"} ${shown} (${settings.timezone}).`);
+        if (due) passed(`${count === 0 ? "It runs next at" : "Then at"} ${shownIn(settings.timezone, due)}.`);
       }
       return Object.freeze(steps);
     }
@@ -861,6 +913,10 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
     },
   });
 
+  /** What the agents of a session still do after a restart stays known as unattended work. */
+  const continueAgents = (sessionId: string, triggerIntentId: string | undefined): void =>
+    void unattended.set(sessionId, triggerIntentId === undefined ? undefined : triggerOf(triggerIntentId));
+
   const hourAgo = (): string => new Date(options.now().getTime() - HOUR_MS).toISOString();
 
   let timer: NodeJS.Timeout | undefined;
@@ -907,9 +963,10 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
     } satisfies Partial<NoesisClientPort>),
     /** A turn from before a restart goes on, in the place it had. Call it before `start`. */
     continueTurn: (sessionId: string, triggerIntentId: string | undefined): void => {
-      unattended.set(sessionId, triggerIntentId === undefined ? undefined : triggerOf(triggerIntentId));
+      continueAgents(sessionId, triggerIntentId);
       running.add(sessionId);
     },
+    continueAgents,
     /** Starts firing. Without it, triggers can be seen and changed and none runs. */
     start: async (): Promise<void> => {
       const goesOn = new Set(running);

@@ -7,13 +7,7 @@ import {
   learnedCapabilitySkillName,
   sha256,
 } from "@noesis/domain";
-import {
-  AgentHarness,
-  TODO_CONTEXT,
-  type AgentLane,
-  type AgentMessage,
-  type Skill,
-} from "@earendil-works/pi-agent-core";
+import { AgentHarness, TODO_CONTEXT, type AgentLane, type Skill } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, Models, UserMessage } from "@earendil-works/pi-ai";
 import {
   type AgentAssistantMessageBoundary,
@@ -25,7 +19,6 @@ import {
   type AgentRuntimeRequest,
   type AgentRuntimeResult,
   type AgentSteerResult,
-  agentRunNotResumable,
   capabilityFolderIndex,
   type FrozenTurnPlan,
   type NoesisAgentRuntime,
@@ -50,6 +43,15 @@ import {
   NOESIS_PI_COMPACTION_SETTINGS,
   NOESIS_PI_LANE_NAME,
 } from "./session-lifecycle.ts";
+import {
+  addAbsenceNotice,
+  checkRunContract,
+  holdAtSafePoint,
+  readRunSoFar,
+  RUNTIME_NAME,
+  type TakenSteer,
+  userMessageText,
+} from "./run-resume.ts";
 import { resolvePiSkillInvocation } from "./skill-invocation.ts";
 import type { PiSkillLibrary, PiSkillResource } from "./skill-library.ts";
 export type {
@@ -107,16 +109,6 @@ function assistantReasoning(message: { readonly content: readonly unknown[] }): 
       return typeof part.thinking === "string" && part.thinking.length > 0 ? [part.thinking] : [];
     })
     .join("\n\n");
-}
-function userMessageText(message: { readonly content: string | readonly unknown[] }): string {
-  if (typeof message.content === "string") return message.content;
-  return message.content
-    .flatMap((part) => {
-      if (!part || typeof part !== "object" || !("type" in part) || part.type !== "text" || !("text" in part))
-        return [];
-      return typeof part.text === "string" ? [part.text] : [];
-    })
-    .join("");
 }
 function escapeSkillPromptXml(value: string): string {
   return value
@@ -405,31 +397,6 @@ function piToolUpdatePayload(value: unknown): unknown {
       .finish(),
   );
 }
-/** Also part of a run's journal, which only the same version can read. */
-const RUNTIME_NAME = "pi-agent-harness-0.85.0";
-const LONG_ABSENCE_MS = 60 * 60_000;
-/**
- * Tells the model that time has passed, at the place where the run stopped, when it was long enough for
- * facts to have changed. After a shorter stop there is nothing the model has to know.
- */
-function createAbsenceNotice(writtenAt: string, resumedAt: string) {
-  const away = Date.parse(resumedAt) - Date.parse(writtenAt);
-  if (!(away > LONG_ABSENCE_MS)) return undefined;
-  const hours = Math.round(away / LONG_ABSENCE_MS);
-  const passed =
-    hours < 48
-      ? `${String(hours)} ${hours === 1 ? "hour has" : "hours have"}`
-      : `${String(Math.round(hours / 24))} days have`;
-  const notice = priorUserMessage(
-    `[Message from Noesis, not from the user: about ${passed} passed since the last step, so files and facts may have changed.]`,
-    Date.parse(resumedAt),
-  );
-  let position: number | undefined;
-  return async ({ messages }: { readonly messages: AgentMessage[] }) => {
-    position ??= messages.length;
-    return { messages: [...messages.slice(0, position), notice, ...messages.slice(position)] };
-  };
-}
 export interface PiAgentRuntime extends NoesisAgentRuntime {
   readonly name: typeof RUNTIME_NAME;
 }
@@ -449,8 +416,7 @@ export function createPiAgentRuntime(
     readonly provider: string;
     readonly model: string;
     readonly pendingSteers: PendingPiSteer[];
-    /** Steers that the process before took over but whose delivery nobody recorded. */
-    readonly takenSteers: { readonly text: string; readonly consumed: boolean }[];
+    readonly takenSteers: TakenSteer[];
     readonly discardJournal: () => Promise<void>;
     readonly consumed: () => AgentSteerResult;
     acceptsSteering: boolean;
@@ -771,11 +737,7 @@ export function createPiAgentRuntime(
         ),
         skills: sha256(canonicalJson(skillSnapshot.skills.map((skill) => [skill.name, skill.contentDigest]))),
       };
-      const changed = Object.entries(contract).filter(
-        ([part, digest]) => resumed !== undefined && resumed.contract[part] !== digest,
-      );
-      if (changed.length > 0)
-        throw agentRunNotResumable(`these changed: ${changed.map(([part]) => part).join(", ")}`);
+      checkRunContract(resumed, contract);
       let requestBudgetFailure: Error | undefined;
       const requestModels = createPiRequestGuardedModels(models, () => requestBudgetFailure);
       const { harness } = await AgentHarness.create(
@@ -800,24 +762,8 @@ export function createPiAgentRuntime(
       installPromptCacheKey(harness, cwd, `foreground:${request.trailId}`);
       const lane = await harness.lane(NOESIS_PI_LANE_NAME, TODO_CONTEXT);
       execution.lane = lane;
-      const absenceNotice = resume && createAbsenceNotice(resume.writtenAt, now());
-      const unsubscribeNotice = absenceNotice
-        ? harness.hooks.on("transform_context", absenceNotice)
-        : () => undefined;
-      // Pi calls both before it records that the step begins, so a run that ends here shows no trace of it.
-      const hold = async (): Promise<undefined> => {
-        const { signal } = execution.controller;
-        if (!holding || signal.aborted) return undefined;
-        execution.atSafePoint = true;
-        await new Promise<void>((resolve) => {
-          signal.addEventListener("abort", () => resolve(), { once: true });
-        });
-        return undefined;
-      };
-      const unsubscribeHolds = [
-        harness.hooks.on("before_request", hold),
-        harness.hooks.on("before_tool", hold),
-      ];
+      const unsubscribeNotice = resume ? addAbsenceNotice(harness, resume.writtenAt, now()) : () => undefined;
+      const unsubscribeHold = holdAtSafePoint(harness, execution, execution.controller.signal, () => holding);
       const requestBudget =
         plan?.requestTokenBudget === undefined
           ? undefined
@@ -1061,16 +1007,10 @@ export function createPiAgentRuntime(
         return undefined;
       });
       if (resume && resumed) {
-        const own = await lane.findEntries({ order: "oldestFirst" }, TODO_CONTEXT);
-        const [, ...steered] = own.flatMap((entry) =>
-          entry.seq >= resumed.firstSeq && entry.type === "message" && entry.message.role === "user"
-            ? [userMessageText(entry.message)]
-            : [],
-        );
-        const answers = own.flatMap((entry) =>
-          entry.seq >= resumed.firstSeq && entry.type === "message" && entry.message.role === "assistant"
-            ? [entry.message]
-            : [],
+        const { answers, hasQueuedSteering, takenSteers } = await readRunSoFar(
+          lane,
+          resumed.firstSeq,
+          resume.delivered,
         );
         terminalAssistant = answers.at(-1);
         // The process may have ended between Pi's commit and the delivery of what it committed.
@@ -1079,23 +1019,8 @@ export function createPiAgentRuntime(
         for (const message of reasoned.slice(resume.delivered.reasoningMessages)) deliverReasoning(message);
         for (const message of spoken.slice(resume.delivered.assistantMessages.length)) deliverText(message);
         emit({ type: "resumed", timelineSequence: claimTimelineSequence(), createdAt: now() });
-        const unrecorded = [...steered];
-        for (const text of resume.delivered.steers) {
-          const index = unrecorded.indexOf(text);
-          if (index >= 0) unrecorded.splice(index, 1);
-        }
-        const watched = await lane.watch(TODO_CONTEXT);
-        watched.unsubscribe();
-        const waiting = watched.snapshot.queues.flatMap((item) =>
-          item.kind === "steer" && item.type === "message" && item.message.role === "user"
-            ? [userMessageText(item.message)]
-            : [],
-        );
-        execution.hasQueuedSteering = waiting.length > 0;
-        execution.takenSteers.push(
-          ...unrecorded.map((text) => ({ text, consumed: true })),
-          ...waiting.map((text) => ({ text, consumed: false })),
-        );
+        execution.hasQueuedSteering = hasQueuedSteering;
+        execution.takenSteers.push(...takenSteers);
       } else await begin(contract);
       execution.acceptsSteering = true;
       emit({ type: "status", status: "started" });
@@ -1172,7 +1097,7 @@ export function createPiAgentRuntime(
         unsubscribeProviderAbort();
         unsubscribeBudgetGuard();
         unsubscribeNotice();
-        for (const dispose of unsubscribeHolds) dispose();
+        unsubscribeHold();
         await abortPromise;
         settlePendingSteers(
           execution,

@@ -161,7 +161,9 @@ async function stopHomeServer(home: string, now: boolean): Promise<boolean> {
   const stopped = await stopServer(home, now);
   const continues = stopped?.continues ?? 0;
   if (continues > 0)
-    console.log(`${counted(continues, "turn goes", "turns go")} on when the server starts again.`);
+    console.log(
+      `${counted(continues, "turn or agent goes", "turns and agents go")} on when the server starts again.`,
+    );
   return stopped !== undefined;
 }
 

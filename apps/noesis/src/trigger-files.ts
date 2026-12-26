@@ -63,17 +63,20 @@ const common = {
     .transform((enabled) => enabled === "true"),
 };
 
+const timezone = z
+  .string()
+  .refine(isTimezone, "must be an IANA time zone such as Europe/Berlin")
+  .default(() => Intl.DateTimeFormat().resolvedOptions().timeZone);
+
 /** What the frontmatter may say. Single values are text, because that is what a line of a file holds. */
 const TriggerSettingsSchema = z.discriminatedUnion("source", [
   z.strictObject({
     source: z.literal("cron"),
     schedule: z.string().min(1),
-    timezone: z
-      .string()
-      .refine(isTimezone, "must be an IANA time zone such as Europe/Berlin")
-      .default(() => Intl.DateTimeFormat().resolvedOptions().timeZone),
+    timezone,
     ...common,
   }),
+  z.strictObject({ source: z.literal("once"), at: z.string(), timezone, ...common }),
   z.strictObject({
     source: z.literal("webhook"),
     scheme: z.enum(WEBHOOK_SCHEMES),
@@ -87,6 +90,7 @@ const TriggerSettingsSchema = z.discriminatedUnion("source", [
 ]);
 export type TriggerSettings = z.output<typeof TriggerSettingsSchema>;
 export type CronSettings = Extract<TriggerSettings, { readonly source: "cron" }>;
+export type OnceSettings = Extract<TriggerSettings, { readonly source: "once" }>;
 export type WebhookSettings = Extract<TriggerSettings, { readonly source: "webhook" }>;
 
 export type TriggerFile = {
@@ -132,6 +136,14 @@ function instantOf(timezone: string, shown: number): number | undefined {
   );
 }
 
+/** The same, and the end of the jump for a time that the clock jumps over. */
+function instantOrJumpEnd(timezone: string, shown: number): number {
+  for (let time = shown; ; time += MINUTE_MS) {
+    const instant = instantOf(timezone, time);
+    if (instant !== undefined) return instant;
+  }
+}
+
 /**
  * The first due time after `after`. A five-field schedule is never due more than once a minute. When
  * the clocks go forward, the times they jump over are due once, at the end of the jump.
@@ -143,9 +155,20 @@ export function nextDue(settings: CronSettings, after: Date): Date | undefined {
   const due = next(timezone, after);
   const shown = next("UTC", new Date(after.getTime() + clockOffset(timezone, after.getTime())));
   if (!due || !shown || instantOf(timezone, shown.getTime()) !== undefined) return due;
-  let end: number | undefined;
-  for (let time = shown.getTime(); end === undefined; time += MINUTE_MS) end = instantOf(timezone, time);
-  return new Date(end);
+  return new Date(instantOrJumpEnd(timezone, shown.getTime()));
+}
+
+const AT = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})(Z|[+-]\d{2}:\d{2})?$/u;
+/** The one time a trigger is due. Undefined when `at` is no time. Without an offset it is local time. */
+export function onceDue({ at, timezone }: OnceSettings): Date | undefined {
+  const [, day, time, offset] = AT.exec(at) ?? [];
+  if (day === undefined || time === undefined) return undefined;
+  const shown = new Date(`${day}T${time}Z`);
+  // JavaScript takes February 30 for a day in March.
+  if (Number.isNaN(shown.getTime()) || !shown.toISOString().startsWith(`${day}T${time}`)) return undefined;
+  if (offset === undefined) return new Date(instantOrJumpEnd(timezone, shown.getTime()));
+  const due = new Date(`${day}T${time}${offset}`);
+  return Number.isNaN(due.getTime()) ? undefined : due;
 }
 
 const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
@@ -234,9 +257,13 @@ export function parseTriggerFile(path: string, text: string): TriggerFile {
   if (!prompt) return invalid("The prompt below the frontmatter is empty");
   if (prompt.length > PROMPT_CHARACTERS)
     return invalid(`The prompt is longer than ${PROMPT_CHARACTERS.toLocaleString("en")} characters`);
-  if (parsed.data.source === "webhook") {
-    if (name === REFLECTION_TRIGGER) return invalid("source: reflection runs on a schedule");
-  } else
+  if (name === REFLECTION_TRIGGER && parsed.data.source !== "cron")
+    return invalid("source: reflection runs on a schedule");
+  if (parsed.data.source === "once" && !onceDue(parsed.data))
+    return invalid(
+      "at: must be a day and a time such as 2027-03-31 09:00, with an offset such as +02:00 or Z if it is not local time",
+    );
+  if (parsed.data.source === "cron")
     try {
       if (!nextDue(parsed.data, new Date())) return invalid("schedule: no such time ever comes");
     } catch (cause) {

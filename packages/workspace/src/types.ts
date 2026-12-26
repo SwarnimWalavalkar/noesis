@@ -545,7 +545,10 @@ export interface OperationalRepositories {
       readonly settledAt: string;
     }) => Promise<void>;
   };
-  /** Recovery state of running turns. Its content is opaque here, and it is gone once the turn settles. */
+  /**
+   * Recovery state of running turns and subagent tasks, under the id of either. Its content is opaque
+   * here, and it is gone once the run settles.
+   */
   readonly runJournals: {
     readonly open: (journal: {
       readonly runId: string;
@@ -785,6 +788,13 @@ export interface OperationalRepositories {
     readonly listRuns: () => Promise<readonly TriggerRunRecord[]>;
     /** The runs and skips of one trigger, newest first. */
     readonly listHistory: (name: string, limit: number) => Promise<readonly TriggerHistoryRecord[]>;
+    /** Whether a trigger's scheduled time has a run, a skip, or an inbox item. */
+    readonly isHandled: (due: {
+      readonly name: string;
+      readonly scheduledAt: string;
+      readonly intentId: string;
+    }) => Promise<boolean>;
+    /** Records the run of one inbox item. Again it changes nothing. */
     readonly recordFire: (fire: {
       readonly name: string;
       readonly startedBy: TriggerHistoryRecord["startedBy"];
@@ -824,7 +834,7 @@ export interface OperationalRepositories {
     }) => Promise<void>;
     /** Everything that is recorded under one name, and the sessions it started, goes to another. */
     readonly rename: (from: string, to: string) => Promise<void>;
-    /** Forgets runs from before a time, but not the last ones of the triggers to keep. */
+    /** Forgets runs from before a time, but not the last ones, for each way to start one, of the triggers to keep. */
     readonly deleteRuns: (request: {
       readonly before: string;
       readonly keep: readonly string[];
@@ -966,7 +976,18 @@ export interface OperationalRepositories {
     readonly put: (record: SubAgentRecord) => Promise<void>;
     readonly getTask: (taskId: string) => Promise<SubAgentTaskRecord | undefined>;
     readonly listTasks: (agentId: string) => Promise<readonly SubAgentTaskRecord[]>;
+    /** The tasks of every agent that wait or run, those that run first. */
+    readonly listUnfinishedTasks: () => Promise<readonly SubAgentTaskRecord[]>;
     readonly putTask: (record: SubAgentTaskRecord) => Promise<void>;
+    /**
+     * Ends a task: what it kept to go on after a crash is deleted, what it read counts as delivered,
+     * and the notice for who asked for it is accepted, all at once. Returns the notice.
+     */
+    readonly settleTask: (settlement: {
+      readonly task: SubAgentTaskRecord;
+      readonly settledAt: string;
+      readonly notice?: Omit<AgentMailboxMessageRecord, "sequence">;
+    }) => Promise<AgentMailboxMessageRecord | undefined>;
     readonly claimTask: (taskId: string, startedAt: string) => Promise<SubAgentTaskRecord | undefined>;
     readonly appendMessage: (
       record: Omit<AgentMailboxMessageRecord, "sequence">,
@@ -988,6 +1009,8 @@ export interface OperationalRepositories {
     readonly listAcceptedMessagesForRecipient: (
       recipient: AgentAddress,
     ) => Promise<readonly AgentMailboxMessageRecord[]>;
+    /** The messages to any recipient that nobody has taken yet, oldest first. */
+    readonly listWaitingMessages: () => Promise<readonly AgentMailboxMessageRecord[]>;
     readonly putMessage: (record: AgentMailboxMessageRecord) => Promise<void>;
     /**
      * Atomically record claimed foreground mailbox messages as one message of the session, with every
@@ -1005,7 +1028,8 @@ export interface OperationalRepositories {
     readonly listTimeline: (taskId: string) => Promise<readonly SubAgentTimelineRecord[]>;
     readonly putModelCall: (record: SubAgentModelCallRecord) => Promise<void>;
     readonly listModelCalls: (taskId: string) => Promise<readonly SubAgentModelCallRecord[]>;
-    readonly recoverInterrupted: (interruptedAt: string) => Promise<number>;
+    /** Puts in order what a process that ended left. Its unfinished tasks stay as they are. */
+    readonly recoverInterrupted: (interruptedAt: string) => Promise<void>;
   };
   readonly workflows: {
     readonly getRun: (runId: string) => Promise<WorkflowRunRecord | undefined>;

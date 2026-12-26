@@ -35,7 +35,7 @@ export interface ServerStatus {
 
 /** What a server says when it is told to stop, once nothing more keeps it. One that is older says less. */
 export interface ServerStopping extends ServerStatus {
-  /** How many turns go on when it starts again. */
+  /** How many turns and subagent tasks go on when it starts again. */
   readonly continues?: number;
 }
 

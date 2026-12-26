@@ -168,7 +168,7 @@ If no check fails, answer exactly [silent].
 | ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `description` | Optional. One line about what the trigger is for, up to 200 characters. `/triggers` shows it.                                                                                                                                                                                                                                                                        |
 | `notify`      | When a run gives you a notice. `always`, the default, is after every run that has something to say. `failures` is only when a run failed, could not start, or waits for your approval. `never` is no notice about results. An action that waits for your approval is always shown, because the run cannot go on without you. The history keeps every run either way. |
-| `source`      | `cron`, or `webhook` for [work that starts on an event](#run-work-when-a-webhook-arrives).                                                                                                                                                                                                                                                                           |
+| `source`      | `cron`, `once` for [work for one time](#run-work-once), or `webhook` for [work that starts on an event](#run-work-when-a-webhook-arrives).                                                                                                                                                                                                                           |
 | `schedule`    | Five cron fields: minute, hour, day of the month, month, day of the week.                                                                                                                                                                                                                                                                                            |
 | `timezone`    | An IANA time zone. The default is the one of the computer that runs Noesis.                                                                                                                                                                                                                                                                                          |
 | `session`     | `fresh`, the default, gives every run a new session. Any other name is one session that the runs of this trigger share.                                                                                                                                                                                                                                              |
@@ -181,7 +181,7 @@ The text below is the prompt. A change counts from the next second on. A file wi
 | -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `/triggers` or `noesis triggers` | Lists each trigger with its next run or its webhook, its last run and result, its `notify` setting, and its file. `reflect` is marked as built in.                               |
 | `noesis triggers runs NAME`      | Prints the last 50 runs, newest first, with how each one started and ended, how long it took, and its result. `-n COUNT` prints more or fewer, and `--json` prints them as data. |
-| `noesis triggers check NAME`     | Looks at everything the trigger needs and says how to fix what is missing. For a schedule, it prints the next three due times.                                                   |
+| `noesis triggers check NAME`     | Looks at everything the trigger needs and says how to fix what is missing. For a schedule, it prints the next due times.                                                         |
 | `/back`                          | Returns to your own conversation from the session of a trigger.                                                                                                                  |
 | `/pause` or `noesis pause`       | Stops everything triggers started, takes their waiting runs back, and starts nothing more.                                                                                       |
 | `/unpause` or `noesis resume`    | Lets them run again.                                                                                                                                                             |
@@ -213,11 +213,30 @@ A run is an ordinary turn with the same permissions and the same [review of its 
 
 A run may send a message to another of your sessions. It appears there at once and marks that session as unread. It starts no turn, and the next turn there reads it.
 
-A due time is skipped when the server was not running, the computer slept, triggers were paused, or the last run of the same trigger still goes. Skipped runs are not made up for, except a missed [reflection](#reflection). When the clocks go forward, the times they jump over come once, at the end of the jump: `30 2 * * *` and `15,45 2 * * *` both run once at 03:00. When they go back, a schedule with one time a day runs once, and one with several minutes or steps also runs in the repeated hour.
+A due time of a schedule is skipped when the server was not running, the computer slept, triggers were paused, or the last run of the same trigger still goes. Skipped runs are not made up for, except a missed [reflection](#reflection). When the clocks go forward, the times they jump over come once, at the end of the jump: `30 2 * * *` and `15,45 2 * * *` both run once at 03:00. When they go back, a schedule with one time a day runs once, and one with several minutes or steps also runs in the repeated hour.
 
 At most two runs work at the same time, and they never hold up a turn you start. What you send to a session that runs of a trigger share goes ahead of the ones that wait there. Otherwise the run that waits longest is next. The same limits, and `/pause`, hold for every turn that no person started, such as one that a message from another session or from a subagent woke while its session was idle. After a restart of the computer, opening `noesis` starts the background server. `noesis server install` makes it [start at login](#the-background-server) instead.
 
 `unattended.maxDollarsPerHour` is the most that triggers and the work they cause may spend in any hour. The default is $5, which is about 10 to 25 ordinary runs. Reaching it does what `/pause` does and says why, and resuming starts a new hour. Some models have no known price, such as those of a subscription. Their tokens count toward `unattended.maxTokensPerHour` instead, 5,000,000 by default. Calls of the action reviewer and of MCP servers that ask for a model count too, also when they fail. The amount is checked after each model call, so the last call can go over it.
+
+### Run work once
+
+Ask Noesis to do something later: "remind me tomorrow at 9 to call the dentist". It writes a trigger with `source: once` and a time, `at`, in place of `schedule`:
+
+```markdown
+---
+source: once
+at: 2027-03-31 09:00
+---
+
+Remind me to call the dentist.
+```
+
+`at` is a day and a time to the minute. It counts in `timezone`, which is the time zone of the computer that runs Noesis when you leave it out. You can also write an offset, as in `2027-03-31T09:00+02:00`, or `Z` for UTC. The other settings are the same.
+
+It runs once. When Noesis was not running at that time, the computer slept, or triggers were paused, it runs as soon as it can, and it waits for a run of the same trigger that still goes. So a time that has already passed runs at once. Afterwards the file stays, and `/triggers` shows it as done. Changing something else in the file, or its name, does not run it again. A new time does. A run that could not start, that failed, or that `/pause` stopped or took back also counts as done, and `/triggers` says what happened.
+
+Noesis uses the same for its own waiting. When it has to look at something again later, it writes such a file and ends the turn.
 
 ## Run work when a webhook arrives
 
@@ -369,7 +388,7 @@ If the turn needs an answer from a person, an open `noesis` of the same home sho
 | `noesis serve`          | Runs the server in this terminal instead, until Ctrl+C or SIGTERM. A second Ctrl+C skips the wait for running turns.                                                                                                                |
 | `noesis --standalone`   | Runs everything in this process, without a server. A turn that runs when you quit goes on the next time you open this home.                                                                                                         |
 
-A turn that runs when the server stops or crashes goes on when a server starts again. The session shows "Continued after a restart" at that place. A model request that was cut is sent again. A command that was cut in the middle is not run again, and Noesis is told that it was cut. An action that waited for your approval asks again. While the server stops it takes no webhooks, so their senders can try again. Press Esc to end a turn for good. A turn that Noesis stopped during four times ends as failed, and one that can't go on exactly, for example because an update changed a tool, ends with the reason in its session. Subagents end with the server.
+A turn that runs when the server stops or crashes goes on when a server starts again. The session shows "Continued after a restart" at that place. A model request that was cut is sent again. A command that was cut in the middle is not run again, and Noesis is told that it was cut. An action that waited for your approval asks again. While the server stops it takes no webhooks, so their senders can try again. Press Esc to end a turn for good. A turn that Noesis stopped during four times ends as failed, and one that can't go on exactly, for example because an update changed a tool, ends with the reason in its session. Subagents go on in the same way and by the same rules, and a turn that waited for one gets its result as a message.
 
 `noesis server install` uses launchd on macOS and a user service of systemd on Linux. Triggers then run after a reboot without anybody opening `noesis`. `noesis server stop` still stops the server, and it stays stopped until you start it or log in again. The service does not see the environment variables of your terminal, and its file holds no secrets, so keep your provider keys with `noesis auth login`. It takes its addresses from `config.json`. A server that an earlier version installed gets less time to stop, which `noesis server install` corrects. On Linux, such services start when you log in. `loginctl enable-linger` makes them start with the computer.
 

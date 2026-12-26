@@ -28,6 +28,8 @@ export interface TriggerSummary {
   readonly prompt?: string;
   /** When it fires, as the file says it and in words. Missing when something else than time starts it. */
   readonly schedule?: { readonly expression: string; readonly timezone: string; readonly words: string };
+  /** The one time it is for, and whether that had its run. Then it does nothing until it gets a new time. */
+  readonly once?: { readonly at: string; readonly done: boolean };
   /** What starts it, when that is a webhook. */
   readonly webhook?: {
     /** Where deliveries go on the webhook listener. */

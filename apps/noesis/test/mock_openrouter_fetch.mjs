@@ -14,20 +14,33 @@ function messageText(message) {
 const toolResults = ({ content }) =>
   Array.isArray(content) ? content.filter(({ type }) => type === "tool_result") : [];
 
-/** What Noesis itself tells the model after a restart is not what the user asked. */
-const lastUserMessage = (messages) =>
-  messages.findLast(
-    (message) =>
-      message?.role === "user" &&
-      toolResults(message).length === 0 &&
-      !messageText(message).startsWith("[Message from Noesis"),
-  );
+const isAnswer = ({ role, content }) =>
+  role === "assistant" && !(Array.isArray(content) && content.some(({ type }) => type === "tool_use"));
+
+/**
+ * What the model is asked since its last answer. What Noesis itself tells it, such as the result of an
+ * agent, only counts when nothing else does.
+ */
+const lastUserMessage = (messages) => {
+  const asking = messages
+    .slice(messages.findLastIndex(isAnswer) + 1)
+    .filter(
+      (message) =>
+        message?.role === "user" &&
+        toolResults(message).length === 0 &&
+        !messageText(message).startsWith("[Message from Noesis"),
+    );
+  return asking.findLast((message) => !messageText(message).startsWith("<system-reminder>")) ?? asking.at(-1);
+};
+
+/** What a message asks, without the line that tells an agent who sent it. */
+const asked = (message) => messageText(message).replace(/^\[(?:foreground|subagent):[^\]]+\]\n/u, "");
 
 /** A prompt that starts with "Call " names tool calls as JSON, which the model makes one after another. */
 function nextToolCall(body) {
   const messages = Array.isArray(body?.messages) ? body.messages : [];
   const prompt = lastUserMessage(messages);
-  const text = messageText(prompt);
+  const text = asked(prompt);
   if (!text.startsWith("Call ")) return undefined;
   const made = messages.slice(messages.indexOf(prompt)).flatMap(toolResults).length;
   const call = JSON.parse(text.slice("Call ".length))[made];
@@ -52,7 +65,7 @@ function completionText(body) {
       reason: "The controlled Pi provider found no durable change.",
     });
   const lastUser = lastUserMessage(messages);
-  return `Controlled Pi completion for: ${messageText(lastUser)}`;
+  return `Controlled Pi completion for: ${asked(lastUser)}`;
 }
 
 const realFetch = globalThis.fetch;
