@@ -5,7 +5,7 @@ describe("CLI argument grammar", () => {
   test.each([
     {
       args: ["inspect", "--continue"],
-      message: "--continue is available only with the tui command",
+      message: "--continue is available only with the tui and run commands",
     },
     {
       args: ["inspect", "unexpected"],
@@ -30,7 +30,7 @@ describe("CLI argument grammar", () => {
     },
     {
       args: ["inspect", "--trust-workspace"],
-      message: "--trust-workspace is valid only for the tui or skills command",
+      message: "--trust-workspace is valid only for the tui, run, or skills command",
     },
     {
       args: ["--continue", "--resume"],

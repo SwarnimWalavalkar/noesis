@@ -9,7 +9,7 @@ import {
 } from "@noesis/domain";
 import { defineTool, type ToolDefinition, type ToolExecutionContext } from "@noesis/tools";
 import { z } from "zod";
-import type { McpHostManager, McpInvocationContext, McpProgressEvent } from "./host.ts";
+import type { McpInvocationContext, McpProgressEvent, McpServerAccess } from "./host.ts";
 const validator = new AjvJsonSchemaValidator();
 const jsonOutput = z.json();
 const serverName = z.string().trim().min(1).max(64);
@@ -40,9 +40,11 @@ function protocolTool<Input>(input: {
 }
 /** Freeze the current MCP discovery snapshot into the ordinary Noesis Broker catalog. */
 export function createMcpToolDefinitions(
-  host: McpHostManager,
+  host: McpServerAccess,
   options: Readonly<{
     modelRoute?: McpInvocationContext["route"];
+    /** Where the calling session works. */
+    projectDirectory?: string;
   }> = {},
 ): readonly ToolDefinition[] {
   const frozenServers = new Map(host.listServers().map((server) => [server.name, server]));
@@ -68,6 +70,11 @@ export function createMcpToolDefinitions(
             sessionId: context.sessionId,
           } as const)
             .addOptional(context.turnId ? { turnId: context.turnId } : undefined)
+            .addOptional(
+              options.projectDirectory === undefined
+                ? undefined
+                : { projectDirectory: options.projectDirectory },
+            )
             .add({
               executionId: context.executionId,
               logicalExecutionId: context.logicalExecutionId,

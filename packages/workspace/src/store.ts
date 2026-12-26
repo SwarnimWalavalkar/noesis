@@ -101,6 +101,7 @@ import type {
   SearchConfiguration,
   SearchDocument,
   SearchSourceScope,
+  RecentSessionRecord,
   SessionRecord,
   SubAgentModelCallRecord,
   SubAgentRecord,
@@ -129,6 +130,19 @@ const SearchSourceScopeSchema = z.enum([
   "message",
   "tool_output",
 ]) satisfies z.ZodType<SearchSourceScope>;
+// Conditions on a row of `sessions`, and one on a row of `messages`.
+const VISIBLE_SESSION = `(json_type(sessions.metadata_json, '$.deletedAt') IS NULL
+  AND json_extract(sessions.metadata_json, '$.kind') IS NOT 'subagent'
+  AND json_extract(sessions.metadata_json, '$.hidden') IS NOT 1)`;
+const SESSION_HAS_ACTIVITY = `(
+  EXISTS(SELECT 1 FROM messages WHERE messages.session_id = sessions.session_id)
+  OR EXISTS(SELECT 1 FROM foreground_turns WHERE foreground_turns.session_id = sessions.session_id)
+  OR EXISTS(
+    SELECT 1 FROM user_intents
+    WHERE user_intents.session_id = sessions.session_id AND user_intents.status != 'withdrawn'
+  ))`;
+const SHOWN_MESSAGE = "json_extract(messages.metadata_json, '$.presentation') IS NOT 'reasoning'";
+const SESSION_PREVIEW_CHARACTERS = 500;
 // BOUNDARY: Operational identities canonicalize arbitrary adapter payloads into durable JSON.
 const persistedJsonValue = (value: unknown): JsonValue | undefined => {
   const encoded = JSON.stringify(value);
@@ -304,7 +318,10 @@ export async function createWorkspaceStore(
             live = !(error instanceof Error && "code" in error && error["code"] === "ESRCH");
           }
           if (live)
-            throw new Error(`Workspace already has a live runtime owner (${ownerId}, pid ${String(pid)})`);
+            throw Object.assign(
+              new Error(`Workspace already has a live runtime owner (${ownerId}, pid ${String(pid)})`),
+              { code: "home-in-use" },
+            );
         }
         db.prepare(`INSERT INTO runtime_owner(singleton, owner_id, pid, acquired_at)
            VALUES (1, ?, ?, ?)
@@ -1865,43 +1882,39 @@ function createOperationalRepositories(
     return databaseRef("sessions", record.sessionId);
   };
   const sessionHasConversationActivity = (sessionId: string): boolean =>
-    requiredNumber(
-      db
-        .prepare(`SELECT (
-          EXISTS(SELECT 1 FROM messages WHERE session_id = ?)
-          OR EXISTS(SELECT 1 FROM foreground_turns WHERE session_id = ?)
-          OR EXISTS(SELECT 1 FROM user_intents WHERE session_id = ? AND status != 'withdrawn')
-        ) AS present`)
-        .get(sessionId, sessionId, sessionId),
-      "present",
-    ) === 1;
-  const sessionHasDurableEvidenceReference = (sessionId: string): boolean =>
-    db
+    db.prepare(`SELECT 1 FROM sessions WHERE session_id = ? AND ${SESSION_HAS_ACTIVITY}`).get(sessionId) !==
+    undefined;
+  /** Which of these sessions some recorded evidence cites. Reads every JSON column once, however many are asked for. */
+  const sessionsCitedAsEvidence = (sessionIds: readonly string[]): ReadonlySet<string> => {
+    const cited = new Set<string>();
+    if (sessionIds.length === 0) return cited;
+    const columns = db
       .prepare(`SELECT schema.name AS table_name, column.name AS column_name
         FROM sqlite_schema AS schema
         JOIN pragma_table_info(schema.name) AS column
         WHERE schema.type = 'table'
           AND schema.name NOT LIKE 'sqlite_%'
           AND substr(column.name, -5) = '_json'`)
-      .all()
-      .some((row) => {
-        const table = quoteSqlIdentifier(requiredString(row, "table_name"));
-        const column = quoteSqlIdentifier(requiredString(row, "column_name"));
-        return (
-          db
-            .prepare(`SELECT 1
-              FROM ${table} AS record,
-                json_tree(
-                  CASE WHEN json_valid(record.${column}) THEN record.${column} ELSE NULL END
-                ) AS reference
-              WHERE reference.type = 'object'
-                AND json_extract(reference.value, '$.kind') = 'database_row'
-                AND json_extract(reference.value, '$.table') = 'sessions'
-                AND json_extract(reference.value, '$.rowId') = ?
-              LIMIT 1`)
-            .get(sessionId) !== undefined
-        );
-      });
+      .all();
+    for (const row of columns) {
+      const table = quoteSqlIdentifier(requiredString(row, "table_name"));
+      const column = quoteSqlIdentifier(requiredString(row, "column_name"));
+      const references = db
+        .prepare(`SELECT DISTINCT json_extract(reference.value, '$.rowId') AS session_id
+          FROM ${table} AS record,
+            json_tree(
+              CASE WHEN instr(record.${column}, '"sessions"') > 0 AND json_valid(record.${column})
+                THEN record.${column} ELSE NULL END
+            ) AS reference
+          WHERE reference.type = 'object'
+            AND json_extract(reference.value, '$.kind') = 'database_row'
+            AND json_extract(reference.value, '$.table') = 'sessions'
+            AND json_extract(reference.value, '$.rowId') IN (SELECT value FROM json_each(?))`)
+        .all(JSON.stringify(sessionIds));
+      for (const reference of references) cited.add(requiredString(reference, "session_id"));
+    }
+    return cited;
+  };
   const removeSessionSearchDocuments = (sessionId: string): void => {
     db.prepare(`DELETE FROM search_fts
       WHERE document_id IN (SELECT document_id FROM search_documents WHERE session_id = ?)`).run(sessionId);
@@ -1910,6 +1923,7 @@ function createOperationalRepositories(
   const deleteSessionRecord = (
     sessionId: string,
     deletedAt: string,
+    cited = sessionsCitedAsEvidence([sessionId]),
   ): "purged" | "retained-for-audit" | "missing" => {
     const row = db.prepare("SELECT * FROM sessions WHERE session_id = ?").get(sessionId);
     if (row === undefined) return "missing";
@@ -1919,7 +1933,7 @@ function createOperationalRepositories(
     if (typeof existingDeletedAt === "string") return "retained-for-audit";
     removeSessionSearchDocuments(sessionId);
     const purged =
-      !sessionHasDurableEvidenceReference(sessionId) &&
+      !cited.has(sessionId) &&
       Number(
         db
           .prepare(`DELETE FROM sessions
@@ -1975,6 +1989,35 @@ function createOperationalRepositories(
       if (session === undefined || requiredString(session, "status") === "running") return false;
       if (sessionHasConversationActivity(sessionId)) return false;
       return deleteSessionRecord(sessionId, deletedAt) !== "missing";
+    });
+  const deleteEmptySessions = async (deletedAt: string): Promise<number> =>
+    database.transaction(() => {
+      const empty = db
+        .prepare(`SELECT session_id FROM sessions
+           WHERE ${VISIBLE_SESSION} AND NOT ${SESSION_HAS_ACTIVITY} AND status != 'running'`)
+        .all()
+        .map((row) => requiredString(row, "session_id"));
+      const cited = sessionsCitedAsEvidence(empty);
+      for (const sessionId of empty) deleteSessionRecord(sessionId, deletedAt, cited);
+      return empty.length;
+    });
+  const moveSessionToProject = async (
+    sessionId: string,
+    projectRoot: string,
+    movedAt: string,
+  ): Promise<SessionRecord> =>
+    database.transaction(() => {
+      const row = db.prepare("SELECT * FROM sessions WHERE session_id = ?").get(sessionId);
+      if (row === undefined) throw new Error(`Session ${sessionId} does not exist`);
+      const session = decodeSession(row);
+      if (session.status === "running") throw new Error(`Running session ${sessionId} cannot be moved`);
+      if (session.projectRoot === undefined)
+        throw new Error(`Session ${sessionId} has no project directory to move from`);
+      db.prepare(`INSERT INTO session_project_moves(session_id, from_root, to_root, moved_at)
+         VALUES (?, ?, ?, ?)`).run(sessionId, session.projectRoot, projectRoot, movedAt);
+      db.prepare("UPDATE sessions SET project_root = ? WHERE session_id = ?").run(projectRoot, sessionId);
+      recordActivity(systemActor, "session.moved", "session", sessionId);
+      return Object.freeze({ ...session, projectRoot });
     });
   const putMessage = async (record: MessageRecord): Promise<DatabaseRowRef> => {
     database.transaction(() => {
@@ -3954,25 +3997,48 @@ function createOperationalRepositories(
         db.prepare("SELECT * FROM sessions ORDER BY created_at, session_id").all().map(decodeSession),
       listRecent: async ({ projectRoot, limit }: { readonly projectRoot?: string; readonly limit: number }) =>
         db
-          .prepare(`SELECT * FROM sessions
-             WHERE ${projectRoot === undefined ? "? IS NULL" : "project_root = ?"}
-               AND json_type(metadata_json, '$.deletedAt') IS NULL
-               AND json_extract(metadata_json, '$.kind') IS NOT 'subagent'
-               AND json_extract(metadata_json, '$.hidden') IS NOT 1
-               AND (
-                 EXISTS(SELECT 1 FROM messages WHERE messages.session_id = sessions.session_id)
-                 OR EXISTS(SELECT 1 FROM foreground_turns WHERE foreground_turns.session_id = sessions.session_id)
-                 OR EXISTS(
-                   SELECT 1 FROM user_intents
-                   WHERE user_intents.session_id = sessions.session_id AND user_intents.status != 'withdrawn'
-                 )
-               )
-             ORDER BY updated_at DESC, session_id
-             LIMIT ?`)
+          .prepare(`WITH recent AS (
+               SELECT * FROM sessions
+               WHERE ${projectRoot === undefined ? "? IS NULL" : "project_root = ?"}
+                 AND ${VISIBLE_SESSION} AND ${SESSION_HAS_ACTIVITY}
+               ORDER BY updated_at DESC, session_id
+               LIMIT ?
+             )
+             SELECT recent.*,
+               (SELECT COUNT(*) FROM messages
+                  WHERE messages.session_id = recent.session_id AND ${SHOWN_MESSAGE}) AS message_count,
+               (SELECT COUNT(*) FROM foreground_turns AS turn
+                  WHERE turn.session_id = recent.session_id AND turn.status = 'completed')
+               + (SELECT COUNT(DISTINCT json_extract(messages.metadata_json, '$.historyTurnKey')) FROM messages
+                  WHERE messages.session_id = recent.session_id
+                    AND json_type(messages.metadata_json, '$.inheritedFromSessionId') = 'text') AS turn_count,
+               COALESCE((SELECT substr(messages.content, 1, ${String(SESSION_PREVIEW_CHARACTERS)}) FROM messages
+                  WHERE messages.session_id = recent.session_id AND ${SHOWN_MESSAGE}
+                    AND messages.role IN ('user', 'assistant') AND messages.content <> ''
+                  ORDER BY messages.role = 'assistant' DESC, messages.created_at DESC, messages.rowid DESC
+                  LIMIT 1), '') AS preview
+             FROM recent
+             ORDER BY updated_at DESC, session_id`)
           .all(projectRoot ?? null, limit)
-          .map(decodeSession),
+          .map((row): RecentSessionRecord =>
+            Object.freeze({
+              session: decodeSession(row),
+              messageCount: requiredNumber(row, "message_count"),
+              turnCount: requiredNumber(row, "turn_count"),
+              preview: requiredString(row, "preview"),
+            }),
+          ),
+      listProjectRoots: async () =>
+        db
+          .prepare(`SELECT project_root FROM sessions
+             WHERE project_root IS NOT NULL AND ${VISIBLE_SESSION} AND ${SESSION_HAS_ACTIVITY}
+             GROUP BY project_root ORDER BY MAX(updated_at) DESC, project_root`)
+          .all()
+          .map((row) => requiredString(row, "project_root")),
       delete: deleteSession,
       deleteIfEmpty: deleteEmptySession,
+      deleteEmpty: deleteEmptySessions,
+      moveToProject: moveSessionToProject,
     }),
     messages: Object.freeze({
       get: async (messageId: string) =>

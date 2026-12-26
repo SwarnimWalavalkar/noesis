@@ -140,6 +140,7 @@ const test = baseTest.extend<{ runPtyExit: RunPtyExit }>({
           : []),
         cliPath,
         "tui",
+        "--standalone",
         "--home",
         home,
         ...(firstLaunch

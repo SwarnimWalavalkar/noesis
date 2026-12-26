@@ -2,10 +2,14 @@
 export type ClientPortErrorCode =
   /** The session does not exist, or no longer does. Asking again changes nothing. */
   | "not-found"
+  /** The directory the session works in is gone. It can go on in another one. */
+  | "directory-missing"
   /** The arguments do not have the right shape. */
   | "invalid-request"
   /** The runtime turned the call down or could not complete it. */
   | "failed"
+  /** The server asks for a token, and this client has none or the wrong one. */
+  | "unauthorized"
   /** Nothing answered. The server may come back. */
   | "unreachable"
   /** The server speaks another version of the protocol. */

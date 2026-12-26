@@ -1,13 +1,20 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { text } from "node:stream/consumers";
+import { pathToFileURL } from "node:url";
 import { connectToServer } from "@noesis/client";
 import { resolveNoesisConfig } from "@noesis/config";
 import type { JsonObject } from "@noesis/domain";
-import { PROTOCOL_VERSION, type NoesisClientPort, type SessionFrame } from "@noesis/protocol";
+import {
+  PROTOCOL_VERSION,
+  type NoesisClientPort,
+  type SessionFrame,
+  type SubAgentFrame,
+} from "@noesis/protocol";
+import { CAPABILITY_REFLECTION_JOB_KIND } from "@noesis/runtime";
 import { createPiModelServices } from "@noesis/runtime-pi";
 import { startNoesisTui } from "@noesis/tui";
 import { afterEach, describe, expect, test, vi } from "vitest";
@@ -17,8 +24,10 @@ import {
   type ControlledPiPrompt,
 } from "../../../packages/runtime-pi/test/support/controlled-pi-models.ts";
 import { createTestTerminal } from "../../../packages/tui/test/support/test-terminal.ts";
+import { chooseProject } from "../src/client-session.ts";
 import { createApplicationHost } from "../src/host.ts";
-import { listenForClients, serverSocketPath } from "../src/server.ts";
+import { listenForClients, listenForDevices, serverSocketPath } from "../src/server.ts";
+import { createServerTokens } from "../src/server-tokens.ts";
 import { researchLoopControlledResponse } from "./support/research-loop-controlled-response.ts";
 
 const mcpFixture = join(import.meta.dirname, "../../../packages/mcp/test/fixtures/server.mjs");
@@ -30,6 +39,7 @@ afterEach(async () => {
 /** Real hosts of one home on a real socket, with a controlled provider in place of the network. */
 async function startServer(
   respond: (prompt: ControlledPiPrompt) => Promise<string | ReturnType<typeof controlledToolCallResponse>>,
+  options: { readonly idleSessionMs?: number } = {},
 ) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "noesis-srv-")));
   cleanups.push(async () => await rm(root, { recursive: true, force: true }));
@@ -49,6 +59,7 @@ async function startServer(
     const started = await createApplicationHost(await resolveNoesisConfig({ home, env: {}, cli: route }), {
       recoverInterruptedOperations: true,
       enableMcp: true,
+      ...options,
       services: { ...services, models: controlled.models },
     });
     cleanups.push(started.shutdown);
@@ -335,16 +346,44 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
     expect(JSON.stringify([late.frames, logged])).not.toContain(secret);
   }, 60_000);
 
-  test("sessions of two projects share a server, keep to their own, and go on after a restart", async () => {
+  test("two projects share a server and its global MCP server, keep to their own, and survive a restart", async () => {
+    const releaseWorker = Promise.withResolvers<void>();
+    const instructions = new Map<string, string>();
     // Each message is the code to run, and the answer is what it returned.
-    const { root, host, startHost, listen, connect } = await startServer(({ context, lastUserText }) => {
-      const last = context.messages.at(-1);
-      return Promise.resolve(
-        last?.role === "toolResult"
+    const { root, home, host, startHost, listen, connect } = await startServer(
+      async ({ context, lastUserText, systemPrompt }) => {
+        if (systemPrompt.includes("subagent inside Noesis")) {
+          await releaseWorker.promise;
+          return "Worker done";
+        }
+        instructions.set(lastUserText, systemPrompt);
+        const last = context.messages.at(-1);
+        return last?.role === "toolResult"
           ? `Returned ${JSON.stringify(last.content)}`
-          : controlledToolCallResponse("execute", { source: lastUserText }, `call-${randomUUID()}`),
-      );
-    });
+          : controlledToolCallResponse("execute", { source: lastUserText }, `call-${randomUUID()}`);
+      },
+      { idleSessionMs: 1_500 },
+    );
+    cleanups.push(async () => void vi.unstubAllEnvs());
+    const starts = async (name: string): Promise<readonly number[]> =>
+      (await readFile(join(root, `${name}.starts`), "utf8").catch(() => ""))
+        .split("\n")
+        .filter(Boolean)
+        .map(Number);
+    const mcpServer = (name: string) => {
+      vi.stubEnv(`NOESIS_TEST_${name.toUpperCase()}_STARTS`, join(root, `${name}.starts`));
+      return JSON.stringify({
+        servers: {
+          [name === "shared" ? "shared" : "own"]: {
+            type: "local",
+            command: process.execPath,
+            args: [mcpFixture],
+            environment: { CONTROLLED_STARTUP_MARKER: `NOESIS_TEST_${name.toUpperCase()}_STARTS` },
+          },
+        },
+      });
+    };
+    await writeFile(join(home, "mcp.json"), mcpServer("shared"));
     let server = await listen();
     const open = async (name: string) => {
       const directory = join(root, name);
@@ -353,6 +392,8 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
         join(directory, ".pi", "skills", "local-notes", "SKILL.md"),
         `---\nname: local-notes\ndescription: Notes of ${name}.\n---\nRead them.\n`,
       );
+      await mkdir(join(directory, ".noesis"));
+      await writeFile(join(directory, ".noesis", "mcp.json"), mcpServer(name));
       await writeFile(join(directory, "here.txt"), `file of ${name}`);
       const { port } = await connect();
       const { trailId } = await port.startTrail({ title: name, directory });
@@ -378,7 +419,8 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
     const look = (name: string) => `await tools.programs.save({ mode: "script", name: "where",
       description: "Names the project.", source: "return { project: '${name}' };", requiredTools: [],
       inputSchema: ${objectSchema({})}, outputSchema: ${objectSchema({ project: { type: "string" } })} });
-      return [await tools.shell.run({ command: "pwd" }), await tools.files.read({ path: "here.txt" })];`;
+      return [await tools.shell.run({ command: "pwd" }), await tools.files.read({ path: "here.txt" }),
+        await tools.mcp["shared.roots"]({})];`;
     const looked = await Promise.all([alpha, beta].map(async ({ name, run }) => await run(look(name))));
     const ran = await Promise.all(
       [alpha, beta].map(
@@ -391,15 +433,85 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
       [beta, alpha],
     ].entries()) {
       if (!own || !other) throw new Error("Expected two projects");
-      for (const shown of [own.directory, `file of ${own.name}`]) expect(looked[index]).toContain(shown);
+      for (const shown of [own.directory, `file of ${own.name}`, pathToFileURL(own.directory).href])
+        expect(looked[index]).toContain(shown);
       expect(looked[index]).not.toContain(other.name);
       expect(ran[index]).toContain(own.name);
       expect(ran[index]).not.toContain(other.name);
       expect(await own.port.listPrograms(own.trailId)).toHaveLength(1);
       const listed = await own.port.listTrailSummaries({ directory: own.directory });
-      expect(listed.map(({ trailId }) => trailId)).toEqual([own.trailId]);
+      expect(listed).toMatchObject([{ trailId: own.trailId, turnCount: 2, messageCount: 4 }]);
+      expect(listed[0]?.preview).toContain(own.name);
+      // What a turn was told, and what learns from it, are of its own project too.
+      expect(instructions.get(look(own.name))?.includes("Notes of")).toBe(own === alpha);
+      const jobs = await host.debug.workspace.jobs.list({
+        kind: CAPABILITY_REFLECTION_JOB_KIND,
+        payloadSessionId: own.trailId,
+      });
+      expect(jobs.length).toBeGreaterThan(0);
+      for (const job of jobs) expect(job.payload).toMatchObject({ project: { root: own.directory } });
     }
+    expect(instructions.get(look("alpha"))).toContain("Notes of alpha");
     await expect(alpha.port.listTrailSummaries()).resolves.toHaveLength(2);
+    await expect(alpha.port.listProjects()).resolves.toHaveLength(2);
+
+    // One project's subagent is out of reach of the other.
+    const feeds = [alpha, beta].map(({ port, trailId }) => {
+      const frames: SubAgentFrame[] = [];
+      cleanups.push(async () => stop());
+      const stop = port.followSubAgents(trailId, (frame) => frames.push(frame));
+      return { frames, stop };
+    });
+    await alpha.run('return await agents.spawn({ name: "worker", prompt: "Wait." });');
+    const worker = (await alpha.port.readSubAgents(alpha.trailId)).agents[0];
+    const task = (await alpha.port.inspectSubAgent(alpha.trailId, worker?.agentId ?? "")).tasks[0];
+    const refused = await beta.run(`const tried = [];
+      for (const call of [
+        () => tools.agents.close({ agentId: "${worker?.agentId ?? ""}" }),
+        () => tools.agents.cancel({ taskId: "${task?.taskId ?? ""}" }),
+        async () => { const { status } = await tools.agents.wait({ taskId: "${task?.taskId ?? ""}", timeoutMs: 50 }); return status; },
+      ]) tried.push(await call().then(() => "allowed", (error) => String(error)));
+      return tried;`);
+    expect(refused.match(/is unavailable|does not exist/gu)).toHaveLength(3);
+    expect((await alpha.port.readSubAgents(alpha.trailId)).agents[0]).toMatchObject({ status: "running" });
+    releaseWorker.resolve();
+    await vi.waitFor(async () =>
+      expect((await alpha.port.readSubAgents(alpha.trailId)).agents[0]?.status).toBe("idle"),
+    );
+    expect(feeds.map(({ frames }) => frames.length > 0)).toEqual([true, false]);
+
+    // Trust is granted whole or not at all.
+    const betaConfig = join(beta.directory, ".noesis", "mcp.json");
+    await writeFile(betaConfig, "{");
+    await expect(beta.port.trustProject(beta.directory)).rejects.toThrow();
+    expect(await beta.skills()).not.toContain("local-notes");
+    await writeFile(betaConfig, mcpServer("beta"));
+    await beta.port.trustProject(beta.directory);
+    expect(await beta.skills()).toContain("local-notes");
+    expect(await beta.run('return await tools.mcp["own.roots"]({});')).toContain(beta.directory);
+
+    // A project nobody uses closes, and its session picks up where it was. The global server stays.
+    for (const { stop } of feeds) stop();
+    const isRunning = (pid: number): boolean => {
+      try {
+        return process.kill(pid, 0);
+      } catch {
+        return false;
+      }
+    };
+    await vi.waitFor(
+      async () => {
+        const own = [...(await starts("alpha")), ...(await starts("beta"))];
+        expect(own.length).toBeGreaterThanOrEqual(2);
+        expect(own.filter(isRunning)).toEqual([]);
+      },
+      { timeout: 10_000 },
+    );
+    expect(await alpha.run('return await tools.mcp["own.roots"]({});')).toContain(alpha.directory);
+    expect((await alpha.port.getTrail(alpha.trailId)).turns.length).toBeGreaterThan(3);
+    const [shared, ...again] = await starts("shared");
+    expect(again).toEqual([]);
+    expect(isRunning(shared ?? 0)).toBe(true);
 
     // The server restarts under a TUI whose session is still empty, and so is gone.
     const terminal = createTestTerminal();
@@ -418,14 +530,117 @@ describe.skipIf(process.platform === "win32")("Noesis server", () => {
     // The first client notices the new server too, and grants it the same trust.
     expect(await alpha.run("return 6 * 7;")).toContain("42");
     expect(await alpha.skills()).toContain("local-notes");
-    expect(await beta.skills()).not.toContain("local-notes");
-
-    // Quitting does not need the server.
-    await restarted.shutdown();
-    await server.close();
     terminal.type("/quit\n");
     await running;
-  }, 60_000);
+
+    // The user renames a project. Its session goes on in the new directory once they say so.
+    const renamed = join(root, "renamed");
+    await expect(alpha.port.moveTrail(alpha.trailId, beta.directory)).rejects.toThrow("still exists");
+    await rename(alpha.directory, renamed);
+    await expect(alpha.port.resumeTrail(alpha.trailId)).rejects.toMatchObject({ code: "directory-missing" });
+    await alpha.port.moveTrail(alpha.trailId, renamed);
+    await expect(alpha.port.resumeTrail(alpha.trailId)).resolves.toMatchObject({ projectRoot: renamed });
+    expect(await alpha.run('return await tools.files.read({ path: "here.txt" });')).toContain(
+      "file of alpha",
+    );
+    await expect(alpha.port.listTrailSummaries({ directory: renamed })).resolves.toHaveLength(1);
+    const [firstTurn] = await restarted.debug.workspace.operational.messages.listForSession(alpha.trailId);
+    const plan = await restarted.debug.turnPlans.get(alpha.trailId, String(firstTurn?.metadata["turnId"]));
+    expect(plan?.project?.root).toBe(alpha.directory);
+
+    await restarted.shutdown();
+    await server.close();
+  }, 90_000);
+
+  test("a client on another device needs the token, picks a project of the server, and sends its files", async () => {
+    const prompts: ControlledPiPrompt[] = [];
+    const { root, home, host, logged } = await startServer(async (prompt) => {
+      prompts.push(prompt);
+      return "Seen.";
+    });
+    const project = join(root, "project");
+    await mkdir(project);
+    const known = await host.startTrail({ title: "Known", directory: project });
+    const there = follow(host, known.trailId);
+    await host.interact(known.trailId, { type: "submit", text: "Work here." });
+    await there.settled();
+    const token = await createServerTokens(home).own();
+    expect(await createServerTokens(home).own()).toBe(token);
+    expect((await stat(join(home, "server-tokens.json"))).mode & 0o777).toBe(0o600);
+    const network = { host: "127.0.0.1", address: "127.0.0.1", port: 0, token };
+    const server = await listenForDevices(host, network, (line) => logged.push(line));
+    cleanups.push(server.close);
+
+    const statusFor = async (headers: Readonly<Record<string, string>>): Promise<number | undefined> =>
+      await new Promise((resolve, reject) => {
+        const outgoing = request(`${server.url}/handshake`, { headers, agent: false }, (response) => {
+          response.resume();
+          expect(response.headers["access-control-allow-origin"]).toBeUndefined();
+          resolve(response.statusCode);
+        });
+        outgoing.once("error", reject);
+        outgoing.end();
+      });
+    const authorization = `Bearer ${token}`;
+    expect(await statusFor({ authorization })).toBe(200);
+    expect(await statusFor({})).toBe(401);
+    expect(await statusFor({ authorization: "Bearer wrong" })).toBe(401);
+    expect(await statusFor({ authorization, origin: server.url })).toBe(403);
+    expect(await statusFor({ authorization, host: "attacker.example" })).toBe(403);
+    await expect(connectToServer({ url: server.url, token: "wrong" })).rejects.toThrow(
+      "doesn't accept this token",
+    );
+
+    // Shorter than the server's sign of life, so this client takes a quiet stream for a lost one.
+    const { port, close } = await connectToServer({ url: server.url, token, silenceMs: 400 });
+    cleanups.push(async () => close());
+    await expect(port.trustProject(project)).rejects.toThrow("only on the computer that runs Noesis");
+    const directory = await chooseProject(port, "Where?", "Home", async (_message, choices) => {
+      expect(choices.map(({ id }) => id)).toEqual([project, ""]);
+      return choices[0]?.id ?? "";
+    });
+    if (directory === undefined) throw new Error("Expected the known project");
+    const { trailId, projectRoot } = await port.startTrail({ title: "Remote", directory });
+    expect(projectRoot).toBe(project);
+    const session = follow(port, trailId, (await port.readSession(trailId)).sequence);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+
+    const sourcePath = join(root, "only-here.txt");
+    await writeFile(sourcePath, "Bytes from the other device.");
+    const { size, mtimeMs, ctimeMs, ino, dev } = await stat(sourcePath);
+    const attachment = {
+      name: "only-here.txt",
+      mimeType: "text/plain",
+      sourcePath,
+      sourceSize: size,
+      sourceMtimeMs: mtimeMs,
+      sourceCtimeMs: ctimeMs,
+      sourceIno: ino,
+      sourceDev: dev,
+    };
+    const sent = { type: "submit" as const, text: "Read this.", attachments: [attachment] };
+    await port.interact(trailId, sent);
+    await session.settled();
+    expect(session.frames.some(({ type }) => type === "reset")).toBe(false);
+    const artifact = (await port.getTranscript(trailId)).flatMap((entry) =>
+      entry.kind === "message" ? (entry.attachments ?? []) : [],
+    )[0]?.artifact;
+    expect(await readFile(join(home, artifact?.path ?? ""), "utf8")).toBe("Bytes from the other device.");
+    expect(prompts.some(({ lastUserText }) => lastUserText.includes("Read this."))).toBe(true);
+    // The server never opens a path that another device names.
+    const raw = request(`${server.url}/interact`, {
+      method: "POST",
+      agent: false,
+      headers: { authorization, "noesis-instance": port.handshake.instanceId },
+    });
+    const refused = new Promise<string>((resolve, reject) => {
+      raw.once("response", (response) => void text(response).then(resolve, reject));
+      raw.once("error", reject);
+    });
+    raw.end(JSON.stringify([trailId, sent]));
+    expect(await refused).toContain("not their paths");
+    expect(logged.join("\n")).not.toContain(token);
+  }, 30_000);
 
   test("a message queued behind a client's command runs after that client leaves", async () => {
     const compacting = Promise.withResolvers<void>();

@@ -3,7 +3,7 @@
 ## Attach and send
 
 - Copy one or more files, then press `Ctrl+V` in the composer to attach the original files with their original filenames and bytes. Any local regular file type accepted by `/attach` is accepted here, including empty and large files. Copying image pixels (for example, a screenshot) still attaches a generated `clipboard.png`.
-- Use `/attach <path>` for an image or another file. Quote paths containing spaces. This reads a file on the machine running Noesis, not on an SSH client's machine.
+- Use `/attach <path>` for an image or another file. Quote paths containing spaces. This reads a file on the machine that runs this `noesis`, not on an SSH client's machine. With `noesis --server`, that is the device in front of you, and the file is sent to the server.
 - Use `/attachments <page>` to inspect every draft attachment, eight metadata entries per page.
 - Use `/detach <number>` or `/detach all` to remove attachments.
 - Press Enter to send the text and attachments together. An image or file can be sent without text.

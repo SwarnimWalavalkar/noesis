@@ -10,7 +10,7 @@ import {
   InMemoryTaskStore,
 } from "@modelcontextprotocol/sdk/experimental/tasks/stores/in-memory.js";
 import type { RequestOptions } from "@modelcontextprotocol/sdk/shared/protocol.js";
-import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
+import type { FetchLike, Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import {
   type CallToolResult,
   CallToolResultSchema,
@@ -112,6 +112,8 @@ export interface McpInvocationContext {
   };
   readonly sessionId: string;
   readonly turnId?: string;
+  /** Where the calling session works. A server shared by several projects sees it as its root. */
+  readonly projectDirectory?: string;
   readonly executionId: string;
   readonly logicalExecutionId: string;
   readonly callId: string;
@@ -161,10 +163,12 @@ function connectionLifecycleFailureRetryable(cause: unknown): boolean | undefine
     ? (cause as Partial<McpConnectionLifecycleFailure>)[connectionLifecycleFailureBrand]
     : undefined;
 }
+/** The servers one host connects. */
+export type McpHostConfig = Pick<LoadedMcpConfig, "servers">;
 export interface CreateMcpHostManagerInput {
   readonly home: string;
   readonly projectDirectory: string;
-  readonly config: LoadedMcpConfig;
+  readonly config: McpHostConfig;
   readonly credentials: McpOAuthCredentialStore;
   readonly handlers: McpHostHandlers;
   readonly oauthRedirectUrl?: string;
@@ -376,8 +380,8 @@ export interface McpHostManager {
       timeout?: number;
     }>,
   ) => Promise<void>;
-  /** Applies a configuration and reconnects its servers, or just the one named in `only`. */
-  readonly reload: (config: LoadedMcpConfig, only?: string) => Promise<void>;
+  /** Applies a configuration. A connected server whose definition did not change is left alone. */
+  readonly reload: (config: McpHostConfig) => Promise<void>;
   readonly refreshDiscovery: (signal?: AbortSignal) => Promise<void>;
   readonly finishAuthentication: (name: string, authorizationCode: string) => Promise<void>;
   readonly logout: (name: string) => Promise<void>;
@@ -470,6 +474,39 @@ export interface McpHostManager {
     invocation?: McpInvocationContext,
   ) => Promise<CancelTaskResult>;
 }
+/** What a catalog or a management view needs of a host, without control over its connections. */
+export type McpServerAccess = Omit<
+  McpHostManager,
+  "start" | "close" | "reconnect" | "authenticate" | "reload" | "finishAuthentication" | "logout"
+>;
+/** How long an answer to a refresh request also serves requests that read the old token before it. */
+const REFRESH_ANSWER_MS = 10_000;
+/**
+ * Sends each refresh token once. Requests that meet the same expired access token would otherwise
+ * each send it, and a provider that rotates refresh tokens refuses all but the first.
+ */
+function refreshOnceFetch(): FetchLike {
+  const answers = new Map<string, Promise<Response>>();
+  return async (url, init) => {
+    const body = init?.body;
+    const refreshToken =
+      body instanceof URLSearchParams && body.get("grant_type") === "refresh_token"
+        ? body.get("refresh_token")
+        : null;
+    if (refreshToken === null) return await fetch(url, init);
+    const key = `${String(url)} ${refreshToken}`;
+    const existing = answers.get(key);
+    if (existing) return (await existing).clone();
+    const answer = fetch(url, init);
+    answers.set(key, answer);
+    const forget = (): void => void answers.delete(key);
+    void answer.then((response) => {
+      if (response.ok) setTimeout(forget, REFRESH_ANSWER_MS).unref();
+      else forget();
+    }, forget);
+    return (await answer).clone();
+  };
+}
 export function createMcpHostManager(input: CreateMcpHostManagerInput): McpHostManager {
   let activeConfig = input.config;
   let closing = false;
@@ -481,6 +518,7 @@ export function createMcpHostManager(input: CreateMcpHostManagerInput): McpHostM
   const resourceSubscriptions = new Map<string, ResourceSubscriptions>();
   const activeAuthentications = new Set<ActiveAuthentication>();
   const latestAuthenticationByServer = new Map<string, ActiveAuthentication>();
+  const oauthFetch = refreshOnceFetch();
   const credentialKey = (server: ScopedMcpServer): string =>
     server.scope === "global"
       ? `global:${server.name}`
@@ -847,9 +885,10 @@ export function createMcpHostManager(input: CreateMcpHostManagerInput): McpHostM
     client.onclose = () => {
       transitionAfterUnexpectedClose(connection, client, lastTransportError);
     };
-    client.setRequestHandler(ListRootsRequestSchema, async () => ({
-      roots: [{ uri: pathToFileURL(input.projectDirectory).href, name: input.projectDirectory }],
-    }));
+    client.setRequestHandler(ListRootsRequestSchema, async () => {
+      const root = connection.activeInvocation?.projectDirectory ?? input.projectDirectory;
+      return { roots: [{ uri: pathToFileURL(root).href, name: root }] };
+    });
     client.setRequestHandler(CreateMessageRequestSchema, async (request, extra) => {
       if (
         connectionGenerations.get(connection.server.name) !== generation ||
@@ -965,7 +1004,7 @@ export function createMcpHostManager(input: CreateMcpHostManagerInput): McpHostM
     const requestInit = headers ? { headers } : undefined;
     // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
     const transportOptions = createConditionalObject({} as const)
-      .addOptional(authProvider ? { authProvider } : undefined)
+      .addOptional(authProvider ? { authProvider, fetch: oauthFetch } : undefined)
       .addOptional(requestInit ? { requestInit } : undefined)
       .finish();
     const streamable = new StreamableHTTPClientTransport(url, transportOptions);
@@ -1210,19 +1249,18 @@ export function createMcpHostManager(input: CreateMcpHostManagerInput): McpHostM
     connection.taskStore = undefined;
     connection.taskInvocations.clear();
   };
+  const connectOrRetry = async (server: ScopedMcpServer): Promise<void> => {
+    await connect(server).catch(async (cause: unknown) => {
+      const connection = connections.get(server.name);
+      if (!connection) return;
+      connection.status = "failed";
+      connection.lastError = cause instanceof Error ? cause.message : String(cause);
+      await emit(server.name, "connection", { status: "failed", error: connection.lastError });
+      scheduleReconnect(connection);
+    });
+  };
   const start = async (): Promise<void> => {
-    await Promise.all(
-      [...activeConfig.servers.values()].map(async (server) => {
-        await connect(server).catch(async (cause: unknown) => {
-          const connection = connections.get(server.name);
-          if (!connection) return;
-          connection.status = "failed";
-          connection.lastError = cause instanceof Error ? cause.message : String(cause);
-          await emit(server.name, "connection", { status: "failed", error: connection.lastError });
-          scheduleReconnect(connection);
-        });
-      }),
-    );
+    await Promise.all([...activeConfig.servers.values()].map(connectOrRetry));
   };
   const close = async (): Promise<void> => {
     closing = true;
@@ -1254,7 +1292,7 @@ export function createMcpHostManager(input: CreateMcpHostManagerInput): McpHostM
       );
     }
   };
-  const reload = async (config: LoadedMcpConfig, only?: string): Promise<void> => {
+  const reload = async (config: McpHostConfig): Promise<void> => {
     const oldNames = new Set(activeConfig.servers.keys());
     activeConfig = config;
     for (const name of oldNames) {
@@ -1265,16 +1303,16 @@ export function createMcpHostManager(input: CreateMcpHostManagerInput): McpHostM
       }
     }
     await Promise.all(
-      [...config.servers.keys()].map(async (name) => {
-        if (only !== undefined && name !== only) return;
-        await reconnect(name).catch(async (cause: unknown) => {
-          const connection = connections.get(name);
-          if (!connection) return;
-          connection.status = "failed";
-          connection.lastError = cause instanceof Error ? cause.message : String(cause);
-          await emit(name, "connection", { status: "failed", error: connection.lastError });
-          scheduleReconnect(connection);
-        });
+      [...config.servers].map(async ([name, server]) => {
+        const current = connections.get(name);
+        if (
+          current?.status === "connected" &&
+          canonicalJson(current.server.config) === canonicalJson(server.config)
+        )
+          return;
+        await disconnect(name);
+        connections.delete(name);
+        await connectOrRetry(server);
       }),
     );
   };

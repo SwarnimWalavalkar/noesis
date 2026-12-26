@@ -168,6 +168,11 @@ export function createInMemoryTestRuntime(
     stored.updatedAt = timestamp();
     return stored.state;
   };
+  const moveTrail: NoesisRuntime["moveTrail"] = async (trailId, directory) => {
+    const stored = getStored(trailId);
+    stored.state = Object.freeze({ ...stored.state, projectRoot: directory });
+    return stored.state;
+  };
   const deleteTrail: NoesisRuntime["deleteTrail"] = async (trailId) => {
     const stored = getStored(trailId);
     const interaction = interactions.get(trailId);
@@ -648,6 +653,8 @@ export function createInMemoryTestRuntime(
     followRequests: requests.followRequests,
     answerRequest: requests.answerRequest,
     resumeTrail,
+    moveTrail,
+    listProjects: async () => [],
     deleteTrail,
     discardTrailIfEmpty,
     forkTrail,

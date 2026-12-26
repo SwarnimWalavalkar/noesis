@@ -57,7 +57,7 @@ describe("Noesis CLI grammar", { timeout: CLI_TEST_TIMEOUT_MS }, () => {
   test("reports malformed arguments with a failing exit status", async () => {
     const result = await runCli(["inspect", "--continue"]);
     expect(result.code).toBe(1);
-    expect(result.output).toContain("--continue is available only with the tui command");
+    expect(result.output).toContain("--continue is available only with the tui and run commands");
   });
 
   test("preserves a valid config invocation with options after the subcommand", async () => {
@@ -342,6 +342,7 @@ describe("Noesis CLI grammar", { timeout: CLI_TEST_TIMEOUT_MS }, () => {
     const home = await mkdtemp(join(tmpdir(), "noesis-cli-empty-continue-"));
     const result = await runCli([
       "--continue",
+      "--standalone",
       "--home",
       home,
       "--provider",

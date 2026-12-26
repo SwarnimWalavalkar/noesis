@@ -22,7 +22,7 @@ const target = z.strictObject({
 /** Fixed foreground adapters: configuration never changes the provider or Broker catalog. */
 export function createMcpManagementTools(
   port: ManagementPort,
-  modelRoute: McpInvocationContext["route"],
+  caller: { readonly modelRoute: McpInvocationContext["route"]; readonly projectDirectory?: string },
 ): readonly ToolDefinition[] {
   const status = async (scope: "global" | "project", name: string): Promise<JsonValue> => {
     const server = await port.inspectMcpServer(scope, name);
@@ -60,7 +60,7 @@ export function createMcpManagementTools(
     arguments: z.record(z.string(), JsonValueSchema).default({}),
   });
   const resolveTool = (input: z.infer<typeof invocation>) => {
-    const tool = createMcpToolDefinitions(port.host, { modelRoute }).find(
+    const tool = createMcpToolDefinitions(port.host, caller).find(
       (tool) => tool.implementation.kind === "mcp" && tool.name === input.tool,
     );
     if (!tool || tool.implementationDigest !== input.identityDigest)

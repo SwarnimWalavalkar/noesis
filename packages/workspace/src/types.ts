@@ -40,8 +40,8 @@ export interface SessionRecord {
   readonly sessionId: string;
   readonly parentSessionId?: string;
   /**
-   * The absolute directory the session works in, set when it is created and never changed. A session
-   * without one works in the home's own workspace directory.
+   * The absolute directory the session works in, set when it is created. Only a recorded move changes
+   * it. A session without one works in the home's own workspace directory.
    */
   readonly projectRoot?: string;
   readonly title: string;
@@ -52,6 +52,15 @@ export interface SessionRecord {
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly metadata: JsonObject;
+}
+
+/** A session with what a list of sessions shows of it. */
+export interface RecentSessionRecord {
+  readonly session: SessionRecord;
+  readonly turnCount: number;
+  readonly messageCount: number;
+  /** The beginning of the last answer, or of the last message when there is none. */
+  readonly preview: string;
 }
 
 export type SessionDeletionResult = "purged" | "retained-for-audit" | "missing";
@@ -424,11 +433,21 @@ export interface OperationalRepositories {
     readonly listRecent: (options: {
       readonly projectRoot?: string;
       readonly limit: number;
-    }) => Promise<readonly SessionRecord[]>;
+    }) => Promise<readonly RecentSessionRecord[]>;
+    /** The directories those sessions work in, most recently active first. */
+    readonly listProjectRoots: () => Promise<readonly string[]>;
     /** Removes a session from user-visible history; referenced evidence is retained as a tombstone. */
     readonly delete: (sessionId: string, deletedAt: string) => Promise<SessionDeletionResult>;
     /** Deletes or tombstones the session only when it contains no conversation or recoverable intent. */
     readonly deleteIfEmpty: (sessionId: string, deletedAt: string) => Promise<boolean>;
+    /** Does the same for every session that is not running, and returns how many there were. */
+    readonly deleteEmpty: (deletedAt: string) => Promise<number>;
+    /** Records that the session goes on in another directory. Its past turns keep the one they ran in. */
+    readonly moveToProject: (
+      sessionId: string,
+      projectRoot: string,
+      movedAt: string,
+    ) => Promise<SessionRecord>;
   };
   readonly messages: {
     readonly get: (messageId: string) => Promise<MessageRecord | undefined>;

@@ -2,7 +2,6 @@ import {
   PROTOCOL_VERSION,
   SESSION_PICKER_LIMIT,
   clientPortError,
-  compareTrailRecency,
   hasErrorCode,
   type CapabilityManagementIntent,
   type LearningActivitySummary,
@@ -470,7 +469,13 @@ export interface ApplicationRuntimeCompositionOptions {
   readonly disconnectProvider?: NoesisClientPort["disconnectProvider"];
   /** Questions waiting for a person. Without it, tools that need a person fail instead of waiting. */
   readonly requests?: ClientRequestStore;
+  /** How long a session nobody follows stays in memory after its last use. */
+  readonly idleSessionMs?: number;
+  /** Closes what the projects share, once every project is closed. */
+  readonly closeSharedServices?: () => Promise<void>;
 }
+/** Long enough that a client which lost its connection usually finds its session still loaded. */
+const IDLE_SESSION_MS = 5 * 60_000;
 /** The project in a canonical directory. */
 function projectRef(root: string): ProjectRef {
   return Object.freeze({ projectId: `project_${sha256(root).slice(0, 32)}`, root });
@@ -992,6 +997,9 @@ export async function createApplicationRuntimeComposition(
   const workspace = await createWorkspaceStore(options.config.home, {
     recoverInterruptedOperations: options.recoverInterruptedOperations ?? true,
   });
+  // A process that was killed leaves its empty sessions behind. No client is attached yet.
+  if (options.recoverInterruptedOperations ?? true)
+    await workspace.operational.sessions.deleteEmpty(new Date().toISOString());
   const sessionPort: SessionPort = Object.freeze({
     session: async (sessionId: string) => await workspace.operational.sessions.get(sessionId),
     settings: (sessionId: string) => sessionSettings(sessionId),
@@ -1030,15 +1038,16 @@ export async function createApplicationRuntimeComposition(
     }
   };
   const { authority, mcpConnectionCycles, protectedRuntime } = createWorkspaceRuntimeInternals(workspace);
-  /** Two projects may connect the same global server at once, so each connects it under its own name. */
+  /** All projects share the connection to a global server, so only a project's own servers carry its name. */
   const authorizeMcp = (project: ProjectRef, mcp: ApplicationMcpIntegration): void => {
     mcp.setLifecycleAuthorizer(async (input) => {
       const { effect, resource, request, execute } = input;
+      const owner = input.scope === "global" ? "global" : project.projectId;
       const operationId =
         "connectionIdentity" in input
-          ? await mcpConnectionCycles.claim(`${project.projectId}:${input.connectionIdentity}`)
+          ? await mcpConnectionCycles.claim(`${owner}:${input.connectionIdentity}`)
           : input.operationId;
-      const protectedResource = `mcp:${project.projectId}:${resource}`;
+      const protectedResource = `mcp:${owner}:${resource}`;
       const requestDigest = sha256(canonicalJson({ operationId, resource: protectedResource, request }));
       const decision = await authority.runForeground(
         {
@@ -1358,6 +1367,7 @@ export async function createApplicationRuntimeComposition(
             model: plan.model,
             reasoning: plan.thinkingLevel,
           }),
+          projectDirectory: project.root,
         })
       : Object.freeze([]);
     // The library is frozen here, so a name resolves to the same exact revision for the whole turn.
@@ -2944,7 +2954,13 @@ export async function createApplicationRuntimeComposition(
       effect: () => ({ effect: "read", resource: `subagent:${project.projectId}:wait`, estimatedCost: 0 }),
       execute: async ({ taskId, timeoutMs }, context) => {
         if (!subAgentSupervisor) throw new Error("Subagent supervisor is unavailable");
-        const task = await subAgentSupervisor.wait(taskId, context.signal, timeoutMs, currentAgentAddress());
+        const task = await subAgentSupervisor.wait(
+          project.projectId,
+          taskId,
+          context.signal,
+          timeoutMs,
+          currentAgentAddress(),
+        );
         const output = subAgentTaskResultOutput(task);
         if (task.status !== "completed") return output;
         const schema = (await workspace.operational.subAgents.get(task.agentId))?.frozenPlan.output;
@@ -2973,7 +2989,7 @@ export async function createApplicationRuntimeComposition(
       }),
       execute: async ({ taskId, reason }) => {
         if (!subAgentSupervisor) throw new Error("Subagent supervisor is unavailable");
-        return subAgentTaskResultOutput(await subAgentSupervisor.cancel(taskId, reason));
+        return subAgentTaskResultOutput(await subAgentSupervisor.cancel(project.projectId, taskId, reason));
       },
     });
     const agentsCloseTool = defineTool({
@@ -2993,7 +3009,7 @@ export async function createApplicationRuntimeComposition(
       }),
       execute: async ({ agentId, reason }) => {
         if (!subAgentSupervisor) throw new Error("Subagent supervisor is unavailable");
-        await subAgentSupervisor.close(agentId, reason);
+        await subAgentSupervisor.close(project.projectId, agentId, reason);
         return null;
       },
     });
@@ -3060,9 +3076,8 @@ export async function createApplicationRuntimeComposition(
         : []),
       ...(!plan.subAgentActor && mcp
         ? createMcpManagementTools(mcp, {
-            provider: plan.provider,
-            model: plan.model,
-            reasoning: plan.thinkingLevel,
+            modelRoute: { provider: plan.provider, model: plan.model, reasoning: plan.thinkingLevel },
+            projectDirectory: project.root,
           })
         : []),
       ...sessionDefinitionsForBroker(sessionDefinitions, { workspace, history }),
@@ -4527,13 +4542,23 @@ export async function createApplicationRuntimeComposition(
   };
   const sessionServices = async (sessionId: string): Promise<ProjectServices> =>
     await openProject(projectOf(await loadTrail(sessionId)));
+  const closeProject = async (context: ProjectContext): Promise<void> => {
+    const { services } = context;
+    delete context.services;
+    const opened = await services?.catch(() => undefined);
+    await opened?.mcp?.close();
+  };
   const trustProject: NoesisClientPort["trustProject"] = async (directory) => {
     const project = await resolveActiveProject(directory);
     if (trustedProjects.has(project.projectId)) return;
+    const opening = projectContexts.get(project.projectId)?.services;
+    if (opening) {
+      const services = await opening.catch(() => undefined);
+      // The only step that can fail goes first, and changes nothing when it does.
+      await services?.mcp?.trustWorkspace();
+      services?.skills?.trustWorkspace();
+    }
     trustedProjects.add(project.projectId);
-    const services = await projectContexts.get(project.projectId)?.services?.catch(() => undefined);
-    services?.skills?.trustWorkspace();
-    await services?.mcp?.trustWorkspace();
   };
   const sessionTimes = new Map<
     string,
@@ -4542,8 +4567,9 @@ export async function createApplicationRuntimeComposition(
       readonly updatedAt: string;
     }
   >();
-  /** The sessions used since this runtime started. SQLite holds the rest. */
+  /** The sessions in use. SQLite holds every session, so one nobody uses is dropped from here. */
   const trailStates = new Map<string, TrailState>();
+  const trailUses = new Map<string, number>();
   const messageCounts = new Map<string, number>();
   const refreshMessageCount = async (sessionId: string): Promise<number> => {
     const count = (await workspace.operational.messages.listForSession(sessionId)).filter(
@@ -4587,13 +4613,17 @@ export async function createApplicationRuntimeComposition(
         .finish(),
     );
     trailStates.set(trailId, trail);
+    trailUses.set(trailId, Date.now());
     return trail;
   };
   const trailLoads = new Map<string, Promise<TrailState>>();
   /** Reads the session from SQLite the first time anything asks for it. `getTrail` works from then on. */
   const loadTrail = async (trailId: string): Promise<TrailState> => {
     const loaded = trailStates.get(trailId);
-    if (loaded) return loaded;
+    if (loaded) {
+      trailUses.set(trailId, Date.now());
+      return loaded;
+    }
     const loading =
       trailLoads.get(trailId) ?? readTrail(trailId).finally(() => void trailLoads.delete(trailId));
     trailLoads.set(trailId, loading);
@@ -4634,7 +4664,14 @@ export async function createApplicationRuntimeComposition(
     if (!messageCounts.has(trail.trailId)) messageCounts.set(trail.trailId, 0);
     const frozen = Object.freeze(trail);
     trailStates.set(trail.trailId, frozen);
+    trailUses.set(trail.trailId, Date.now());
     return frozen;
+  };
+  const forgetTrail = (trailId: string): void => {
+    trailStates.delete(trailId);
+    sessionTimes.delete(trailId);
+    messageCounts.delete(trailId);
+    trailUses.delete(trailId);
   };
   const getTrail = (trailId: string): TrailState => {
     const trail = trailStates.get(trailId);
@@ -4645,55 +4682,52 @@ export async function createApplicationRuntimeComposition(
     await loadTrail(trailId);
     return await loadRuntimeTranscript(workspace, trailId);
   };
-  const recentTrails = async (limit: number, projectRoot?: string): Promise<readonly TrailState[]> => {
-    const sessions = await workspace.operational.sessions.listRecent(
-      createConditionalObject({ limit })
-        .addOptional(projectRoot === undefined ? undefined : { projectRoot })
-        .finish(),
+  const listTrails: ApplicationRuntime["listTrails"] = async () => {
+    const recent = await workspace.operational.sessions.listRecent({ limit: Number.MAX_SAFE_INTEGER });
+    return Object.freeze(
+      await Promise.all(recent.map(async ({ session }) => await loadTrail(session.sessionId))),
     );
-    return await Promise.all(sessions.map(async ({ sessionId }) => await loadTrail(sessionId)));
   };
-  const listTrails: ApplicationRuntime["listTrails"] = async () =>
-    Object.freeze(await recentTrails(Number.MAX_SAFE_INTEGER));
+  const listProjects: NoesisRuntime["listProjects"] = async () => {
+    const roots = await workspace.operational.sessions.listProjectRoots();
+    const present = await Promise.all(roots.map(isDirectory));
+    return Object.freeze(roots.filter((_, index) => present[index]));
+  };
   const listTrailSummaries: NoesisRuntime["listTrailSummaries"] = async (input = {}) => {
     // A directory that is gone still has its sessions, recorded under the path it had.
     const projectRoot =
       input.directory === undefined
         ? undefined
         : await realpath(input.directory).catch(() => resolve(input.directory ?? ""));
-    const trails = await recentTrails(
-      Math.min(input.limit ?? SESSION_PICKER_LIMIT, SESSION_PICKER_LIMIT),
-      projectRoot,
+    const recent = await workspace.operational.sessions.listRecent(
+      createConditionalObject({
+        limit: Math.min(input.limit ?? SESSION_PICKER_LIMIT, SESSION_PICKER_LIMIT),
+      })
+        .addOptional(projectRoot === undefined ? undefined : { projectRoot })
+        .finish(),
     );
     return Object.freeze(
-      trails
-        .map((trail): TrailSummary => {
-          const times = sessionTimes.get(trail.trailId);
-          const latest = trail.turns.at(-1);
-          // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
-          return Object.freeze(
-            createConditionalObject({
-              trailId: trail.trailId,
-            } as const)
-              .addOptional(trail.parentTrailId ? { parentTrailId: trail.parentTrailId } : undefined)
-              .addOptional(trail.projectRoot ? { projectRoot: trail.projectRoot } : undefined)
-              .add({
-                title: trail.title,
-                status: trail.status,
-                provider: trail.provider,
-                model: trail.model,
-                runtime: trail.runtime,
-                createdAt: times?.createdAt ?? "",
-                updatedAt: times?.updatedAt ?? "",
-                turnCount: trail.turns.length,
-                messageCount: messageCounts.get(trail.trailId) ?? 0,
-                preview: latest?.output ?? latest?.input ?? "",
-              } as const)
-              .addOptional(trail.titled ? { titled: true } : undefined)
-              .finish(),
-          );
-        })
-        .sort(compareTrailRecency),
+      recent.map(({ session, turnCount, messageCount, preview }): TrailSummary =>
+        Object.freeze(
+          createConditionalObject({ trailId: session.sessionId })
+            .addOptional(session.parentSessionId ? { parentTrailId: session.parentSessionId } : undefined)
+            .addOptional(session.projectRoot ? { projectRoot: session.projectRoot } : undefined)
+            .add({
+              title: session.title,
+              status: session.status,
+              provider: session.provider,
+              model: session.model,
+              runtime: session.runtime,
+              createdAt: session.createdAt,
+              updatedAt: session.updatedAt,
+              turnCount,
+              messageCount,
+              preview,
+            })
+            .addOptional(session.metadata["titled"] === true ? { titled: true } : undefined)
+            .finish(),
+        ),
+      ),
     );
   };
   // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
@@ -4735,10 +4769,13 @@ export async function createApplicationRuntimeComposition(
    * latest state when its turn in the queue comes.
    */
   const trailWrites = new Map<string, Promise<unknown>>();
-  const serializedTrailWrite = async (trailId: string, build: () => TrailState): Promise<TrailState> => {
+  const serializedTrailWrite = async (
+    trailId: string,
+    build: () => TrailState | Promise<TrailState>,
+  ): Promise<TrailState> => {
     const write = (trailWrites.get(trailId) ?? Promise.resolve())
       .catch(() => undefined)
-      .then(async () => await persistTrail(build()));
+      .then(async () => await persistTrail(await build()));
     trailWrites.set(trailId, write);
     try {
       return await write;
@@ -4813,12 +4850,20 @@ export async function createApplicationRuntimeComposition(
     options.resolveModelContext?.(trail.provider, trail.model);
     return await updateSessionSettings(trailId, { thinkingLevel });
   };
+  const requireDirectory = async (project: ProjectRef): Promise<void> => {
+    if (!(await isDirectory(project.root)))
+      throw clientPortError(
+        `This session works in ${project.root}, which is no longer there. Resume it by id from the directory it should go on in.`,
+        "directory-missing",
+      );
+  };
   const resumeTrail: NoesisRuntime["resumeTrail"] = async (trailId) => {
     const trail = await loadTrail(trailId);
     if (trail.runtime !== agent.name)
       throw new Error(
         `Session ${trailId} uses runtime ${trail.runtime}, but the active runtime is ${agent.name}.`,
       );
+    await requireDirectory(projectOf(trail));
     await openProject(projectOf(trail));
     // This runtime is running the session's turn, so another client is joining it as it is.
     if ((await interactions.inspect(trailId)).phase !== "idle") return getTrail(trailId);
@@ -4830,6 +4875,20 @@ export async function createApplicationRuntimeComposition(
       const latest = getTrail(trailId);
       // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
       return latest.status === "running" ? latest : Object.freeze({ ...latest, status: "idle" as const });
+    });
+  };
+  const moveTrail: NoesisRuntime["moveTrail"] = async (trailId, directory) => {
+    const project = await resolveActiveProject(directory);
+    const trail = await loadTrail(trailId);
+    if (trail.projectRoot === project.root) return trail;
+    if (await isDirectory(projectOf(trail).root))
+      throw new Error(
+        `This session works in ${projectOf(trail).root}, which still exists. Fork it or start a new session instead.`,
+      );
+    // Moves in the session's write queue, so a title or reasoning change made meanwhile is kept.
+    return await serializedTrailWrite(trailId, async () => {
+      await workspace.operational.sessions.moveToProject(trailId, project.root, new Date().toISOString());
+      return Object.freeze({ ...getTrail(trailId), projectRoot: project.root });
     });
   };
   const forkTrail: NoesisRuntime["forkTrail"] = async (trailId, title) => {
@@ -5200,8 +5259,7 @@ export async function createApplicationRuntimeComposition(
         `Trail ${trailId} is pinned to runtime ${trail.runtime}; active runtime is ${agent.name}.`,
       );
     const { project, planner, settlement } = contextOf(projectOf(trail));
-    if (!(await isDirectory(project.root)))
-      throw new Error(`This session works in ${project.root}, which is no longer there.`);
+    await requireDirectory(project);
     const { skills } = await openProject(project);
     const contextTokenBudget = effectiveContextBudget(trail);
     const currentAttachmentText = renderComposerAttachmentText("", attachments, workspace.paths.root);
@@ -5943,9 +6001,7 @@ export async function createApplicationRuntimeComposition(
     if (interaction.phase !== "idle" || interaction.pending.length > 0)
       throw new Error("A session with active or queued work cannot be deleted.");
     await workspace.operational.sessions.delete(trailId, new Date().toISOString());
-    trailStates.delete(trailId);
-    sessionTimes.delete(trailId);
-    messageCounts.delete(trailId);
+    forgetTrail(trailId);
     sessionEvents.forget(trailId);
   };
   const discardTrailIfEmpty: NoesisRuntime["discardTrailIfEmpty"] = async (trailId) => {
@@ -5961,6 +6017,44 @@ export async function createApplicationRuntimeComposition(
     await deleteTrail(trailId);
     return true;
   };
+  const idleSessionMs = options.idleSessionMs ?? IDLE_SESSION_MS;
+  /** Drops a session nobody follows and nothing works on. An empty one is removed for good. */
+  const unloadIdleTrail = async (trailId: string): Promise<void> => {
+    const usedAt = trailUses.get(trailId) ?? 0;
+    if (Date.now() - usedAt < idleSessionMs || sessionEvents.followed(trailId)) return;
+    const { phase, pending } = await interactions.inspect(trailId);
+    const trail = trailStates.get(trailId);
+    if (
+      !trail ||
+      trail.status === "running" ||
+      phase !== "idle" ||
+      trailUses.get(trailId) !== usedAt ||
+      sessionEvents.followed(trailId) ||
+      compactionTails.has(trailId) ||
+      titling.has(trailId) ||
+      trailWrites.has(trailId)
+    )
+      return;
+    if (trail.turns.length === 0 && pending.length === 0 && (await discardTrailIfEmpty(trailId))) return;
+    if (trailUses.get(trailId) === usedAt) forgetTrail(trailId);
+  };
+  /** Closes a project's own MCP servers and skills once no session in memory or subagent works in it. */
+  const closeIdleProject = async (context: ProjectContext): Promise<void> => {
+    const { projectId } = context.project;
+    const agents = await workspace.operational.subAgents.listForProject(projectId);
+    if (agents.some(({ status }) => status === "starting" || status === "running")) return;
+    for (const trail of trailStates.values()) if (projectOf(trail).projectId === projectId) return;
+    await closeProject(context);
+  };
+  const unloadIdle = async (): Promise<void> => {
+    for (const trailId of Array.from(trailStates.keys())) await unloadIdleTrail(trailId);
+    for (const context of projectContexts.values()) if (context.services) await closeIdleProject(context);
+  };
+  let unloading = Promise.resolve();
+  const unloadTimer = setInterval(() => {
+    unloading = unloading.then(unloadIdle).catch(() => undefined);
+  }, idleSessionMs / 5);
+  unloadTimer.unref();
   const compact: NoesisRuntime["compact"] = async (trailId, focus) => {
     await loadTrail(trailId);
     const hold = await interactions.hold(trailId);
@@ -6594,27 +6688,23 @@ export async function createApplicationRuntimeComposition(
       // A turn can be waiting on a person; release it before waiting for turns to stop.
       requests.shutdown();
       signIns.close();
+      clearInterval(unloadTimer);
       const stop = Promise.all([
+        unloading,
         stopCompactions(),
         // oxlint-disable-next-line unicorn/no-useless-spread
         Promise.all([...titling.values()]),
         interactions.close().finally(sessionEvents.close),
         controlPlane.stop(),
         subAgentSupervisor?.shutdown() ?? Promise.resolve(),
-        Promise.all(
-          Array.from(projectContexts.values(), async ({ services }) => {
-            const opened = await services?.catch(() => undefined);
-            await opened?.mcp?.close();
-          }),
+        Promise.all(Array.from(projectContexts.values(), closeProject)).finally(
+          async () => await options.closeSharedServices?.(),
         ),
       ]).then(async () => {
         await codeExecution.shutdown();
         for (const trailId of trailStates.keys()) {
-          if (await workspace.operational.sessions.deleteIfEmpty(trailId, new Date().toISOString())) {
-            trailStates.delete(trailId);
-            sessionTimes.delete(trailId);
-            messageCounts.delete(trailId);
-          }
+          if (await workspace.operational.sessions.deleteIfEmpty(trailId, new Date().toISOString()))
+            forgetTrail(trailId);
         }
       });
       let graceTimer: NodeJS.Timeout | undefined;
@@ -6680,10 +6770,12 @@ export async function createApplicationRuntimeComposition(
     trustProject,
     startTrail,
     listTrails,
+    listProjects,
     listTrailSummaries,
     getTrail: loadTrail,
     getTranscript,
     resumeTrail,
+    moveTrail,
     deleteTrail,
     discardTrailIfEmpty,
     forkTrail,

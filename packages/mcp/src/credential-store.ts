@@ -92,7 +92,7 @@ function currentUid(): number | undefined {
 function assertOwned(path: string, metadata: Stats): void {
   const uid = currentUid();
   if (uid !== undefined && metadata.uid !== uid) {
-    throw new Error(`${path}: refusing MCP credentials owned by uid ${String(metadata.uid)}`);
+    throw new Error(`${path}: refusing credentials owned by uid ${String(metadata.uid)}`);
   }
 }
 export const mcpCredentialPath = (home: string): string => join(home, "mcp-auth.json");
@@ -113,14 +113,15 @@ export const mcpSecretCredentialPath = (home: string): string => join(home, "mcp
 export function createSecureMcpSecretCredentialStore(path: string): McpSecretCredentialStore {
   return createSecureCredentialStore(path, z.record(z.string().min(1), SecretCredentialSchema));
 }
-interface SecureCredentialStore<Credential> {
+export interface SecureCredentialStore<Credential> {
   readonly read: (key: string) => Promise<Credential | undefined>;
   readonly write: (key: string, credential: Credential) => Promise<void>;
   readonly update: (key: string, update: (current: Credential | undefined) => Credential) => Promise<void>;
   readonly delete: (key: string) => Promise<void>;
   readonly deleteIf: (key: string, predicate: (current: Credential | undefined) => boolean) => Promise<void>;
 }
-function createSecureCredentialStore<Credential>(
+/** One owner-only file of credentials under the home. Processes that share it take turns. */
+export function createSecureCredentialStore<Credential>(
   path: string,
   schema: z.ZodType<Record<string, Credential>>,
 ): SecureCredentialStore<Credential> {
@@ -145,7 +146,7 @@ function createSecureCredentialStore<Credential>(
     await mkdir(directory, { recursive: true, mode: 0o700 });
     const metadata = await lstat(directory);
     if (metadata.isSymbolicLink() || !metadata.isDirectory()) {
-      throw new Error(`${directory}: MCP credential parent must be a real directory`);
+      throw new Error(`${directory}: credential parent must be a real directory`);
     }
     assertOwned(directory, metadata);
     if ((metadata.mode & 0o777) !== 0o700)
@@ -169,14 +170,14 @@ function createSecureCredentialStore<Credential>(
       throw error;
     }
     if (metadata.isSymbolicLink() || !metadata.isFile() || metadata.nlink !== 1) {
-      throw new Error(`${path}: unsafe MCP credential file`);
+      throw new Error(`${path}: unsafe credential file`);
     }
     assertOwned(path, metadata);
     const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
     try {
       const opened = await handle.stat();
       if (opened.dev !== metadata.dev || opened.ino !== metadata.ino) {
-        throw new Error(`${path}: MCP credential file changed while opening`);
+        throw new Error(`${path}: credential file changed while opening`);
       }
       if ((opened.mode & 0o777) !== 0o600) await handle.chmod(0o600);
       const raw: unknown = JSON.parse(await handle.readFile("utf8"));
@@ -203,7 +204,7 @@ function createSecureCredentialStore<Credential>(
         throw cause;
       });
       if (existing && (existing.isSymbolicLink() || !existing.isFile() || existing.nlink !== 1)) {
-        throw new Error(`${path}: refusing to replace unsafe MCP credential file`);
+        throw new Error(`${path}: refusing to replace unsafe credential file`);
       }
       await rename(temporary, path);
       const directoryHandle = await open(

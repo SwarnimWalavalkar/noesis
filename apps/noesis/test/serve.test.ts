@@ -1,13 +1,14 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { connectToServer } from "@noesis/client";
 import type { SessionFrame } from "@noesis/protocol";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import { stopServer } from "../src/serve.ts";
 import { serverSocketPath } from "../src/server.ts";
 
 const repositoryRoot = resolve(import.meta.dirname, "../../..");
@@ -16,10 +17,14 @@ const homes: string[] = [];
 afterEach(async () => {
   for (const child of children) child.kill("SIGKILL");
   children.clear();
-  await Promise.all(homes.splice(0).map(async (home) => await rm(home, { recursive: true, force: true })));
+  for (const home of homes.splice(0)) {
+    // A server that a client started is no child of this process.
+    await stopServer(home);
+    await rm(home, { recursive: true, force: true });
+  }
 });
 
-function runNoesis(command: "serve" | "tui", home: string, cwd = repositoryRoot) {
+function runNoesis(args: readonly string[], home: string, cwd = repositoryRoot) {
   const child = spawn(
     process.execPath,
     [
@@ -28,15 +33,21 @@ function runNoesis(command: "serve" | "tui", home: string, cwd = repositoryRoot)
       "--import",
       join(import.meta.dirname, "mock_openrouter_fetch.mjs"),
       join(import.meta.dirname, "../src/cli.ts"),
-      command,
+      ...args,
       "--home",
       home,
-      "--provider",
-      "openrouter",
-      "--model",
-      "anthropic/claude-sonnet-4.5",
     ],
-    { cwd, env: { ...process.env, NO_COLOR: "1", OPENROUTER_API_KEY: "test-key" } },
+    {
+      cwd,
+      env: {
+        ...process.env,
+        NO_COLOR: "1",
+        OPENROUTER_API_KEY: "test-key",
+        NOESIS_PROVIDER: "openrouter",
+        NOESIS_MODEL: "anthropic/claude-sonnet-4.5",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    },
   );
   children.add(child);
   let output = "";
@@ -61,17 +72,17 @@ describe.skipIf(process.platform === "win32")("noesis serve", () => {
     const home = await mkdtemp(join(tmpdir(), "noesis-serve-"));
     homes.push(home);
     const socketPath = serverSocketPath(home);
-    const dead = runNoesis("serve", home);
+    const dead = runNoesis(["serve"], home);
     await dead.serves();
     dead.child.kill("SIGKILL");
     await dead.ended();
     expect(existsSync(socketPath)).toBe(true);
     await expect(connectToServer(socketPath)).resolves.toBeUndefined();
 
-    const server = runNoesis("serve", home);
+    const server = runNoesis(["serve"], home);
     await server.serves();
-    const second = await runNoesis("serve", home).ended();
-    expect(second.code).toBe(1);
+    const second = await runNoesis(["serve"], home).ended();
+    expect(second.code).toBe(75);
     expect(second.output).toContain(`A Noesis server is already running for ${home}.`);
 
     const connection = await connectToServer(socketPath);
@@ -97,11 +108,11 @@ describe.skipIf(process.platform === "win32")("noesis serve", () => {
     await mkdir(join(home, "run"));
     await writeFile(serverSocketPath(home), "leftover");
     await expect(connectToServer(serverSocketPath(home))).resolves.toBeUndefined();
-    const servers = [runNoesis("serve", home), runNoesis("serve", home)];
+    const servers = [runNoesis(["serve"], home), runNoesis(["serve"], home)];
     const refused = await Promise.race(
       servers.map(async (server) => ({ server, result: await server.ended() })),
     );
-    expect(refused.result.code).toBe(1);
+    expect(refused.result.code).toBe(75);
     expect(refused.result.output).toMatch(/already (?:running|has a live runtime owner)/u);
     const winner = servers.find((server) => server !== refused.server);
     await winner?.serves();
@@ -111,6 +122,38 @@ describe.skipIf(process.platform === "win32")("noesis serve", () => {
     winner?.child.kill("SIGTERM");
     await expect(winner?.ended()).resolves.toMatchObject({ code: 0 });
   }, 60_000);
+
+  test("clients launched together start one server, which outlives them until it is stopped", async () => {
+    const home = await realpath(await mkdtemp(join(tmpdir(), "noesis-serve-")));
+    const project = await realpath(await mkdtemp(join(tmpdir(), "noesis-project-")));
+    homes.push(home, project);
+    const noesis = async (...args: string[]) => await runNoesis(args, home, project).ended();
+    expect(await noesis("server", "status")).toMatchObject({ code: 1 });
+
+    const answers = await Promise.all([noesis("run", "First."), noesis("run", "Second.")]);
+    expect(answers.map(({ code }) => code)).toEqual([0, 0]);
+    expect(answers.map(({ output }) => output)).toEqual([
+      "Controlled Pi completion for: First.\n",
+      "Controlled Pi completion for: Second.\n",
+    ]);
+    const running = await noesis("server", "status");
+    expect(running).toMatchObject({ code: 0, output: expect.stringContaining(`is serving ${home}`) });
+    expect((await readFile(join(home, "logs", "server.log"), "utf8")).match(/Serving/gu)).toHaveLength(1);
+
+    const continued = await noesis("run", "Third.", "--continue");
+    expect(continued).toMatchObject({ code: 0, output: expect.stringContaining("Third.") });
+    const failed = await noesis("run", "Fourth.", "--provider", "anthropic", "--model", "claude-sonnet-4-6");
+    expect(failed.code).toBe(1);
+    const connection = await connectToServer(serverSocketPath(home));
+    const sessions = await connection?.port.listTrailSummaries({ directory: project });
+    // The failed turn left no completed one.
+    expect(sessions?.map(({ turnCount }) => turnCount).toSorted()).toEqual([0, 1, 2]);
+    connection?.close();
+
+    expect(await noesis("server", "stop")).toMatchObject({ code: 0 });
+    expect(await noesis("server", "status")).toMatchObject({ code: 1 });
+    expect(existsSync(serverSocketPath(home))).toBe(false);
+  }, 90_000);
 
   test("a server that takes the connection but never answers is reported", async () => {
     const home = await mkdtemp(join(tmpdir(), "noesis-serve-"));

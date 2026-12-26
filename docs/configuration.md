@@ -114,25 +114,73 @@ noesis --resume SESSION_ID
 
 Use `/fork` within a session to create a new session from it. Messages submitted while a turn is running wait in order.
 
-## Running a server
+If you renamed or moved a project, go to its new directory and run `noesis --resume SESSION_ID`. Noesis offers to continue the session there. Its past turns keep the directory they ran in.
 
-`noesis serve` runs Noesis without a terminal interface:
+## Run one prompt
+
+`noesis run` answers one prompt in the current directory and exits, without the terminal interface:
 
 ```sh
-noesis serve
+noesis run "Summarize the open TODOs"
+git diff | noesis run
+noesis run --continue "Now fix the first one"
+noesis run --session SESSION_ID "And the second"
 ```
 
-While it runs, every `noesis` started with the same home attaches to it, from any directory. A home has one server, and that server holds all projects and sessions. Closing a terminal leaves its running turn alone. A question from Noesis appears in every attached terminal, and the first answer counts. Without a server, `noesis` runs everything itself and stops its work when it closes.
+The answer goes to standard output and everything else to standard error. The exit code is 0 when the turn completed, 1 when it failed, and 130 when you pressed Ctrl+C, which also stops the turn. If the turn needs an answer from a person, an open `noesis` of the same home shows the question. With none open, the turn is told that nobody can answer.
+
+## The background server
+
+`noesis` and `noesis run` start a server in the background when none is running for their home, and attach to it. A home has one server, which holds all its projects and sessions, so a session goes on when you close its terminal. A question from Noesis appears in every attached terminal, and the first answer counts.
+
+| Command                | What it does                                                              |
+| ---------------------- | ------------------------------------------------------------------------- |
+| `noesis server status` | Shows whether a server runs. It exits with 1 when none does.              |
+| `noesis server stop`   | Stops it and ends its running turns. The next `noesis` starts a new one.  |
+| `noesis serve`         | Runs the server in this terminal instead, until Ctrl+C or SIGTERM.        |
+| `noesis --standalone`  | Runs everything in this process, without a server. Closing it stops work. |
 
 A session belongs to the directory it was started from. Its files, shell, project Programs, project Capabilities, project skills, and project MCP servers come from there, whichever terminal opens it. Sessions created before Noesis recorded this belong to the directory of their last turn. A session without a directory works in `<home>/workspace`. Older sessions whose directory Noesis can't tell also run there. Open them with `noesis --resume SESSION_ID`.
 
-`--trust-workspace` trusts the directory you start `noesis` in. An attached `noesis` passes this to the server, which keeps it until the server stops. Other directories are not affected.
+Global MCP servers are started once and shared by every project. A global server that runs a command starts in `<home>/workspace` unless its entry sets `cwd`.
 
-The server reads `config.json` once, when it starts. Changes you ask Noesis to make apply without a restart, as described above. After you edit the file or use `noesis config`, restart the server.
+The server outlives the terminal that started it, so some things come from the server and some from your terminal:
 
-Press Ctrl+C or send SIGTERM to stop the server. This ends its running turns. Attached terminals reconnect when it starts again.
+- **Environment variables** come from the terminal that started the server. This includes provider keys and the `PATH` of shell commands. If you export a key later, `noesis` tells you that the server doesn't have it. Run `noesis server stop` and start `noesis` again, or store the key with `noesis auth login`, which a running server picks up.
+- **`--provider`, `--model`, `--thinking-level`** and their `NOESIS_*` variables apply to the new sessions of the terminal you set them in.
+- **`config.json`** is read by the server once, when it starts. New sessions still follow the `agent` settings in the file as it is when you open `noesis`. Changes you ask Noesis to make apply without a restart, as described above. For anything else you edit by hand, run `noesis server stop`.
+- **`--trust-workspace`** trusts the directory you start `noesis` in until the server stops. Other directories are not affected.
+- **Updates** reach the server when it starts again. After `noesis update`, run `noesis server stop`. `noesis` tells you when the server runs another version.
 
-The server listens on `<home>/run/noesis.sock`, which only your user can open. It writes starts, stops, and the names of failed calls to `<home>/logs/server.log`, and never what was sent. Windows is not supported.
+The server listens on `<home>/run/noesis.sock`, which only your user can open. It writes starts, stops, and the names of failed calls to `<home>/logs/server.log`, and never what was sent. Servers are not supported on Windows, where `noesis` always runs everything in its own process.
+
+### Use it from your other devices
+
+Your other devices can use the same server over [Tailscale](https://tailscale.com). On the computer that runs Noesis, stop the background server and start one that also listens on the computer's Tailscale address:
+
+```sh
+noesis server stop
+tailscale ip -4                             # prints an address such as 100.101.102.103
+noesis serve --listen 100.101.102.103:4710
+noesis server token                         # in another terminal: prints the token
+```
+
+On the other device, sign in once and then use the server:
+
+```sh
+noesis server login http://100.101.102.103:4710   # asks for the token
+noesis --server http://100.101.102.103:4710
+```
+
+The token is all it takes to run commands as your user on that computer, so treat it like a password. It is kept in `<home>/server-tokens.json`, readable only by you, on both devices. Set `NOESIS_SERVER_TOKEN` to use a token without keeping it. To replace the token, delete that file on the computer that runs Noesis and start the server again.
+
+The server speaks plain HTTP, and Tailscale encrypts it on the way. Noesis therefore listens only on Tailscale addresses and on the computer itself. `--allow-any-address` lifts this, also for `0.0.0.0` and addresses of your local network. Use it only if you protect the connection yourself. The server refuses every request that a web page sends.
+
+From another device:
+
+- The directory you are in means nothing to the server. `noesis --server` asks which of the server's projects a new session works in, or offers `<home>/workspace`. `noesis --server URL --continue` opens the latest session of any project. `noesis run --server URL` works in `<home>/workspace`, or in an existing session with `--session` or `--continue`.
+- Files you attach are sent to the server, up to 32 MB per message.
+- You can't trust a directory, add or edit an MCP server that runs a command, or sign in to an MCP server. Do this on the computer that runs Noesis.
 
 ## Connect MCP servers
 
@@ -198,7 +246,7 @@ Upgrade your global npm installation:
 noesis update
 ```
 
-The command installs from the current release channel: `latest` for stable versions and `beta` for prereleases. It uses npm's configured global prefix and reports installation errors. Restart Noesis after updating. For older versions without this command, use `npm install --global noesisai@latest`.
+The command installs from the current release channel: `latest` for stable versions and `beta` for prereleases. It uses npm's configured global prefix and reports installation errors. Afterwards run `noesis server stop` and start `noesis` again. For older versions without this command, use `npm install --global noesisai@latest`.
 
 If you upgrade from Noesis 0.0.5 or earlier, the upgrade resets your learned Capabilities and keeps their text on disk. [Bring back your Capabilities](migrating-capabilities.md) explains how to recreate them.
 

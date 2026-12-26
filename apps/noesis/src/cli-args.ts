@@ -12,6 +12,15 @@ export interface CliInput {
   readonly skillScope?: "personal" | "workspace";
   readonly workspaceTrusted: boolean;
   readonly home: string;
+  /** `serve --listen HOST:PORT` also serves clients on other devices. */
+  readonly listen?: string;
+  readonly allowAnyAddress: boolean;
+  /** `--server URL`, or the server `server login` is for. */
+  readonly server?: string;
+  /** Runs everything in this process, without a server. */
+  readonly standalone: boolean;
+  /** The prompt of `run`. Without it, `run` reads standard input. */
+  readonly prompt?: string;
   /** `learning report --days N` limits the report to the last N days. */
   readonly sinceDays?: number;
   readonly overrides: ConfigOverrides;
@@ -33,7 +42,9 @@ export interface CliInput {
 type SessionStartup = CliInput["session"];
 const COMMANDS = new Set([
   "tui",
+  "run",
   "serve",
+  "server",
   "onboard",
   "inspect",
   "rebuild",
@@ -46,11 +57,21 @@ const COMMANDS = new Set([
 ]);
 const CONFIG_COMMANDS = new Set(["show", "init", "set"]);
 const AUTH_COMMANDS = new Set(["status", "login", "logout"]);
+const SERVER_COMMANDS = new Set(["status", "stop", "token", "login"]);
 const SKILL_COMMANDS = new Set(["list", "install", "update", "remove"]);
 // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
 const AGENT_OPTIONS = ["--provider", "--model", "--thinking-level"] as const;
 // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
-const VALUE_OPTIONS = ["--home", "--days", ...AGENT_OPTIONS] as const;
+const VALUE_OPTIONS = ["--home", "--days", "--listen", "--server", "--session", ...AGENT_OPTIONS] as const;
+// SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
+const FLAG_OPTIONS = [
+  "--help",
+  "--version",
+  "--workspace",
+  "--trust-workspace",
+  "--standalone",
+  "--allow-any-address",
+] as const;
 function parseSessionStartup(
   args: readonly string[],
   command: string,
@@ -70,13 +91,13 @@ function parseSessionStartup(
     throw new Error("--continue and --resume are mutually exclusive");
   if (resumeIndexes.length > 0 && command !== "tui")
     throw new Error("--resume is available only with the tui command");
-  if (continueIndexes.length > 0 && command !== "tui")
-    throw new Error("--continue is available only with the tui command");
+  if (continueIndexes.length > 0 && command !== "tui" && command !== "run")
+    throw new Error("--continue is available only with the tui and run commands");
   const consumed = new Set<number>();
   const continueIndex = continueIndexes[0];
   if (continueIndex !== undefined) {
     const value = args[continueIndex + 1];
-    if (value !== undefined && !value.startsWith("--"))
+    if (command === "tui" && value !== undefined && !value.startsWith("--"))
       throw new Error("--continue does not accept a value or trailing operand");
     consumed.add(continueIndex);
     return { session: { mode: "continue" }, consumed };
@@ -105,7 +126,7 @@ export function parseArgs(argv: readonly string[]): CliInput {
   const command = args[0] === undefined || args[0].startsWith("--") ? "tui" : args[0];
   if (!COMMANDS.has(command))
     throw new Error(
-      `Unknown command ${command}. Use tui, serve, onboard, inspect, rebuild, config, auth, skills, learning, update, or help.`,
+      `Unknown command ${command}. Use tui, run, serve, server, onboard, inspect, rebuild, config, auth, skills, learning, update, or help.`,
     );
   const commandIndex = command === "tui" && args[0]?.startsWith("--") ? -1 : 0;
   const consumed = new Set<number>();
@@ -124,26 +145,22 @@ export function parseArgs(argv: readonly string[]): CliInput {
   }
   const startup = parseSessionStartup(args, command);
   for (const index of startup.consumed) consumed.add(index);
-  const helpIndexes = args.flatMap((argument, index) => (argument === "--help" ? [index] : []));
-  if (helpIndexes.length > 1) throw new Error("--help may be specified only once");
-  if (helpIndexes[0] !== undefined) consumed.add(helpIndexes[0]);
-  const versionIndexes = args.flatMap((argument, index) => (argument === "--version" ? [index] : []));
-  if (versionIndexes.length > 1) throw new Error("--version may be specified only once");
-  if (versionIndexes[0] !== undefined) consumed.add(versionIndexes[0]);
-  const workspaceIndexes = args.flatMap((argument, index) => (argument === "--workspace" ? [index] : []));
-  if (workspaceIndexes.length > 1) throw new Error("--workspace may be specified only once");
-  if (workspaceIndexes[0] !== undefined) consumed.add(workspaceIndexes[0]);
-  const trustWorkspaceIndexes = args.flatMap((argument, index) =>
-    argument === "--trust-workspace" ? [index] : [],
-  );
-  if (trustWorkspaceIndexes.length > 1) throw new Error("--trust-workspace may be specified only once");
-  if (trustWorkspaceIndexes[0] !== undefined) consumed.add(trustWorkspaceIndexes[0]);
+  const flags = new Set<string>();
+  for (const name of FLAG_OPTIONS) {
+    const indexes = args.flatMap((argument, index) => (argument === name ? [index] : []));
+    if (indexes.length > 1) throw new Error(`${name} may be specified only once`);
+    if (indexes[0] === undefined) continue;
+    consumed.add(indexes[0]);
+    flags.add(name);
+  }
   const operands = args.filter((argument, index) => !consumed.has(index) && !argument.startsWith("--"));
   const unknownOption = args.find((argument, index) => !consumed.has(index) && argument.startsWith("--"));
   if (unknownOption) throw new Error(`Unknown ${command} option ${unknownOption}`);
   let subcommand: string | undefined;
   let authProvider: string | undefined;
   let skillSource: string | undefined;
+  let prompt: string | undefined;
+  let server = optionValues.get("--server");
   if (command === "config") {
     subcommand = operands[0] ?? "show";
     if (!CONFIG_COMMANDS.has(subcommand))
@@ -167,37 +184,64 @@ export function parseArgs(argv: readonly string[]): CliInput {
     subcommand = operands[0] ?? "report";
     if (subcommand !== "report") throw new Error("Unknown learning command. Use learning report.");
     if (operands[1]) throw new Error(`Unexpected learning argument ${operands[1]}`);
+  } else if (command === "server") {
+    subcommand = operands[0] ?? "status";
+    if (!SERVER_COMMANDS.has(subcommand))
+      throw new Error(
+        "Unknown server command. Use server status, server stop, server token, or server login.",
+      );
+    if (subcommand === "login") {
+      server = operands[1];
+      if (!server) throw new Error("server login requires the server's address, such as http://HOST:PORT");
+    } else if (operands[1]) throw new Error(`Unexpected server argument ${operands[1]}`);
+    if (operands[2]) throw new Error("server login takes only an address. It asks for the token.");
+  } else if (command === "run") {
+    prompt = operands[0];
+    if (operands[1]) throw new Error("run takes one prompt. Put quotes around it.");
   } else if (operands[0]) {
     throw new Error(`Unexpected ${command} argument ${operands[0]}`);
   }
   const allowedOptions = new Set<string>(["--help"]);
   if (command !== "help" && command !== "update") allowedOptions.add("--home");
-  if (["tui", "serve", "inspect", "rebuild"].includes(command))
+  if (["tui", "run", "serve", "inspect", "rebuild"].includes(command))
     for (const name of AGENT_OPTIONS) allowedOptions.add(name);
   if (command === "config" && (subcommand === "show" || subcommand === "set"))
     for (const name of AGENT_OPTIONS) allowedOptions.add(name);
-  if (command === "tui") {
-    allowedOptions.add("--resume");
-    allowedOptions.add("--continue");
-    allowedOptions.add("--trust-workspace");
-  }
+  if (command === "tui" || command === "run")
+    for (const name of ["--continue", "--trust-workspace", "--server", "--standalone"])
+      allowedOptions.add(name);
+  if (command === "tui") allowedOptions.add("--resume");
+  if (command === "run") allowedOptions.add("--session");
+  if (command === "serve") for (const name of ["--listen", "--allow-any-address"]) allowedOptions.add(name);
   if (command === "learning") allowedOptions.add("--days");
   if (command === "skills") {
     allowedOptions.add("--workspace");
     allowedOptions.add("--trust-workspace");
   }
-  if (workspaceIndexes[0] !== undefined && !allowedOptions.has("--workspace"))
+  if (flags.has("--workspace") && !allowedOptions.has("--workspace"))
     throw new Error("--workspace is valid only for skills commands");
-  if (trustWorkspaceIndexes[0] !== undefined && !allowedOptions.has("--trust-workspace"))
-    throw new Error("--trust-workspace is valid only for the tui or skills command");
+  if (flags.has("--trust-workspace") && !allowedOptions.has("--trust-workspace"))
+    throw new Error("--trust-workspace is valid only for the tui, run, or skills command");
   const startupOption =
     startup.session.mode === "new" ? [] : startup.session.mode === "continue" ? ["--continue"] : ["--resume"];
-  for (const name of [...optionValues.keys(), ...startupOption]) {
+  const otherFlags = [...flags].filter((name) => name !== "--help" && name !== "--version");
+  for (const name of [...optionValues.keys(), ...startupOption, ...otherFlags]) {
     if (!allowedOptions.has(name)) {
       const scope = subcommand ? `${command} ${subcommand}` : command;
       throw new Error(`${name} is not valid for ${scope}`);
     }
   }
+  if (server !== undefined && command !== "server") {
+    if (flags.has("--standalone")) throw new Error("--server and --standalone are mutually exclusive");
+    if (flags.has("--trust-workspace"))
+      throw new Error("--trust-workspace works only on the computer that runs Noesis, not with --server");
+  }
+  if (optionValues.has("--session") && startup.session.mode === "continue")
+    throw new Error("--session and --continue are mutually exclusive");
+  const sessionId = optionValues.get("--session");
+  const session: SessionStartup =
+    sessionId === undefined ? startup.session : { mode: "resume", trailId: sessionId };
+  const listen = optionValues.get("--listen");
   const home = resolve(
     optionValues.get("--home") ?? process.env["NOESIS_HOME"] ?? join(homedir(), ".noesis"),
   );
@@ -220,14 +264,19 @@ export function parseArgs(argv: readonly string[]): CliInput {
     .addOptional(
       command === "skills"
         ? {
-            skillScope: workspaceIndexes[0] === undefined ? ("personal" as const) : ("workspace" as const),
+            skillScope: flags.has("--workspace") ? ("workspace" as const) : ("personal" as const),
           }
         : undefined,
     )
+    .addOptional(listen === undefined ? undefined : { listen })
+    .addOptional(server === undefined ? undefined : { server })
+    .addOptional(prompt === undefined ? undefined : { prompt })
     .add({
-      workspaceTrusted: trustWorkspaceIndexes[0] !== undefined,
+      workspaceTrusted: flags.has("--trust-workspace"),
+      allowAnyAddress: flags.has("--allow-any-address"),
+      standalone: flags.has("--standalone"),
       home,
-      session: startup.session,
+      session,
       overrides: createConditionalObject({} as const)
         .addOptional(provider !== undefined ? { provider } : undefined)
         .addOptional(model !== undefined ? { model } : undefined)

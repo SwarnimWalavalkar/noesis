@@ -4,13 +4,15 @@ import { createWorkspaceStore } from "@noesis/workspace";
 // Imported first so the filter is installed before any module can emit a load-time warning.
 import "./process-warnings.ts";
 import { join } from "node:path";
+import { text } from "node:stream/consumers";
 import {
   initializeNoesisConfig,
   readNoesisConfig,
   resolveNoesisConfig,
   updateNoesisConfig,
 } from "@noesis/config";
-import type { NoesisClientPort } from "@noesis/protocol";
+import { connectToServer } from "@noesis/client";
+import { hasErrorCode, type NoesisClientPort } from "@noesis/protocol";
 import {
   createPiModelServices,
   createPiSkillLibrary,
@@ -25,13 +27,16 @@ import {
   pickStartupNote,
   runNoesisOnboardingTui,
   startNoesisTui,
-  type TuiStartOptions,
 } from "@noesis/tui";
 import { createBrowserUrlOpener } from "./browser-auth.ts";
 import { runFirstLaunchOnboarding, shouldAutoOnboard } from "./onboarding.ts";
 import { createSurfaceAuthCallbacks, promptsFromSurface } from "./prompt-surface.ts";
+import { type Choose, chooseProject, clientAgent, openSession } from "./client-session.ts";
 import { createApplicationHost } from "./host.ts";
-import { findServer, serve } from "./serve.ts";
+import { runPrompt } from "./run-prompt.ts";
+import { findServer, serve, serversAreSupported, serverStatus, startServer, stopServer } from "./serve.ts";
+import { serverUrl } from "./server-address.ts";
+import { createServerTokens } from "./server-tokens.ts";
 import { prepareNoesisBuiltInSkills } from "./noesis-skill.ts";
 import { checkForUpdate, NOESIS_VERSION, updateNoesis } from "./update.ts";
 import { type CliInput, parseArgs } from "./cli-args.ts";
@@ -42,7 +47,10 @@ Usage:
   noesis [tui] [--home PATH] [--trust-workspace] [agent options]
   noesis [tui] --continue [--home PATH] [agent options]
   noesis [tui] --resume [SESSION_ID] [--home PATH] [agent options]
-  noesis serve [--home PATH] [agent options]
+  noesis run ["PROMPT"] [--continue | --session SESSION_ID] [--home PATH] [agent options]
+  noesis serve [--listen HOST:PORT [--allow-any-address]] [--home PATH] [agent options]
+  noesis server status|stop|token [--home PATH]
+  noesis server login URL [--home PATH]
   noesis onboard [--home PATH]
   noesis inspect|rebuild [--home PATH] [agent options]
   noesis config init [--home PATH]
@@ -66,11 +74,26 @@ Session startup:
   noesis --resume              Choose a prior session of this directory interactively
   noesis --resume SESSION_ID   Resume that exact prior session
 
+One prompt without the terminal interface:
+  noesis run "PROMPT"          Print the answer to one prompt in this directory, then exit
+  git diff | noesis run        Read the prompt from standard input
+  It exits with 0 when the turn completed, 1 when it failed and 130 when it was interrupted.
+
 Server:
-  noesis serve                 Run Noesis without a terminal interface, for every project
-  noesis                       Attach to that server when one is running for the same home
-  A session works in the directory it was started from, whichever terminal opens it.
-  Sessions keep running when an attached terminal closes. Stop the server with Ctrl+C or SIGTERM.
+  noesis and noesis run start a server in the background when none runs for this home, and use it.
+  It serves every project, and its sessions keep running when a terminal closes.
+  noesis server status         Show whether it runs
+  noesis server stop           Stop it. The next noesis starts a new one
+  noesis serve                 Run it in this terminal instead
+  --standalone                 Run everything in this process, without a server
+
+Other devices:
+  noesis serve --listen HOST:PORT   Also serve your other devices. Use this computer's Tailscale
+                                    address, which \`tailscale ip -4\` prints
+  noesis server token               Print the token those devices need
+  noesis server login URL           On the other device, once: ask for that token and keep it
+  --server URL                      On the other device: use that server, with noesis or noesis run.
+                                    NOESIS_SERVER_TOKEN replaces the kept token
 
 Agent options:
   --provider ID              openai-codex, anthropic, openrouter, opencode, or opencode-go
@@ -83,8 +106,8 @@ Home:
   --home PATH overrides NOESIS_HOME.
 
 Workspace trust:
-  --trust-workspace  Load the skills and MCP servers this directory selects. Noesis, or the
-                     server it attaches to, trusts the directory until it stops.
+  --trust-workspace  Load the skills and MCP servers this directory selects. The server trusts the
+                     directory until it stops.
 
 The latest session is ordered by last activity, then full trail ID ascending on ties.
 A session still marked running is not recovered or resumed automatically.
@@ -262,22 +285,256 @@ async function runSkills(input: CliInput): Promise<void> {
   }
   throw new Error("Unknown skills command. Use skills list, install, update, or remove.");
 }
-async function attachToServer(
-  input: CliInput,
+const noConfigError = (): Error =>
+  new Error(
+    "No Noesis config found. Run `noesis onboard` in an interactive terminal or `noesis config init` for non-interactive setup.",
+  );
+interface ClientNotes {
+  readonly startupNote: string;
+  readonly updateNotice: Promise<string | undefined>;
+}
+interface OpenedPort {
+  readonly port: NoesisClientPort;
+  readonly close: () => Promise<void>;
+  /** The server goes on without this program. */
+  readonly attached: boolean;
+}
+async function connectToOtherDevice(home: string, url: string, given?: string): Promise<OpenedPort> {
+  const token = given ?? (await createServerTokens(home).read(url));
+  if (!token) throw new Error(`Run \`noesis server login ${url}\` once to use this server.`);
+  const { port, close } = await connectToServer({ url, token }).catch((cause: unknown) => {
+    if (!hasErrorCode(cause, "unauthorized")) throw cause;
+    throw new Error(
+      `${url} doesn't accept this token. \`noesis server token\` prints the right one there, and \`noesis server login ${url}\` keeps it here.`,
+    );
+  });
+  return { port, close: async () => close(), attached: true };
+}
+/** Finds the runtime this program uses: a server elsewhere, the one of this home, or its own. */
+async function openPort(input: CliInput, notes: ClientNotes): Promise<OpenedPort> {
+  if (input.server !== undefined)
+    return await connectToOtherDevice(
+      input.home,
+      serverUrl(input.server),
+      process.env["NOESIS_SERVER_TOKEN"],
+    );
+  const standalone = input.standalone || !serversAreSupported;
+  // Looked for before any setup, because a server already has its configuration.
+  let server = await findServer(input.home);
+  if (server && standalone) {
+    server.close();
+    throw new Error(
+      `A Noesis server is running for ${input.home}. Leave out --standalone to use it, or stop it first with \`noesis server stop\`.`,
+    );
+  }
+  if (!server) {
+    let configExists = await hasConfig(input.home);
+    if (!configExists && !hasExplicitAgentSettings(input)) {
+      const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY);
+      if (!shouldAutoOnboard({ ...input, configExists, interactive, hasExplicitAgentSettings: false }))
+        throw noConfigError();
+      await runOnboarding(input, notes.startupNote, notes.updateNotice);
+      configExists = true;
+    }
+    const config = await resolveNoesisConfig({ home: input.home, cli: input.overrides });
+    if (standalone) {
+      const host = await createApplicationHost(config, {
+        recoverInterruptedOperations: true,
+        enableMcp: true,
+      });
+      return { port: host, close: host.shutdown, attached: false };
+    }
+    const { provider, model, thinkingLevel } = config.agent;
+    server = await startServer(
+      input.home,
+      configExists ? [] : ["--provider", provider, "--model", model, "--thinking-level", thinkingLevel],
+    );
+  }
+  const { port, close } = server;
+  return { port, close: async () => close(), attached: true };
+}
+/** What can differ between this terminal and a server that started before it. */
+async function serverNotice(
+  home: string,
   port: NoesisClientPort,
-  tuiOptions: TuiStartOptions & { readonly directory: string },
-): Promise<void> {
-  if (input.workspaceTrusted) await port.trustProject(tuiOptions.directory);
-  const options = { ...tuiOptions, attached: true };
-  if (!hasExplicitAgentSettings(input)) {
-    await startNoesisTui(port, options);
+  provider: string,
+): Promise<string | undefined> {
+  const status = await serverStatus(home);
+  if (status && status.version !== NOESIS_VERSION)
+    return `The running server is Noesis ${status.version} and this is ${NOESIS_VERSION}. Run noesis server stop, then noesis, to use it`;
+  if ((await port.providerAuthStatus(provider)).configured) return undefined;
+  const here = await (await createPiModelServices(home)).auth.status(provider);
+  return here.source === "environment"
+    ? `The running server was started without the ${provider} key of this terminal. Run noesis server stop, then noesis, to use it`
+    : undefined;
+}
+async function readPrompt(given: string | undefined): Promise<string> {
+  if (given === undefined && process.stdin.isTTY)
+    throw new Error('noesis run needs a prompt: noesis run "PROMPT", or pipe one in.');
+  const prompt = given ?? (await text(process.stdin));
+  if (!prompt.trim()) throw new Error("The prompt is empty.");
+  return prompt;
+}
+/** Runs `noesis` and `noesis run`, which are two clients of the same port. */
+async function runClient(input: CliInput, notes: ClientNotes): Promise<void> {
+  const prompt = input.command === "run" ? await readPrompt(input.prompt) : undefined;
+  const remote = input.server !== undefined;
+  const { port, close, attached } = await openPort(input, notes);
+  try {
+    const here = remote ? undefined : process.cwd();
+    if (input.workspaceTrusted && here !== undefined) await port.trustProject(here);
+    const agent = clientAgent(
+      await resolveNoesisConfig({ home: input.home, cli: input.overrides }),
+      port.handshake.agentDefaults,
+      remote,
+    );
+    const notice =
+      attached && !remote
+        ? await serverNotice(input.home, port, agent.provider).catch(() => undefined)
+        : undefined;
+    if (prompt !== undefined) {
+      if (notice) console.error(notice);
+      process.exitCode = await runPromptInSession(port, input, { ...agent, directory: here }, prompt);
+      return;
+    }
+    const choose: Choose = async (message, choices) =>
+      await runSetupSurface(async (surface) => await surface.choose(message, choices, choices[0]?.id ?? ""), {
+        subtitle: remote ? port.handshake.home : "session",
+        cancelMessage: "Cancelled.",
+        requiresTerminal: message,
+      });
+    let { session } = input;
+    let directory = here;
+    if (session.mode === "continue" && remote) {
+      // There is no directory here to go by, so it is the latest session of them all.
+      const [latest] = await port.listTrailSummaries({ limit: 1 });
+      if (latest) session = { mode: "resume", trailId: latest.trailId };
+    }
+    if (session.mode === "resume") {
+      const opened = await openSession(
+        port,
+        session.trailId,
+        async () =>
+          here ?? (await chooseProject(port, "Where should this session go on?", "Nowhere", choose)),
+        process.stdin.isTTY && process.stdout.isTTY ? choose : undefined,
+      );
+      directory ??= opened.projectRoot;
+    } else if (remote)
+      directory = await (session.mode === "pick"
+        ? chooseProject(port, "Whose sessions?", "Every project", choose)
+        : chooseProject(port, "Where should this session work?", "The home workspace", choose));
+    await startNoesisTui(
+      port,
+      createConditionalObject({
+        ...agent,
+        version: NOESIS_VERSION,
+        startupNote: notes.startupNote,
+        updateNotice: notice === undefined ? notes.updateNotice : Promise.resolve(notice),
+        openUrl: async (url: string) => {
+          openAuthUrl(url);
+        },
+        session,
+        attached,
+      })
+        .addOptional(directory === undefined ? undefined : { directory })
+        .addOptional(attached ? undefined : { onShutdown: close })
+        .finish(),
+    );
+  } finally {
+    await close();
+  }
+}
+async function runPromptInSession(
+  port: NoesisClientPort,
+  { session }: CliInput,
+  { directory, ...agent }: ReturnType<typeof clientAgent> & { readonly directory: string | undefined },
+  prompt: string,
+): Promise<number> {
+  const project = directory === undefined ? {} : { directory };
+  const find = async (): Promise<string> => {
+    if (session.mode === "resume") return (await port.resumeTrail(session.trailId)).trailId;
+    if (session.mode !== "continue")
+      return (await port.startTrail({ title: "Noesis session", ...agent, ...project })).trailId;
+    const [latest] = await port.listTrailSummaries({ ...project, limit: 1 });
+    if (!latest) throw new Error("There is no session to continue here.");
+    return (await port.resumeTrail(latest.trailId)).trailId;
+  };
+  const trailId = await find();
+  const interrupt = new AbortController();
+  // The first signal stops the turn. A second one ends this program at once, as if unhandled.
+  const stop = (): void => interrupt.abort();
+  process.once("SIGINT", stop);
+  process.once("SIGTERM", stop);
+  let answered = false;
+  try {
+    return await runPrompt(
+      port,
+      trailId,
+      prompt,
+      {
+        write: (part) => {
+          answered = true;
+          process.stdout.write(part);
+        },
+        writeError: (line) => console.error(line),
+      },
+      interrupt.signal,
+    );
+  } finally {
+    if (answered) process.stdout.write("\n");
+    process.off("SIGINT", stop);
+    process.off("SIGTERM", stop);
+  }
+}
+async function runServerCommand(input: CliInput): Promise<void> {
+  const { home } = input;
+  if (input.subcommand === "stop") {
+    console.log(
+      (await stopServer(home)) ? "Stopped the Noesis server." : `No Noesis server runs for ${home}.`,
+    );
     return;
   }
-  // The server has its own agent defaults. A choice made for this terminal replaces them here.
-  const { provider, model, thinkingLevel } = (
-    await resolveNoesisConfig({ home: input.home, cli: input.overrides })
-  ).agent;
-  await startNoesisTui(port, { ...options, provider, model, thinkingLevel });
+  if (input.subcommand === "token") {
+    console.log(await createServerTokens(home).own());
+    return;
+  }
+  if (input.subcommand === "login") {
+    const url = serverUrl(input.server ?? "");
+    await runSetupSurface(
+      async (surface) => {
+        const token = (
+          await surface.secret(`Token for ${url} (\`noesis server token\` prints it there)`)
+        ).trim();
+        await (await connectToOtherDevice(home, url, token)).close();
+        await createServerTokens(home).save(url, token);
+      },
+      {
+        subtitle: "sign in to a server",
+        cancelMessage: "Cancelled; no token was kept.",
+        requiresTerminal: "This asks for the token, so it needs an interactive terminal.",
+      },
+    );
+    console.log(`Signed in. Run \`noesis --server ${url}\`.`);
+    return;
+  }
+  const status = await serverStatus(home);
+  if (!status) {
+    console.log(`No Noesis server runs for ${home}.`);
+    process.exitCode = 1;
+    return;
+  }
+  console.log(
+    [
+      `Noesis ${status.version} is serving ${home}`,
+      `Process: ${String(status.pid)}, since ${status.startedAt}`,
+      ...(status.url === undefined ? [] : [`Other devices: ${status.url}`]),
+    ].join("\n"),
+  );
+}
+async function hasConfig(home: string): Promise<boolean> {
+  const loaded = await readNoesisConfig(home);
+  if (!loaded.ok) throw loaded.error;
+  return loaded.value.raw !== undefined;
 }
 async function main(): Promise<void> {
   const input = parseArgs(process.argv.slice(2));
@@ -292,6 +549,8 @@ async function main(): Promise<void> {
   }
   if (input.command === "update") {
     await updateNoesis();
+    const server = await serverStatus(input.home).catch(() => undefined);
+    if (server) console.log("The running server keeps its old version until `noesis server stop`.");
     return;
   }
   if (input.command === "config") {
@@ -323,13 +582,19 @@ async function main(): Promise<void> {
     }
     return;
   }
+  if (input.command === "server") {
+    await runServerCommand(input);
+    return;
+  }
   const updateNotice =
     (input.command === "tui" || input.command === "onboard") && process.stdout.isTTY
       ? checkForUpdate()
       : Promise.resolve(undefined);
-  const loaded = await readNoesisConfig(input.home);
-  if (!loaded.ok) throw loaded.error;
-  const configExists = loaded.value.raw !== undefined;
+  if (input.command === "tui" || input.command === "run") {
+    await runClient(input, { startupNote, updateNotice });
+    return;
+  }
+  const configExists = await hasConfig(input.home);
   if (input.command === "onboard") {
     if (configExists)
       throw new Error(
@@ -338,59 +603,30 @@ async function main(): Promise<void> {
     await runOnboarding(input, startupNote, updateNotice);
     return;
   }
-  const tuiOptions = {
-    version: NOESIS_VERSION,
-    startupNote,
-    updateNotice,
-    openUrl: async (url: string) => {
-      openAuthUrl(url);
-    },
-    session: input.session,
-    directory: process.cwd(),
-  };
-  // Looked for before any setup, because a server already has its configuration.
-  const server = input.command === "tui" ? await findServer(input.home) : undefined;
-  if (server) {
-    try {
-      await attachToServer(input, server.port, tuiOptions);
-    } finally {
-      server.close();
-    }
-    return;
-  }
-  const autoOnboard = shouldAutoOnboard({
-    command: input.command,
-    configExists,
-    interactive: Boolean(process.stdin.isTTY && process.stdout.isTTY),
-    hasExplicitAgentSettings: hasExplicitAgentSettings(input),
-  });
-  if (autoOnboard) await runOnboarding(input, startupNote, updateNotice);
-  else if (
-    ["tui", "serve"].includes(input.command) &&
-    !configExists &&
-    !hasExplicitAgentSettings(input) &&
-    (input.command === "serve" || !process.stdin.isTTY || !process.stdout.isTTY)
-  )
-    throw new Error(
-      "No Noesis config found. Run `noesis onboard` in an interactive terminal or `noesis config init` for non-interactive setup.",
-    );
+  if (input.command === "serve" && !configExists && !hasExplicitAgentSettings(input)) throw noConfigError();
   const config = await resolveNoesisConfig({
     home: input.home,
     cli: input.overrides,
   });
   if (input.command === "serve") {
-    await serve(config);
+    const { listen, allowAnyAddress } = input;
+    await serve(
+      config,
+      createConditionalObject({ allowAnyAddress })
+        .addOptional(listen === undefined ? undefined : { listen })
+        .finish(),
+    );
     return;
   }
   const runtime = await createApplicationHost(config, {
-    recoverInterruptedOperations: input.command === "tui",
-    enableMcp: input.command === "tui",
+    recoverInterruptedOperations: false,
+    enableMcp: false,
   });
   try {
     if (input.command === "rebuild") {
       const documents = await runtime.debug.workspace.search.rebuildDocuments();
       console.log(`Rebuilt ${documents.length} SQLite search documents`);
-    } else if (input.command === "inspect")
+    } else
       console.log(
         JSON.stringify(
           {
@@ -400,19 +636,6 @@ async function main(): Promise<void> {
           null,
           2,
         ),
-      );
-    else if (input.command === "tui") {
-      if (input.workspaceTrusted) await runtime.trustProject(tuiOptions.directory);
-      await startNoesisTui(runtime, {
-        ...tuiOptions,
-        provider: config.agent.provider,
-        model: config.agent.model,
-        thinkingLevel: config.agent.thinkingLevel,
-        onShutdown: () => runtime.shutdown(),
-      });
-    } else
-      throw new Error(
-        `Unknown command ${input.command}. Use tui, serve, onboard, inspect, rebuild, config, auth, skills, learning, update, or help.`,
       );
   } finally {
     await runtime.shutdown();
