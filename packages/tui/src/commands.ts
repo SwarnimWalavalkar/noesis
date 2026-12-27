@@ -54,6 +54,7 @@ export interface SlashCommandContext {
   ) => Promise<TuiProviderPickerSelection | undefined>;
   readonly ensureProviderAuthenticated?: (providerId: string, providerName: string) => Promise<boolean>;
   readonly selectSession?: () => Promise<string | undefined>;
+  readonly openIntegrations?: () => Promise<void>;
   readonly openTriggers?: () => Promise<string | undefined>;
   /** Opens the session the user left for a trigger's. Undefined when there is none. */
   readonly reopenOwnSession?: () => Promise<TrailState | undefined>;
@@ -65,6 +66,7 @@ export const HELP_LINES = [
   "changing provider or model starts a new session; the old one stays in /resume",
   "/context · /capabilities · /skills · /programs · /runs · /learning",
   "/refine [REQUEST] improves a lasting Noesis behavior · /mcp manages MCP servers",
+  "/integrations turns integrations on or off, for all projects or this one",
   "/skill NAME inspects a skill · /skill:NAME [instructions] runs one that shares a command's name",
   "/program MODE NAME · /run ID",
   "/reflect looks for lessons in the turns since the last reflection",
@@ -347,6 +349,12 @@ export async function runSlashCommand(text: string, context: SlashCommandContext
       return true;
     }
     context.openMcpManager();
+    return true;
+  }
+
+  if (command === "/integrations") {
+    if (context.openIntegrations) await context.openIntegrations();
+    else publishInspector("Integrations aren't available here.");
     return true;
   }
 

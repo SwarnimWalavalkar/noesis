@@ -244,7 +244,37 @@ function createTools(names) {
   for (const [family, members] of families) tools.set(family, namespace(members, tools.get(family)));
   return namespace(tools);
 }
+/** A phase returns it to end with a wait. Only `noesis.wait` makes one. */
+class PhaseWait {
+  constructor(value, wait) {
+    this.value = value;
+    this.wait = wait;
+  }
+}
+function waitTime(until) {
+  if (typeof until !== "string" && typeof until !== "number" && !(until instanceof Date))
+    throw new TypeError("noesis.wait: until must be a Date, a time in milliseconds, or an ISO 8601 string");
+  const time = new Date(until);
+  if (Number.isNaN(time.getTime())) throw new TypeError("noesis.wait: until is not a valid time");
+  return time.toISOString();
+}
 const noesis = Object.freeze({
+  wait: (options) => {
+    const { until, signal, value, again, ...rest } = options ?? {};
+    const unknown = Object.keys(rest);
+    if (unknown.length > 0) throw new TypeError(`noesis.wait does not know ${unknown.join(", ")}`);
+    if (until === undefined && signal === undefined)
+      throw new TypeError("noesis.wait needs until, signal, or both");
+    if (signal !== undefined && (typeof signal !== "string" || !signal || signal.length > 200))
+      throw new TypeError("noesis.wait: signal must be a name of 1 to 200 characters");
+    return new PhaseWait(
+      value,
+      createConditionalObject({ again: again === true })
+        .addOptional(until === undefined ? undefined : { until: waitTime(until) })
+        .addOptional(signal === undefined ? undefined : { signal })
+        .finish(),
+    );
+  },
   search: (query, limit) =>
     delegate(
       "search",
@@ -411,6 +441,7 @@ process.on("message", async (message) => {
   if (agentContext) agentMembers.self = Object.freeze({ ...agentContext.self });
   if (agentContext?.parent) agentMembers.parent = Object.freeze({ ...agentContext.parent });
   const agents = Object.freeze(agentMembers);
+  const run = message.run ? Object.freeze({ ...message.run }) : undefined;
   try {
     rejectDiscardedAgentWaits(message.source, message.completionMode);
     const executableSource =
@@ -428,6 +459,8 @@ process.on("message", async (message) => {
       "input",
       "context",
       "agents",
+      // Only a workflow phase has it, so that other code may use the name for itself.
+      ...(run ? ["run"] : []),
       `"use strict";\nreturn await (async function () {\n${executableSource}\n})();`,
     );
     const value = await execute(
@@ -440,14 +473,24 @@ process.on("message", async (message) => {
       message.input ?? null,
       context,
       agents,
+      ...(run ? [run] : []),
     );
+    const waits = value instanceof PhaseWait;
+    if (waits && !run)
+      throw new Error(
+        "noesis.wait works only as the return value of a workflow phase. Save a workflow-mode Program and run it with programs.run.",
+      );
     const logsComplete = await flushOutput();
-    send({
-      type: "result",
-      value: jsonSafe(value),
-      logsTruncated: !logsComplete,
-      storeMutations: [...storeMutations.entries()],
-    });
+    send(
+      createConditionalObject({
+        type: "result",
+        value: jsonSafe(waits ? value.value : value),
+        logsTruncated: !logsComplete,
+        storeMutations: [...storeMutations.entries()],
+      })
+        .addOptional(waits ? { wait: value.wait } : undefined)
+        .finish(),
+    );
   } catch (error) {
     await flushOutput();
     sendFailure(error);

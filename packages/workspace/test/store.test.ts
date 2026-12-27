@@ -984,6 +984,104 @@ describe("WorkspaceStore", () => {
     });
     recovered.close();
   });
+  test("a later result goes to the run whose turn it came from, else to the last one of the session", async () => {
+    const store = await createWorkspaceStore(await temporary("later-result"));
+    const { triggers, sessions } = store.operational;
+    const at = "2026-07-26T00:00:00.000Z";
+    await sessions.put({
+      sessionId: "shared",
+      title: "Shared",
+      status: "idle",
+      provider: "controlled",
+      model: "controlled",
+      runtime: "pi",
+      createdAt: at,
+      updatedAt: at,
+      metadata: Object.freeze({}),
+    });
+    for (const id of ["1", "2"]) {
+      const intentId = `item-${id}`;
+      await triggers.recordFire({
+        name: "watch",
+        startedBy: "webhook",
+        scheduledAt: at,
+        intentId,
+        sessionId: "shared",
+        firedAt: at,
+      });
+      await triggers.recordResult({ intentId, turnId: `turn-${id}`, result: "completed", finishedAt: at });
+    }
+    const later = async (turnId: string) =>
+      await triggers.recordLaterResult({
+        sessionId: "shared",
+        trigger: "watch",
+        turnId,
+        result: "completed",
+        detail: `From ${turnId}.`,
+        finishedAt: at,
+      });
+    const details = async () => (await triggers.listHistory("watch", 5)).map(({ detail }) => detail);
+    await later("turn-1");
+    await expect(details()).resolves.toEqual([undefined, "From turn-1."]);
+    await later("turn-3");
+    await expect(details()).resolves.toEqual(["From turn-3.", "From turn-1."]);
+  });
+
+  test("the time of a detached run wins over a signal that came after it, and each stop is an end of its own", async () => {
+    const store = await createWorkspaceStore(await temporary("detached-deadline"));
+    const at = (minute: number) => `2026-07-26T00:0${String(minute)}:00.000Z`;
+    await store.operational.sessions.put({
+      sessionId: "session-deadline",
+      title: "Deadline",
+      status: "running",
+      provider: "controlled",
+      model: "controlled",
+      runtime: "pi",
+      createdAt: at(0),
+      updatedAt: at(0),
+      metadata: Object.freeze({}),
+    });
+    const { revisionId } = await publishWorkflowProgram(store, "project-deadline", "deadline");
+    const runId = "run-deadline";
+    await store.operational.workflows.putRun({
+      runId,
+      projectId: "project-deadline",
+      workflowName: "deadline",
+      workflowRevision: 1,
+      definitionRevisionId: revisionId,
+      sessionId: "session-deadline",
+      status: "running",
+      currentPhase: 0,
+      input: {},
+      createdAt: at(0),
+      updatedAt: at(0),
+    });
+    const { detachedRuns } = store.operational;
+    const wait = async (minute: number) =>
+      await detachedRuns.wait({
+        runId,
+        phaseIndex: 0,
+        value: null,
+        wait: { until: at(minute), signal: "reply", again: true },
+        at: at(0),
+      });
+    await wait(2);
+    await detachedRuns.signal({ runId, name: "reply", signalId: "1", value: "late", receivedAt: at(3) });
+    await detachedRuns.wakeDue(at(4));
+    await expect(detachedRuns.get(runId)).resolves.toMatchObject({ wake: { reason: "time" } });
+    // The late one is still there for the next wait.
+    await wait(6);
+    await detachedRuns.wakeDue(at(7));
+    await expect(detachedRuns.get(runId)).resolves.toMatchObject({ wake: { reason: "signal", at: at(3) } });
+    await detachedRuns.stop(runId, "It cannot start.");
+    await expect(detachedRuns.get(runId)).resolves.toMatchObject({
+      state: "stopped",
+      error: "It cannot start.",
+    });
+    await expect(detachedRuns.resume(runId, undefined, at(8))).resolves.toBe(true);
+    await expect(detachedRuns.get(runId)).resolves.toMatchObject({ state: "ready", updatedAt: at(8) });
+  });
+
   test("enforces workflow context pins and model-call identity at the database boundary", async () => {
     const store = await createWorkspaceStore(await temporary("context-model-integrity"));
     await store.operational.sessions.put({
@@ -1982,7 +2080,7 @@ describe("WorkspaceStore", () => {
     const inspection = new DatabaseSync(databasePath, { readOnly: true });
     expect(
       inspection.prepare("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1").get(),
-    ).toEqual({ version: 74 });
+    ).toEqual({ version: 75 });
     inspection.close();
   });
   test("aborts migration 33 when an older workspace contains a malformed workflow dependency digest", async () => {
@@ -2520,7 +2618,7 @@ describe("WorkspaceStore", () => {
            SET logical_execution_id = NULL
            WHERE run_id = ? AND phase_index = 0`)
         .run("workflow-run-unfinished"),
-    ).toThrow("status and logical execution identity do not match");
+    ).toThrow("lineage is immutable");
     expect(() =>
       retryDatabase
         .prepare(`UPDATE workflow_phase_runs
@@ -2612,7 +2710,7 @@ describe("WorkspaceStore", () => {
     store.close();
     const upgraded = new DatabaseSync(join(root, "database", "noesis.sqlite"), { readOnly: true });
     expect(upgraded.prepare("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
-      version: 74,
+      version: 75,
     });
     expect(upgraded.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(
@@ -2958,7 +3056,7 @@ describe("WorkspaceStore", () => {
     store.close();
     const upgraded = new DatabaseSync(join(root, "database", "noesis.sqlite"), { readOnly: true });
     expect(upgraded.prepare("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
-      version: 74,
+      version: 75,
     });
     expect(upgraded.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(
@@ -3109,7 +3207,7 @@ describe("WorkspaceStore", () => {
     store.close();
     const upgraded = new DatabaseSync(join(root, "database", "noesis.sqlite"));
     expect(upgraded.prepare("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
-      version: 74,
+      version: 75,
     });
     expect(upgraded.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     for (const table of [
@@ -3181,7 +3279,7 @@ describe("WorkspaceStore", () => {
     store.close();
     const upgraded = new DatabaseSync(join(root, "database", "noesis.sqlite"), { readOnly: true });
     expect(upgraded.prepare("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
-      version: 74,
+      version: 75,
     });
     expect(upgraded.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(
@@ -3350,7 +3448,7 @@ describe("WorkspaceStore", () => {
         ),
     ).toThrow(/action sequence is required/iu);
     database.close();
-    expect(versions.at(-1)).toBe(74);
+    expect(versions.at(-1)).toBe(75);
     expect(ownerTable).toBeDefined();
     expect(lineageTrigger).toMatchObject({
       name: "codemode_execution_lineage_immutable",

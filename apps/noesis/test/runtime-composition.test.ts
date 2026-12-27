@@ -444,6 +444,7 @@ describe("apps/noesis production control-plane composition", () => {
         closes += 1;
         await host.close();
       },
+      syncIntegrationServers: async () => undefined,
       trustWorkspace: async () => undefined,
       listMcpServers: async () => Object.freeze([]),
       inspectMcpServer: async () => undefined,

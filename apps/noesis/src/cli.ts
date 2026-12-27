@@ -21,6 +21,7 @@ import {
   type NoesisClientPort,
   type ServerSecretsReply,
   type ServerSecretsRequest,
+  parseIntegrationSetting,
   type UnattendedState,
 } from "@noesis/protocol";
 import {
@@ -58,6 +59,8 @@ import { serverSocketPath } from "./server.ts";
 import { createServerTokens } from "./server-tokens.ts";
 import { prepareNoesisBuiltInSkills } from "./noesis-skill.ts";
 import { readReflectionStatus } from "./reflection.ts";
+import { createSkillSettings } from "./skill-settings.ts";
+import { createIntegrations, type Integrations } from "./integrations.ts";
 import { createSecrets, isOverridden, SECRETS_FILE, SecretNameSchema, secretVariable } from "./secrets.ts";
 import { checkForUpdate, NOESIS_VERSION, updateNoesis } from "./update.ts";
 import { type CliInput, parseArgs } from "./cli-args.ts";
@@ -203,11 +206,14 @@ async function runConfig(input: CliInput): Promise<void> {
   throw new Error("Unknown config command. Use config show, config init, or config set.");
 }
 async function runSkills(input: CliInput): Promise<void> {
+  const settings = createSkillSettings(input.home);
   const library = createPiSkillLibrary({
     cwd: process.cwd(),
     agentDirectory: join(input.home, "agent"),
     workspaceTrusted: input.workspaceTrusted,
     builtInSkills: await prepareNoesisBuiltInSkills(input.home),
+    readDisabled: settings.readDisabled,
+    readExtraSkills: integrationsFor(input).skills,
   });
   const action = input.subcommand ?? "list";
   if (action === "list") {
@@ -242,7 +248,79 @@ async function runSkills(input: CliInput): Promise<void> {
     console.log(input.skillSource ? `Updated ${input.skillSource}.` : "Updated configured skill packages.");
     return;
   }
-  throw new Error("Unknown skills command. Use skills list, install, update, or remove.");
+  if (action === "enable" || action === "disable") {
+    const name = input.skillSource ?? "";
+    await settings.setEnabled(
+      await library.folders(),
+      name,
+      input.skillScope ?? "personal",
+      action === "enable",
+    );
+    console.log(`Turned ${name} ${action === "enable" ? "on" : "off"}.`);
+    return;
+  }
+  throw new Error("Unknown skills command. Use skills list, install, enable, disable, update, or remove.");
+}
+const integrationsFor = (input: CliInput): Integrations =>
+  createIntegrations({
+    home: input.home,
+    projectDirectory: process.cwd(),
+    projectTrusted: input.workspaceTrusted,
+    cwd: process.cwd(),
+  });
+/** A running server takes a change up before its next turn. */
+async function runIntegrations(input: CliInput): Promise<void> {
+  const integrations = integrationsFor(input);
+  const { target = "", key = "", value } = input.integration ?? {};
+  const action = input.subcommand ?? "list";
+  if (action === "list") {
+    const installed = (await integrations.contents()).map(
+      ({ configKey: _key, isReadable: _readable, ...integration }) => integration,
+    );
+    console.log(JSON.stringify({ installed, available: await integrations.available() }, null, 2));
+    return;
+  }
+  if (action === "install" || action === "update") {
+    const { name, skills, programs, servers, settings, problem } = await integrations.install(target, {
+      update: action === "update",
+    });
+    console.log(
+      [
+        `${action === "update" ? "Updated" : "Installed"} ${name}.`,
+        ...(skills.length === 0 ? [] : [`  Skills: ${skills.join(", ")}`]),
+        ...(programs.length === 0 ? [] : [`  Programs: ${programs.join(", ")}`]),
+        ...servers.map(
+          (server) =>
+            `  MCP server ${server.name}: ${server.runs}${server.replaced ? " (not used, because you configured one of the same name)" : ""}`,
+        ),
+        ...(settings.length === 0
+          ? []
+          : [`  Settings: ${settings.map((setting) => setting.key).join(", ")}`]),
+        ...(problem === null ? [] : [`  Problem: ${problem}`]),
+        ...(servers.length > 0 && action === "install"
+          ? ["Ask Noesis to sign in to it, or use /mcp in a session."]
+          : []),
+      ].join("\n"),
+    );
+    return;
+  }
+  if (action === "remove") {
+    await integrations.remove(target);
+    console.log(`Removed ${target}.`);
+    return;
+  }
+  const found = await integrations.find(target, input.skillScope === "workspace" ? "project" : "global");
+  if (action === "enable" || action === "disable") {
+    await integrations.configure(found, { enabled: action === "enable" });
+    console.log(`Turned ${target} ${action === "enable" ? "on" : "off"}.`);
+    return;
+  }
+  const type = found.settings.find((setting) => setting.key === key)?.type ?? "string";
+  const changed = await integrations.configure(found, {
+    settings: { [key]: value === undefined ? null : parseIntegrationSetting(type, value) },
+  });
+  const now = changed.settings.find((setting) => setting.key === key)?.value ?? null;
+  console.log(`${key} of ${target} is ${now === null ? "not set" : JSON.stringify(now)}.`);
 }
 const noConfigError = (): Error =>
   new Error(
@@ -796,6 +874,10 @@ async function main(): Promise<void> {
   }
   if (input.command === "skills") {
     await runSkills(input);
+    return;
+  }
+  if (input.command === "integrations") {
+    await runIntegrations(input);
     return;
   }
   if (input.command === "learning") {

@@ -1,5 +1,5 @@
 import { lstat, readdir, readFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import {
   FolderProgramManifestSchema,
   ProgramManifestSchema,
@@ -30,8 +30,15 @@ const decoder = new TextDecoder("utf8", { fatal: true });
 export type ProgramOwner =
   | Readonly<{ kind: "global" }>
   | Readonly<{ kind: "project"; project: ProjectRef }>
-  /** A skill or Capability folder. Its Programs are reachable only once that folder is loaded. */
-  | Readonly<{ kind: "folder"; folderId: string; skillName: string }>;
+  /** The folder of a skill, a Capability, or an integration. Its Programs are reachable only once it is loaded. */
+  | Readonly<{ kind: "folder"; folderId: string; skillName?: string; integration?: string }>;
+const folderInWords = ({
+  skillName,
+  integration,
+}: {
+  readonly skillName?: string;
+  readonly integration?: string;
+}): string => (integration === undefined ? `skill ${skillName ?? ""}` : `integration ${integration}`);
 export const GLOBAL_PROGRAM_OWNER = Object.freeze({ kind: "global" as const });
 export function projectProgramOwner(project: ProjectRef) {
   return Object.freeze({ kind: "project" as const, project });
@@ -520,7 +527,7 @@ export interface TurnProgramLibrary {
  * The Program library as one turn sees it: frozen when the turn starts, plus what this turn saved.
  * Later saves elsewhere cannot change which revision a name resolves to during the turn.
  */
-export type ProgramLookup = Readonly<{ scope?: ProgramScopeName; skill?: string }>;
+export type ProgramLookup = Readonly<{ scope?: ProgramScopeName; skill?: string; integration?: string }>;
 export function createTurnProgramLibrary(frozen: {
   readonly scripts: readonly StoredScriptProgram[];
   readonly workflows: readonly StoredWorkflowProgram[];
@@ -546,15 +553,16 @@ export function createTurnProgramLibrary(frozen: {
       ({ owner, manifest }) =>
         manifest.name === name &&
         owner.kind === "folder" &&
-        (lookup?.skill === undefined || owner.skillName === lookup.skill),
+        (lookup?.skill === undefined || owner.skillName === lookup.skill) &&
+        (lookup?.integration === undefined || owner.integration === lookup.integration),
     );
-    if (lookup?.skill !== undefined) return inFolders[0];
+    if (lookup?.skill !== undefined || lookup?.integration !== undefined) return inFolders[0];
     if (scope === "project" || scope === "global") return programs.get(`${scope}:${name}`);
     if (inFolders.length > 1)
       throw new Error(
-        `Program ${name} is in more than one loaded skill (${inFolders
-          .map(({ owner }) => (owner.kind === "folder" ? owner.skillName : ""))
-          .join(", ")}). Pass skill to choose one.`,
+        `Program ${name} is in more than one loaded folder (${inFolders
+          .map(({ owner }) => (owner.kind === "folder" ? folderInWords(owner) : ""))
+          .join(", ")}). Pass skill or integration to choose one.`,
       );
     if (inFolders[0]) return inFolders[0];
     return scope === "folder"
@@ -984,21 +992,21 @@ export async function compileCapabilityFolderPrograms(
   );
 }
 /**
- * Compiles the Programs of a standard skill's folder when the skill is loaded. The skill's files live
+ * Compiles the Programs of a skill's or an integration's folder when it is loaded. Those files live
  * outside the workspace, so their bytes are recorded here and this is the exact revision that runs.
  */
-export async function compileSkillFolderPrograms(
+export async function compileFolderPrograms(
   workspace: NoesisWorkspaceStore,
   input: {
-    readonly skillName: string;
-    readonly skillFilePath: string;
+    readonly owner: { readonly skillName: string } | { readonly integration: string };
+    readonly directory: string;
     readonly sessionId: string;
   },
 ): Promise<{
   readonly scripts: readonly StoredScriptProgram[];
   readonly workflows: readonly StoredWorkflowProgram[];
 }> {
-  const root = dirname(input.skillFilePath);
+  const root = input.directory;
   const programsRoot = join(root, "programs");
   const entries = await readdir(programsRoot, { withFileTypes: true }).catch(() => []);
   const files: { path: string; bytes: Uint8Array }[] = [];
@@ -1010,9 +1018,7 @@ export async function compileSkillFolderPrograms(
       if (!details?.isFile()) continue;
       // Refuse an oversized file before reading it. The compiler applies the exact Program limits.
       if (details.size > 1024 * 1024)
-        throw new Error(
-          `Skill ${input.skillName} Program file programs/${entry.name}/${fileName} is too large`,
-        );
+        throw new Error(`Program file ${root}/programs/${entry.name}/${fileName} is too large`);
       files.push({ path: `programs/${entry.name}/${fileName}`, bytes: await readFile(path) });
     }
   }
@@ -1020,7 +1026,7 @@ export async function compileSkillFolderPrograms(
   const owner = Object.freeze({
     kind: "folder" as const,
     folderId: `skill_${sha256(root).slice(0, 32)}`,
-    skillName: input.skillName,
+    ...input.owner,
   });
   const scripts: StoredScriptProgram[] = [];
   const workflows: StoredWorkflowProgram[] = [];
@@ -1033,7 +1039,7 @@ export async function compileSkillFolderPrograms(
             workingPath: `${workingRoot}/${program.name}/index.mjs`,
             bytes: encoder.encode(program.source),
             actor: Object.freeze({ actorId: "noesis-program-library", kind: "noesis" as const }),
-            reason: `Program ${program.name} from skill ${input.skillName}`,
+            reason: `Program ${program.name} from ${folderInWords(input.owner)}`,
           });
     const definitionRevision = await compileFolderProgram(
       workspace,

@@ -875,6 +875,13 @@ describe("MCP host", () => {
       await vi.waitFor(() => expect(manager.inspectServer("delayed")?.status).toBe("connected"), {
         timeout: 10_000,
       });
+      // The same server from another source has credentials of its own, so its connection is a new one.
+      const { servers } = await loadMcpConfig({ home, projectDirectory: root });
+      const sourcePath = join(root, "other.json");
+      await manager.reload({
+        servers: new Map([...servers].map(([name, server]) => [name, { ...server, sourcePath }])),
+      });
+      expect(manager.inspectServer("delayed")).toMatchObject({ status: "connected", sourcePath });
     } finally {
       await manager.close();
     }

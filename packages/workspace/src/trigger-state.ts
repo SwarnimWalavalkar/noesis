@@ -219,9 +219,12 @@ export function createTriggerStateStore(database: WorkspaceDatabase): Operationa
           .run(result, turnId ?? null, detail ?? null, finishedAt, intentId).changes,
       ) > 0,
     recordLaterResult: async ({ sessionId, trigger, turnId, result, detail, finishedAt }) => {
-      db.prepare(`UPDATE trigger_runs SET result = ?, turn_id = ?, detail = ?, finished_at = ?
-         WHERE run_id = (SELECT MAX(run_id) FROM trigger_runs WHERE session_id = ? AND trigger_name = ?)
-           AND result IS NOT NULL`).run(result, turnId, detail, finishedAt, sessionId, trigger);
+      // The run whose turn this is, else the last one.
+      db.prepare(`UPDATE trigger_runs SET result = ?1, turn_id = ?2, detail = ?3, finished_at = ?4
+         WHERE run_id = COALESCE(
+             (SELECT MAX(run_id) FROM trigger_runs WHERE session_id = ?5 AND turn_id = ?2),
+             (SELECT MAX(run_id) FROM trigger_runs WHERE session_id = ?5 AND trigger_name = ?6)
+           ) AND result IS NOT NULL`).run(result, turnId, detail, finishedAt, sessionId, trigger);
     },
     rename: async (from, to) =>
       database.transaction(() => {

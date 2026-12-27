@@ -1,6 +1,11 @@
 import { stripVTControlCharacters } from "node:util";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import type { FormElicitationResult, UnattendedState } from "@noesis/protocol";
+import type {
+  FormElicitationResult,
+  IntegrationChange,
+  IntegrationSummary,
+  UnattendedState,
+} from "@noesis/protocol";
 import type { JsonValue } from "@noesis/domain";
 import type { NoesisAgentRuntime } from "@noesis/agent-types";
 import { describe, expect, test, vi } from "vitest";
@@ -465,6 +470,182 @@ describe("TUI elicitation requests", () => {
     await expect(second).resolves.toEqual({ action: "approve", keepRule: true });
     await vi.waitFor(async () => expect(await requests.listRequests()).toHaveLength(0));
     terminal.send("\u0015");
+    terminal.type("/quit\n");
+    await running;
+  });
+
+  test("/integrations shows global and project ones in a frame, turns them on and off, installs, and removes", async () => {
+    const base = createInMemoryTestRuntime(
+      {
+        name: "integrations-scripted",
+        run: async () => await Promise.reject(new Error("No turn runs here")),
+        steer: async () => await Promise.reject(new Error("No turn runs here")),
+        async abort() {},
+      },
+      createClientRequestStore(),
+    );
+    const integration = (name: string, scope: "global" | "project"): IntegrationSummary => ({
+      name,
+      description: `Works with ${name}. `.repeat(12),
+      scope,
+      directory: `/${scope}/skills/${name}`,
+      skills: [name],
+      settings:
+        scope === "global"
+          ? [
+              {
+                key: "postChannels",
+                type: "string[]",
+                description: "Channels to post in.",
+                value: [],
+                isSet: false,
+              },
+              ...Array.from({ length: 12 }, (_, index) => ({
+                key: `loud${String(index + 1)}`,
+                type: "boolean" as const,
+                description: "Whether to say it aloud.",
+                value: true,
+                isSet: false,
+              })),
+            ]
+          : [],
+      enabled: true,
+      programs: ["watch"],
+      servers: [
+        { name, runs: `https://${name}.example/mcp`, status: "connected", tools: 12, lastError: null },
+      ],
+      problem: null,
+    });
+    let installed: readonly IntegrationSummary[] = [
+      integration("notion", "global"),
+      integration("deploys", "project"),
+    ];
+    const changes: IntegrationChange[] = [];
+    const terminal = createTestTerminal();
+    const running = startNoesisTui(
+      {
+        ...base,
+        listIntegrations: async () => ({
+          installed,
+          available: installed.some(({ name }) => name === "slack")
+            ? []
+            : [{ name: "slack", description: "Reads and writes in Slack." }],
+          project: { directory: "/work/a-project", trusted: true },
+        }),
+        changeIntegration: async (_sessionId, change) => {
+          changes.push(change);
+          if (change.type === "install")
+            installed = [
+              ...installed,
+              {
+                ...integration(change.name, "global"),
+                servers: [
+                  { name: "slack", runs: "https://x", status: "auth_required", tools: 0, lastError: null },
+                ],
+              },
+            ];
+          else if (change.type === "remove")
+            installed = installed.filter(({ directory }) => directory !== change.directory);
+          else
+            installed = installed.map((entry) =>
+              entry.directory === change.directory
+                ? {
+                    ...entry,
+                    enabled: change.enabled ?? entry.enabled,
+                    settings: entry.settings.map((setting) => {
+                      const value = change.settings?.[setting.key];
+                      return value === undefined
+                        ? setting
+                        : { ...setting, value: value ?? true, isSet: value !== null };
+                    }),
+                  }
+                : entry,
+            );
+          return { message: `Did ${change.type}.` };
+        },
+      },
+      {},
+      terminal,
+    );
+    /** Draws the panel anew in both widths, and gives it. Every row ends in the frame. */
+    const panel = async (text: string, rows = 40): Promise<string> => {
+      let drawn: readonly string[] = [];
+      for (const columns of [80, 120]) {
+        const seen = terminal.output.length;
+        terminal.resize(columns, rows);
+        await vi.waitFor(() => expect(terminal.output.slice(seen)).toContain(text));
+        drawn = stripVTControlCharacters(terminal.output.slice(seen))
+          .split(/\r?\n/u)
+          .filter((line) => /^[╭├│╰]/u.test(line));
+        for (const line of drawn) expect(visibleWidth(line)).toBe(columns);
+      }
+      return drawn.join("\n");
+    };
+    await vi.waitFor(() => expect(terminal.output).toContain("IDLE"));
+    terminal.type("/integrations");
+    terminal.send(ENTER);
+    await vi.waitFor(() => expect(terminal.output).toContain("Integrations"));
+    const first = await panel("2 on");
+    expect(first).toMatch(
+      /Global, in every project[^]*› ● notion +connected · 12 tools[^]*Project, only in \/work\/a-project[^]*● deploys[^]*not installed[^]*\+ slack/u,
+    );
+    terminal.type(" ");
+    expect(await panel("1 on · 1 off")).toMatch(/1 on · 1 off[^]*› ○ notion +off[^]*space turn on/u);
+    // One that somebody made is theirs to delete.
+    terminal.send("\u001b[B");
+    terminal.type("x");
+    await panel("Delete /project/skills/deploys");
+    terminal.type(" ");
+    await panel("0 on");
+    terminal.send("\u001b[B");
+    terminal.send(ENTER);
+    expect(await panel("Did install.")).toMatch(/› ! slack +needs you to sign in[^]*Sign in with \/mcp/u);
+    // Its settings are changed one line at a time.
+    terminal.type("s");
+    expect(await panel("Channels to post in.")).toContain("› postChannels: none (default)");
+    terminal.send(ENTER);
+    terminal.type("#eng, #ops");
+    await panel("separated by commas > #eng, #ops");
+    terminal.send(ENTER);
+    expect(await panel("Did configure.")).toContain("› postChannels: #eng, #ops");
+    // The selected one stays on a short screen, and one that was changed can follow the default again.
+    for (let index = 0; index < 12; index += 1) terminal.send("\u001b[B");
+    expect(await panel("loud12", 16)).toContain("› loud12: on (default)");
+    terminal.type(" ");
+    await panel("loud12: off", 16);
+    terminal.type("d");
+    await panel("loud12: on (default)", 16);
+    terminal.send("\u001b");
+    await panel("settings  postChannels: #eng, #ops");
+    // Removing asks first, and any key but y keeps it.
+    terminal.type("x");
+    await panel("Delete slack with its settings");
+    terminal.type("n");
+    terminal.type("x");
+    await panel("y remove");
+    expect(changes.at(-1)?.type).toBe("configure");
+    terminal.type("y");
+    await panel("Did remove.");
+    // One that somebody else removed meanwhile is not mistaken for the next one.
+    terminal.send("\u001b[A");
+    terminal.type("x");
+    await panel("y remove");
+    installed = installed.filter(({ scope }) => scope === "project");
+    await vi.waitFor(async () => expect(await panel("esc close")).not.toContain("notion"), {
+      timeout: 5_000,
+    });
+    terminal.type("y");
+    await panel("0 on");
+    expect(changes).toEqual([
+      { type: "configure", directory: "/global/skills/notion", enabled: false },
+      { type: "configure", directory: "/project/skills/deploys", enabled: false },
+      { type: "install", name: "slack" },
+      { type: "configure", directory: "/global/skills/slack", settings: { postChannels: ["#eng", "#ops"] } },
+      { type: "configure", directory: "/global/skills/slack", settings: { loud12: false } },
+      { type: "configure", directory: "/global/skills/slack", settings: { loud12: null } },
+      { type: "remove", directory: "/global/skills/slack" },
+    ]);
+    terminal.send("\u001b");
     terminal.type("/quit\n");
     await running;
   });

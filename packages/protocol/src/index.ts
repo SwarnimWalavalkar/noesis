@@ -2,6 +2,7 @@ export * from "./errors.ts";
 export * from "./events.ts";
 export * from "./form-validation.ts";
 export * from "./handshake.ts";
+export * from "./integrations.ts";
 export * from "./interaction.ts";
 export * from "./learning.ts";
 export * from "./library.ts";

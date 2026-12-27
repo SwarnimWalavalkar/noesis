@@ -31,6 +31,7 @@ import type {
   McpServerDetail,
   McpServerSummary,
 } from "./mcp.ts";
+import type { IntegrationChange, IntegrationList } from "./integrations.ts";
 import type { ModelRoute, ProviderAuthStatus } from "./models.ts";
 import type { ClientRequest, RequestAnswer, RequestAnswerResult, ReviewRuleProposal } from "./requests.ts";
 import type {
@@ -283,4 +284,10 @@ export interface NoesisClientPort {
     name: string,
   ) => Promise<McpServerDetail | undefined>;
   readonly mutateMcp: (sessionId: string, intent: McpMutationIntent) => Promise<McpMutationResult>;
+  /** The global integrations and those of the session's project. */
+  readonly listIntegrations: (sessionId: string) => Promise<IntegrationList>;
+  readonly changeIntegration: (
+    sessionId: string,
+    change: IntegrationChange,
+  ) => Promise<{ readonly message: string }>;
 }

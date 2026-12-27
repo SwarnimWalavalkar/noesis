@@ -389,6 +389,27 @@ test("a folder workflow runs, pauses, and resumes from its pin in a later turn w
   });
 });
 
+test("a Capability's Program that waits gives its run in place of the output that it declares", async () => {
+  const { within } = await fixture();
+  await within("project-a", async ({ turn }) => {
+    await turn(`return await tools.programs.save({ mode: "workflow", name: "patient", scope: "global", description: "Waits.",
+      inputSchema: ${JSON.stringify(objectSchema)}, outputSchema: { type: "number" }, phases: [{ name: "only", description: "Waits.",
+        source: 'return noesis.wait({ signal: "go", value: 1 });', inputSchema: ${JSON.stringify(objectSchema)}, outputSchema: { type: "number" }, requiredTools: [] }] });`);
+    const decision = createDecision("Patient");
+    const effects = [
+      ...decision.proposal.effects,
+      { kind: "program", mode: "workflow", name: "patient", scope: "global" },
+    ];
+    await turn(
+      `return await tools.capabilities.refine(${JSON.stringify({ ...decision, proposal: { ...decision.proposal, effects } })});`,
+    );
+    expect(
+      await turn(`const [found] = (await noesis.search("patient", 50)).filter(({ name }) => name.startsWith("capability_"));
+        return await tools[found.name]({});`),
+    ).toMatchObject({ value: { status: "waiting", runId: expect.any(String) } });
+  });
+});
+
 test("exporting a Capability writes a self-contained folder, with its pinned Program copied in", async () => {
   const { scratch, within } = await fixture();
   await within("project-a", async ({ turn, root }) => {

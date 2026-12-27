@@ -108,6 +108,19 @@ const requestAnswer = z.discriminatedUnion("kind", [
 
 const mcpScope = z.enum(["global", "project"]);
 const mcpServer = { scope: mcpScope, name: id };
+const integrationChange = z.discriminatedUnion("type", [
+  z.strictObject({ type: z.literal("install"), name: id }),
+  z.strictObject({
+    type: z.literal("configure"),
+    directory: id,
+    enabled: z.boolean().exactOptional(),
+    settings: z
+      .record(z.string(), z.union([z.string(), z.number(), z.boolean(), texts]).nullable())
+      .readonly()
+      .exactOptional(),
+  }),
+  z.strictObject({ type: z.literal("remove"), directory: id }),
+]);
 const mcpMutation = z.discriminatedUnion("type", [
   z.strictObject({ type: z.enum(["add-local", "edit-local"]), ...mcpServer, command: texts }),
   z.strictObject({
@@ -270,5 +283,7 @@ export function createServerRoutes(port: NoesisClientPort) {
     listMcpServers: request(port.listMcpServers, oneId),
     inspectMcpServer: request(port.inspectMcpServer, z.tuple([id, mcpScope, id])),
     mutateMcp: request(port.mutateMcp, z.tuple([id, mcpMutation])),
+    listIntegrations: request(port.listIntegrations, oneId),
+    changeIntegration: request(port.changeIntegration, z.tuple([id, integrationChange])),
   } satisfies Record<ClientPortRequest | ClientPortStream, ServerRoute>;
 }

@@ -22,9 +22,13 @@ function copyRuntimeAssets(): Plugin {
           resolve(outputRoot, "packages/workspace/migrations"),
           { recursive: true },
         ),
-        cp(resolve(repositoryRoot, "apps/noesis/skills"), resolve(outputRoot, "apps/noesis/skills"), {
-          recursive: true,
-        }),
+        ...["skills", "integrations"].map((directory) =>
+          cp(
+            resolve(repositoryRoot, "apps/noesis", directory),
+            resolve(outputRoot, "apps/noesis", directory),
+            { recursive: true },
+          ),
+        ),
       ]);
       const executable = resolve(outputRoot, "cli.js");
       await writeFile(

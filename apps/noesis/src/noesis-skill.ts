@@ -3,22 +3,26 @@ import { link, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { sha256 } from "@noesis/domain";
-import type { PiBuiltInSkill } from "@noesis/runtime-pi";
+import { type PiBuiltInSkill, readPiSkillFolders } from "@noesis/runtime-pi";
+
+const bundledDirectory = fileURLToPath(new URL("../skills", import.meta.url));
+const bundledFolders = readPiSkillFolders(bundledDirectory);
+/** The model decides from the description whether to load a skill, so the file that ships is its only source. */
+function builtIn(name: string): Pick<PiBuiltInSkill, "name" | "description" | "filePath"> {
+  const description = bundledFolders.find((folder) => folder.name === name)?.description;
+  if (description === undefined)
+    throw new Error(`The built-in skill ${name} is missing in ${bundledDirectory}`);
+  return { name, description, filePath: join(bundledDirectory, name, "SKILL.md") };
+}
 
 export const NOESIS_BUILT_IN_SKILL: PiBuiltInSkill = Object.freeze({
-  name: "noesis",
+  ...builtIn("noesis"),
   aliases: Object.freeze(["refine"]),
-  description:
-    "Inspect and change Noesis itself. Use for its configuration (models, reasoning, subagent routes, context budget, compaction), the current session (model, reasoning, title, context use, compaction history), provider sign-in, MCP servers, built-in skills, and deliberate refinement of lasting Capabilities, learned behavior, feedback, scope, activation, or restoration.",
-  filePath: fileURLToPath(new URL("../skills/noesis/SKILL.md", import.meta.url)),
   disableModelInvocation: false,
 });
 
 export const EXECUTE_BUILT_IN_SKILL: PiBuiltInSkill = Object.freeze({
-  name: "execute",
-  description:
-    "Compose multi-call work through Noesis Code Mode and its injected SDK. Use for tool discovery, session analysis, subagents, MCP access, or authoring and running Programs.",
-  filePath: fileURLToPath(new URL("../skills/execute/SKILL.md", import.meta.url)),
+  ...builtIn("execute"),
   disableModelInvocation: false,
 });
 

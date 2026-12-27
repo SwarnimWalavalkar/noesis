@@ -19,6 +19,7 @@ import {
   projectMcpConfigPath,
   readMcpConfig,
   mcpCredentialPath,
+  mcpOAuthCredentialKey,
   normalizeMcpLocalServerConfig,
   parseMcpSamplingResult,
   removeMcpServer,
@@ -87,13 +88,20 @@ export interface ApplicationMcpIntegration extends McpServerManagement {
   readonly close: () => Promise<void>;
   /** Connects the project's own servers. Changes nothing when their configuration cannot be read. */
   readonly trustWorkspace: () => Promise<void>;
+  /** Takes up the servers that integrations brought or took away since they were last read. */
+  readonly syncIntegrationServers: () => Promise<void>;
   readonly listMcpServers: () => Promise<readonly McpServerSummary[]>;
   readonly setSamplingAuthorizer: (authorizer: ApplicationMcpSamplingAuthorizer) => void;
   readonly setLifecycleAuthorizer: (authorizer: ApplicationMcpLifecycleAuthorizer) => void;
 }
 /** The MCP servers of one runtime. A global server is one connection, whichever projects use it. */
 export interface ApplicationMcp {
-  readonly openProject: (directory: string, trusted: boolean) => ApplicationMcpIntegration;
+  /** `integrationServers` gives those of the project's own integrations, and none while it is not trusted. */
+  readonly openProject: (
+    directory: string,
+    trusted: boolean,
+    integrationServers?: ReadIntegrationServers,
+  ) => ApplicationMcpIntegration;
   /** Closes the global servers. */
   readonly close: () => Promise<void>;
 }
@@ -324,12 +332,28 @@ function validatedRemoteUrl(value: string): string {
     throw new Error("MCP remote server URL must use http:// or https://");
   return url.href;
 }
+/** The servers that the integrations of one scope bring. */
+type ReadIntegrationServers = () => Promise<readonly ScopedMcpServer[]>;
 interface McpScopeInput {
   readonly home: string;
   /** Where its stdio servers run, and the root they see outside a session's call. */
   readonly directory: string;
   readonly sampling: PiMcpSamplingPort;
   readonly requests: ClientRequestStore;
+  readonly integrationServers?: ReadIntegrationServers;
+}
+/** Forgets what is kept to sign in to a server: its secrets and, unless `keepOAuth`, its OAuth credentials. */
+export async function forgetServerCredentials(
+  home: string,
+  projectDirectory: string,
+  server: ScopedMcpServer,
+  keepOAuth: boolean,
+): Promise<void> {
+  await createSecureMcpSecretCredentialStore(mcpSecretCredentialPath(home)).delete(secretKey(server));
+  if (keepOAuth) return;
+  await createSecureMcpOAuthCredentialStore(mcpCredentialPath(home)).delete(
+    mcpOAuthCredentialKey(server, projectDirectory),
+  );
 }
 /** The configuration, credentials and connections of the servers in one scope. */
 function createScopeServers(
@@ -345,15 +369,23 @@ function createScopeServers(
   const signInPages = new Map<string, (url: string) => void>();
   const loadConfig = async (): Promise<McpHostConfig> => {
     const { servers } = await readMcpConfig(configPath);
+    const brought = (await input.integrationServers?.()) ?? [];
     return Object.freeze({
-      servers: new Map(
-        Object.entries(servers).map(([name, config]) => [
-          name,
-          Object.freeze({ name, scope, sourcePath: configPath, config }),
-        ]),
-      ),
+      servers: new Map([
+        ...brought.map((server) => [server.name, server] as const),
+        // What the user configured replaces a server of the same name that an integration brings.
+        ...Object.entries(servers).map(
+          ([name, config]) => [name, Object.freeze({ name, scope, sourcePath: configPath, config })] as const,
+        ),
+      ]),
     });
   };
+  const integrationServers = ({ servers }: McpHostConfig): string =>
+    canonicalJson(
+      Array.from(servers.values())
+        .filter(({ sourcePath }) => sourcePath !== configPath)
+        .map(({ name, sourcePath, config }) => ({ name, sourcePath, config })),
+    );
   /** Servers a project wants but that are not admitted yet stay out of the host. */
   const admittedConfig = (config: McpHostConfig): McpHostConfig =>
     admitted ? config : Object.freeze({ servers: new Map() });
@@ -548,6 +580,10 @@ function createScopeServers(
       throw cause;
     });
     await started;
+  };
+  const syncIntegrationServers = async (): Promise<void> => {
+    await start();
+    if (integrationServers(await loadConfig()) !== integrationServers(installed)) await reload();
   };
   const list = async (shadowed: (name: string) => boolean): Promise<readonly McpServerSummary[]> => {
     await start();
@@ -755,6 +791,15 @@ function createScopeServers(
         message: `${intent.type === "logout" ? "Logged out of" : "Reconnected"} ${intent.name}.`,
       };
     }
+    const existing = installed.servers.get(intent.name);
+    if (
+      (intent.type === "remove" || intent.type === "set-enabled") &&
+      existing &&
+      existing.sourcePath !== configPath
+    )
+      throw new Error(
+        `The MCP server ${intent.name} comes from ${existing.sourcePath}. Turn off or remove that integration instead, in /integrations or with integrations.configure or integrations.remove, or configure a server named ${intent.name} to use instead.`,
+      );
     if (intent.type === "remove") {
       await authorizeLifecycle({
         operation: "config-remove",
@@ -960,6 +1005,7 @@ function createScopeServers(
     /** Whether a connected server of this scope hides a global one with the same name. */
     serves: (name: string): boolean => admitted && installed.servers.has(name),
     reload,
+    syncIntegrationServers,
     list,
     inspect,
     mutate,
@@ -1028,7 +1074,11 @@ function createProjectMcp(
   input: McpScopeInput,
   trusted: boolean,
 ): ApplicationMcpIntegration {
-  const project = createScopeServers({ ...input, scope: "project", admitted: trusted });
+  const project = createScopeServers({
+    ...input,
+    scope: "project",
+    admitted: trusted,
+  });
   /** A name this project gives to a server of its own cannot be used for the global one here. */
   const usable = (scope: McpConfigScope, name: string): ScopeServers => {
     if (scope === "project") return project;
@@ -1043,6 +1093,9 @@ function createProjectMcp(
     },
     close: project.close,
     trustWorkspace: project.admit,
+    syncIntegrationServers: async () => {
+      await Promise.all([global.syncIntegrationServers(), project.syncIntegrationServers()]);
+    },
     listMcpServers: async () =>
       Object.freeze([...(await global.list(project.serves)), ...(await project.list(() => false))]),
     inspectMcpServer: async (scope, name) =>
@@ -1076,10 +1129,15 @@ function createProjectMcp(
   });
 }
 export function createApplicationMcp(input: McpScopeInput): ApplicationMcp {
+  const { integrationServers: _global, ...shared } = input;
   const global = createScopeServers({ ...input, scope: "global", admitted: true });
   return Object.freeze({
-    openProject: (directory: string, trusted: boolean) =>
-      createProjectMcp(global, { ...input, directory }, trusted),
+    openProject: (directory: string, trusted: boolean, integrationServers?: ReadIntegrationServers) =>
+      createProjectMcp(
+        global,
+        { ...shared, directory, ...(integrationServers && { integrationServers }) },
+        trusted,
+      ),
     close: global.close,
   });
 }

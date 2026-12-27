@@ -185,6 +185,10 @@ export const NOESIS_SLASH_COMMANDS = [
     description: "Manage MCP servers and inspect their capabilities",
   },
   {
+    name: "integrations",
+    description: "See your integrations, and turn them on or off",
+  },
+  {
     name: "fork",
     description: "Fork the current session",
   },

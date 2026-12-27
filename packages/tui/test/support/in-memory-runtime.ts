@@ -726,6 +726,14 @@ export function createInMemoryTestRuntime(
       throw new Error("There is no Capability to manage.");
     },
     waitForLearningActivity: async () => undefined,
+    listIntegrations: async () => ({
+      installed: [],
+      available: [],
+      project: { directory: "/project", trusted: true },
+    }),
+    changeIntegration: async () => {
+      throw new Error("There is no integration to change.");
+    },
     listMcpServers: async () => Object.freeze([]),
     inspectMcpServer: async () => undefined,
     mutateMcp: async () => {

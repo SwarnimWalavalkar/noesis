@@ -52,6 +52,25 @@ export type ServerConfig = Readonly<z.infer<typeof ServerConfigSchema>>;
 /** `listen` is the `HOST:PORT` on which every server of this home takes webhooks, and nothing else. */
 export const WebhooksConfigSchema = z.strictObject({ listen: z.string().min(1).optional() });
 export type WebhooksConfig = Readonly<z.infer<typeof WebhooksConfigSchema>>;
+/** By the path of a skill's folder. */
+export const SkillsConfigSchema = z.record(z.string().min(1), z.strictObject({ enabled: z.boolean() }));
+export type SkillsConfig = Readonly<z.infer<typeof SkillsConfigSchema>>;
+export const IntegrationSettingValueSchema = z.union([
+  z.string(),
+  z.number(),
+  z.boolean(),
+  z.array(z.string()),
+]);
+export type IntegrationSettingValue = Readonly<z.infer<typeof IntegrationSettingValueSchema>>;
+/** By the name of a global integration, or the path of the folder of a project's own. */
+export const IntegrationsConfigSchema = z.record(
+  z.string().min(1),
+  z.strictObject({
+    enabled: z.boolean().optional(),
+    settings: z.record(z.string().min(1), IntegrationSettingValueSchema).optional(),
+  }),
+);
+export type IntegrationsConfig = Readonly<z.infer<typeof IntegrationsConfigSchema>>;
 export const NoesisConfigSchema = z.strictObject({
   schemaVersion: z.literal(NOESIS_CONFIG_SCHEMA_VERSION),
   agent: AgentConfigSchema,
@@ -64,6 +83,8 @@ export const NoesisConfigSchema = z.strictObject({
   unattended: UnattendedConfigSchema.optional(),
   server: ServerConfigSchema.optional(),
   webhooks: WebhooksConfigSchema.optional(),
+  skills: SkillsConfigSchema.optional(),
+  integrations: IntegrationsConfigSchema.optional(),
 });
 /** Earlier builds accepted these sections but never applied them. Files containing them still load. */
 const StoredNoesisConfigSchema = NoesisConfigSchema.extend({
@@ -121,6 +142,18 @@ export const NoesisConfigPatchSchema = z.strictObject({
   unattended: z.strictObject({ maxConcurrent: MaxConcurrentSchema.nullable().optional() }).optional(),
   server: z.strictObject({ listen: z.string().min(1).nullable().optional() }).optional(),
   webhooks: z.strictObject({ listen: z.string().min(1).nullable().optional() }).optional(),
+  skills: z.record(z.string().min(1), z.strictObject({ enabled: z.boolean() }).nullable()).optional(),
+  integrations: z
+    .record(
+      z.string().min(1),
+      z
+        .strictObject({
+          enabled: z.boolean().nullable().optional(),
+          settings: z.record(z.string().min(1), IntegrationSettingValueSchema.nullable()).optional(),
+        })
+        .nullable(),
+    )
+    .optional(),
 });
 export type NoesisConfigPatch = Readonly<z.infer<typeof NoesisConfigPatchSchema>>;
 export type NoesisConfig = Readonly<z.infer<typeof NoesisConfigSchema>>;
@@ -566,7 +599,7 @@ export async function updateNoesisConfig(home: string, patch: unknown): Promise<
   )
     throw new NoesisConfigError(
       path,
-      "config update requires at least one agent, agents, context, titles, reflection, review, unattended, server, or webhooks field",
+      "config update requires at least one agent, agents, context, titles, reflection, review, unattended, server, webhooks, skills, or integrations field",
     );
   return await withConfigWriter(home, async () => {
     const loaded = await readNoesisConfig(home);
@@ -609,6 +642,28 @@ export async function updateNoesisConfig(home: string, patch: unknown): Promise<
     });
     const server = nonEmpty({ listen: patched(current.server?.listen, changes.server?.listen) });
     const webhooks = nonEmpty({ listen: patched(current.webhooks?.listen, changes.webhooks?.listen) });
+    const skills = Object.fromEntries(
+      Object.entries({ ...current.skills, ...changes.skills }).flatMap(([path, setting]) =>
+        setting ? [[path, setting] as const] : [],
+      ),
+    );
+    const integrations = Object.fromEntries(
+      Object.entries({ ...current.integrations, ...changes.integrations }).flatMap(([key, changed]) => {
+        if (changed === null) return [];
+        const before = current.integrations?.[key];
+        const settings = Object.fromEntries(
+          Object.entries({ ...before?.settings, ...changed.settings }).flatMap(([name, value]) =>
+            value === null ? [] : [[name, value] as const],
+          ),
+        );
+        const enabled = patched(before?.enabled, changed.enabled);
+        const entry = {
+          ...(enabled !== undefined && { enabled }),
+          ...(Object.keys(settings).length > 0 && { settings }),
+        };
+        return Object.keys(entry).length > 0 ? [[key, entry] as const] : [];
+      }),
+    );
     // JSON rendering drops fields left undefined by the patch.
     const decoded = decodeConfig(
       path,
@@ -628,6 +683,8 @@ export async function updateNoesisConfig(home: string, patch: unknown): Promise<
         .addOptional(unattended ? { unattended } : undefined)
         .addOptional(server ? { server } : undefined)
         .addOptional(webhooks ? { webhooks } : undefined)
+        .addOptional(Object.keys(skills).length > 0 ? { skills } : undefined)
+        .addOptional(Object.keys(integrations).length > 0 ? { integrations } : undefined)
         .finish(),
     );
     if (!decoded.ok) throw decoded.error;

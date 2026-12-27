@@ -555,6 +555,8 @@ export async function connectToServer(address: ServerAddress): Promise<NoesisCon
     listMcpServers: request("listMcpServers"),
     inspectMcpServer: request("inspectMcpServer"),
     mutateMcp: request("mutateMcp"),
+    listIntegrations: request("listIntegrations"),
+    changeIntegration: request("changeIntegration"),
   };
   return Object.freeze({
     port: Object.freeze(port),

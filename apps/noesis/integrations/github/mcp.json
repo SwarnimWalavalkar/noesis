@@ -1,0 +1,11 @@
+{
+  "servers": {
+    "github": {
+      "type": "remote",
+      "url": "https://api.githubcopilot.com/mcp/",
+      "description": "GitHub's own MCP server",
+      "headers": { "Authorization": "GITHUB_AUTHORIZATION" },
+      "oauth": false
+    }
+  }
+}

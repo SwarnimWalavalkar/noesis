@@ -513,6 +513,13 @@ function refreshOnceFetch(): FetchLike {
     return (await answer).clone();
   };
 }
+/** Where the OAuth credentials of a server are kept. */
+export const mcpOAuthCredentialKey = (
+  server: Pick<ScopedMcpServer, "scope" | "name">,
+  projectDirectory: string,
+): string =>
+  server.scope === "global" ? `global:${server.name}` : `project:${sha256(projectDirectory)}:${server.name}`;
+
 export function createMcpHostManager(input: CreateMcpHostManagerInput): McpHostManager {
   let activeConfig = input.config;
   let closing = false;
@@ -526,9 +533,7 @@ export function createMcpHostManager(input: CreateMcpHostManagerInput): McpHostM
   const latestAuthenticationByServer = new Map<string, ActiveAuthentication>();
   const oauthFetch = refreshOnceFetch();
   const credentialKey = (server: ScopedMcpServer): string =>
-    server.scope === "global"
-      ? `global:${server.name}`
-      : `project:${sha256(input.projectDirectory)}:${server.name}`;
+    mcpOAuthCredentialKey(server, input.projectDirectory);
   const authIdentityDigest = (config: McpRemoteServerConfig): string =>
     sha256(
       canonicalJson({
@@ -1350,6 +1355,8 @@ export function createMcpHostManager(input: CreateMcpHostManagerInput): McpHostM
         const current = connections.get(name);
         if (
           current?.status === "connected" &&
+          // Another source has its own credentials.
+          current.server.sourcePath === server.sourcePath &&
           canonicalJson(current.server.config) === canonicalJson(server.config)
         )
           return;

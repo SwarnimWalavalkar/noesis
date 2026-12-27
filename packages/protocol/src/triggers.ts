@@ -48,6 +48,10 @@ export interface TriggerSummary {
     readonly secret: string;
     readonly secretIsSet: boolean;
   };
+  /** The Program that runs in place of the model, which gets only what that has to say. */
+  readonly program?: string;
+  /** The run of a Program that its deliveries go to. They start no turn. */
+  readonly signals?: string;
   /** The name of the session it keeps. Without one every run has a session of its own. */
   readonly session?: string;
   /** The session its runs go to, which it did not start. Without a title that session is gone. */
