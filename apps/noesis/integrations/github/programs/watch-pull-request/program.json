@@ -1,0 +1,63 @@
+{
+  "name": "watch-pull-request",
+  "mode": "workflow",
+  "description": "Watches a GitHub pull request without a model, for as long as it takes, and ends when a check fails, somebody else comments or reviews, or it closes. Needs the gh command, signed in. Run it detached.",
+  "inputSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["pull"],
+    "properties": {
+      "pull": {
+        "type": "string",
+        "description": "owner/name#12, or the URL of the pull request"
+      },
+      "everyMinutes": {
+        "type": "number",
+        "minimum": 1,
+        "description": "How long to wait between two looks. 5 when left out."
+      },
+      "tellWhenPassed": {
+        "type": "boolean",
+        "description": "Also end when every check of a commit has passed."
+      },
+      "seen": {
+        "type": "object",
+        "description": "What an earlier run saw. Comes from goOnWith of its output."
+      }
+    }
+  },
+  "outputSchema": {},
+  "phases": [
+    {
+      "name": "watch",
+      "description": "Looks once, then waits or ends with what is new.",
+      "source": "const { execFile } = await import(\"node:child_process\");\nconst { promisify } = await import(\"node:util\");\nconst github = async (path) => {\n  const { stdout } = await promisify(execFile)(\"gh\", [\"api\", path], { maxBuffer: 32e6, timeout: 60_000 });\n  return JSON.parse(stdout);\n};\nconst [, repository, number] =\n  /^(?:https:\\/\\/github\\.com\\/)?([\\w.-]+\\/[\\w.-]+)(?:#|\\/pull\\/)(\\d+)/.exec(input.pull) ?? [];\nif (!number) throw new Error(\"pull must look like owner/name#12 or be the URL of a pull request\");\n\nconst again = (seen) =>\n  noesis.wait({\n    until: Date.now() + (input.everyMinutes ?? 5) * 60_000,\n    again: true,\n    value: { ...input, seen },\n  });\nconst seen = { since: new Date().toISOString(), failed: [], passed: null, errors: 0, ...input.seen };\n\nlet look;\ntry {\n  const root = `repos/${repository}`;\n  const pull = await github(`${root}/pulls/${number}`);\n  const [me, { check_runs: runs }, { statuses }, comments, inline, reviews] = await Promise.all([\n    github(\"user\"),\n    github(`${root}/commits/${pull.head.sha}/check-runs?per_page=100`),\n    github(`${root}/commits/${pull.head.sha}/status?per_page=100`),\n    github(`${root}/issues/${number}/comments?per_page=100&since=${seen.since}`),\n    github(`${root}/pulls/${number}/comments?per_page=100&since=${seen.since}`),\n    github(`${root}/pulls/${number}/reviews?per_page=100`),\n  ]);\n  look = { me, pull, runs, statuses, said: [...comments, ...inline, ...reviews] };\n} catch (error) {\n  // GitHub or the network may be away for a while. An hour or so of that is worth a word.\n  if (seen.errors >= 11) throw error;\n  return again({ ...seen, errors: seen.errors + 1 });\n}\n\nconst { me, pull, runs, statuses } = look;\nconst checks = [\n  ...runs.map((run) => ({\n    name: run.name,\n    url: run.html_url,\n    state: run.status !== \"completed\" ? \"pending\" : run.conclusion,\n  })),\n  ...statuses.map((status) => ({ name: status.context, url: status.target_url, state: status.state })),\n];\nconst bad = [\"failure\", \"error\", \"timed_out\", \"startup_failure\", \"action_required\"];\nconst failed = checks.filter((check) => bad.includes(check.state));\nconst key = (check) => `${pull.head.sha} ${check.name}`;\nconst newlyFailed = failed.filter((check) => !seen.failed.includes(key(check)));\nconst passed =\n  checks.length > 0 && failed.length === 0 && checks.every((check) => check.state !== \"pending\");\nconst at = (entry) => entry.submitted_at ?? entry.created_at ?? \"\";\nconst said = look.said\n  .filter((entry) => at(entry) > seen.since && entry.user?.login !== me.login)\n  .filter((entry) => entry.body || (entry.state && entry.state !== \"COMMENTED\"))\n  .sort((left, right) => (at(left) < at(right) ? -1 : 1));\n\nconst next = {\n  since: [seen.since, ...look.said.map(at)].sort().at(-1),\n  failed: failed.map(key),\n  passed: passed ? pull.head.sha : seen.passed,\n  errors: 0,\n};\nconst news = {\n  ...(newlyFailed.length > 0 && { failedChecks: newlyFailed }),\n  ...(input.tellWhenPassed && passed && seen.passed !== pull.head.sha && { checksPassed: true }),\n  ...(said.length > 0 && {\n    comments: said.map((entry) => ({\n      by: entry.user?.login ?? null,\n      text: (entry.body ?? \"\").slice(0, 2000),\n      ...(entry.state && { review: entry.state }),\n      ...(entry.path && { file: entry.path }),\n      url: entry.html_url,\n    })),\n  }),\n  ...(pull.state === \"closed\" && { closed: pull.merged ? \"merged\" : \"not merged\" }),\n};\nif (Object.keys(news).length === 0) return again(next);\nreturn {\n  pull: pull.html_url,\n  title: pull.title,\n  ...news,\n  // Running this Program with it goes on from here. A closed pull request has nothing more to say.\n  goOnWith: pull.state === \"closed\" ? null : { ...input, seen: next },\n};\n",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["pull"],
+        "properties": {
+          "pull": {
+            "type": "string",
+            "description": "owner/name#12, or the URL of the pull request"
+          },
+          "everyMinutes": {
+            "type": "number",
+            "minimum": 1,
+            "description": "How long to wait between two looks. 5 when left out."
+          },
+          "tellWhenPassed": {
+            "type": "boolean",
+            "description": "Also end when every check of a commit has passed."
+          },
+          "seen": {
+            "type": "object",
+            "description": "What an earlier run saw. Comes from goOnWith of its output."
+          }
+        }
+      },
+      "outputSchema": {},
+      "requiredTools": []
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "servers": {
+    "slack": {
+      "type": "remote",
+      "url": "https://mcp.slack.com/mcp",
+      "description": "Slack's own MCP server",
+      "headers": { "Authorization": "SLACK_AUTHORIZATION" },
+      "oauth": false
+    }
+  }
+}

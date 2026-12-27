@@ -485,6 +485,44 @@ export type WorkflowPhaseRunRecord =
       readonly logicalExecutionId: string;
     });
 
+/** What ended the wait of a workflow run. */
+export type RunWake =
+  | { readonly reason: "time" }
+  | { readonly reason: "signal"; readonly name: string; readonly value: JsonValue; readonly at: string };
+/** What a phase waits for. Whichever comes first ends the wait. It has at least one of the two. */
+export interface RunWait {
+  readonly until?: string;
+  readonly signal?: string;
+  /** The phase that waited runs another round, instead of the next one. */
+  readonly again: boolean;
+}
+/** A workflow run that goes on without a turn. */
+export interface DetachedRunRecord {
+  readonly runId: string;
+  readonly sessionId: string;
+  readonly turnId?: string;
+  readonly projectId: string;
+  readonly program: string;
+  /** `stopped`: a phase failed, and only `programs.resume` goes on. `told`: its session has the end. */
+  readonly state: "ready" | "waiting" | "stopped" | "told";
+  readonly status: WorkflowRunRecord["status"];
+  readonly until?: string;
+  readonly signal?: string;
+  readonly again: boolean;
+  readonly wake?: RunWake;
+  /** The phase that is told what ended the wait. */
+  readonly wakePhase?: number;
+  /** What to do with the output. Without it the session goes on with it, and empty only shows it. */
+  readonly prompt?: string;
+  /** Another input for the phase that failed. */
+  readonly correction?: JsonValue;
+  /** How often the process ended during the phase that runs now. */
+  readonly cuts: number;
+  readonly error?: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
 export interface OutcomeRecord {
   readonly outcomeId: string;
   readonly sessionId: string;
@@ -1091,6 +1129,40 @@ export interface OperationalRepositories {
       readonly runs: number;
       readonly phases: number;
     }>;
+  };
+  /** What makes a workflow run go on without a turn. The run itself is in `workflows`. */
+  readonly detachedRuns: {
+    readonly get: (runId: string) => Promise<DetachedRunRecord | undefined>;
+    /** Lets a run go on by itself from now on. */
+    readonly detach: (runId: string, prompt?: string) => Promise<void>;
+    /** Lets a stopped run go on. False when it was not stopped. */
+    readonly resume: (runId: string, correction?: JsonValue) => Promise<boolean>;
+    readonly setState: (
+      runId: string,
+      state: Exclude<DetachedRunRecord["state"], "waiting">,
+    ) => Promise<void>;
+    readonly phaseStarted: (runId: string) => Promise<void>;
+    readonly phaseCompleted: (runId: string) => Promise<void>;
+    /** Completes the running phase, and lets the run wait. It becomes detached if it was not. */
+    readonly wait: (request: {
+      readonly runId: string;
+      readonly phaseIndex: number;
+      readonly value: JsonValue;
+      readonly wait: RunWait;
+      readonly at: string;
+    }) => Promise<void>;
+    /** Makes the runs ready whose time or signal came. */
+    readonly wakeDue: (now: string) => Promise<void>;
+    /** The runs whose end their session does not have yet, the one that waited longest first. */
+    readonly listOpen: () => Promise<readonly DetachedRunRecord[]>;
+    /** Keeps a signal until a phase waits for it. */
+    readonly signal: (signal: {
+      readonly runId: string;
+      readonly name: string;
+      readonly signalId: string;
+      readonly value: JsonValue;
+      readonly receivedAt: string;
+    }) => Promise<"accepted" | "repeated" | "over" | "full" | "unknown">;
   };
   readonly outcomes: {
     readonly get: (outcomeId: string) => Promise<OutcomeRecord | undefined>;

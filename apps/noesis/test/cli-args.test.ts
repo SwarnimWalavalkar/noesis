@@ -30,7 +30,7 @@ describe("CLI argument grammar", () => {
     },
     {
       args: ["inspect", "--trust-workspace"],
-      message: "--trust-workspace is valid only for the tui, run, or skills command",
+      message: "--trust-workspace is valid only for the tui, run, skills, or integrations command",
     },
     {
       args: ["--continue", "--resume"],

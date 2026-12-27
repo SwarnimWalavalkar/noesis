@@ -1,0 +1,11 @@
+{
+  "name": "github",
+  "description": "Repositories, issues, pull requests, reviews, and Actions. Can also watch a pull request for as long as it takes.",
+  "settings": {
+    "repositories": {
+      "type": "string[]",
+      "description": "The repositories the user means when they name none, each as owner/name.",
+      "default": []
+    }
+  }
+}

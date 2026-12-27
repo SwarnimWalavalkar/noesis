@@ -94,6 +94,17 @@ export interface ServerState {
   }[];
   /** Tasks of subagents that have not ended. A server that is older does not say. */
   readonly agentTasks?: number;
+  /** Programs that go on by themselves and are not over. A server that is older does not say. */
+  readonly programs?: readonly {
+    readonly runId: string;
+    readonly program: string;
+    readonly sessionId: string;
+    /** `stopped`: a phase failed, and it goes on only when somebody resumes it. */
+    readonly state: "running" | "ready" | "waiting" | "stopped";
+    readonly until?: string;
+    readonly signal?: string;
+    readonly since: string;
+  }[];
   /** Runs of triggers that wait for their turn. */
   readonly queued: number;
   /** How many such runs may work at the same time. A server that is older does not say. */

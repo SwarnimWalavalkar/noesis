@@ -30,6 +30,7 @@ const COMMANDS: readonly CommandDefinition[] = [
     "context",
     "capabilities",
     "mcp",
+    "integrations",
     "skills",
     "programs",
     "runs",

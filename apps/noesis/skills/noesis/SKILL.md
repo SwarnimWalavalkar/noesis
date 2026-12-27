@@ -1,6 +1,6 @@
 ---
 name: noesis
-description: Inspect and change Noesis itself. Use for its configuration (models, reasoning, subagent routes, context budget, compaction), the current session (model, reasoning, title, context use, compaction history), provider sign-in, MCP servers, built-in skills, triggers (anything to do on a schedule, every day, once at a later time such as a reminder, going on with this conversation after a time or when an event arrives, while the user is away, or when a webhook from GitHub, Slack, or another service arrives), looking back over what happened since the last run or since a time, such as for a journal or a weekly review, reflection passes over past turns, and deliberate refinement of lasting Capabilities, learned behavior, feedback, scope, activation, or restoration.
+description: Inspect and change Noesis itself. Use for its configuration (models, reasoning, subagent routes, context budget, compaction), the current session (model, reasoning, title, context use, compaction history), provider sign-in, MCP servers, integrations such as GitHub, Slack, Notion, or Readwise, triggers (anything to do on a schedule, every day, once at a later time such as a reminder, going on with this conversation after a time or when an event arrives, while the user is away, or when a webhook from GitHub, Slack, or another service arrives), looking back over what happened since the last run or since a time, such as for a journal or a weekly review, reflection passes over past turns, and deliberate refinement of lasting Capabilities, learned behavior, feedback, scope, activation, or restoration.
 ---
 
 # Working on Noesis itself
@@ -137,6 +137,27 @@ Write the prompt for someone who knows nothing about this conversation, because 
 
 A run has your usual permissions and the same review of its actions. An action that needs approval gives the user a notice at once, and `flagged` says whether the run waits for them. A due time is skipped when the last run still goes, also with `missed: run-once`. A trigger that cannot start, for example because its project is gone, gives one notice. At most `unattended.maxConcurrent` runs work at the same time, 10 unless it was changed, and the others wait for a place. Triggers run only while the server does.
 
+### Run a Program instead of the model
+
+When code can decide whether there is anything to say, let a trigger run a saved global or project Program first. This works for `cron`, `once`, and `webhook`:
+
+```markdown
+---
+source: cron
+schedule: "*/10 * * * *"
+program: check-queue
+input: { "limit": 100 }
+---
+
+The queue is longer than it should be. Say why, from the logs in /var/log/queue.
+```
+
+- `program` names a workflow-mode Program, and `input` is its input as JSON on one line. A webhook adds its event as `event` to it.
+- An output of `null` ends the run without a word and without a model. Any other output starts a turn with the prompt and the output as data. Without a prompt, the output itself is the result. A Program that fails is reported.
+- The Program may wait and go on by itself, as the `execute` skill describes. Save and try it with `programs.run` first.
+
+To give the events of a webhook to one Program that already waits, write `run: RUN_ID` into the trigger file in place of a prompt. Each event is then a signal with the name of the trigger, and starts no turn. The file is done when that run is over.
+
 ### Work for one time
 
 Use `source: once` with `at` instead of `schedule` for a reminder, and for your own waiting. When the user says "remind me tomorrow at 9", or when you have to look again later, for example at a build that takes an hour, write such a file and end the turn. Do not keep a turn open to wait, and do not use `sleep`.
@@ -232,7 +253,7 @@ You are releasing version 2.4 of me/app in this conversation. You pushed commit 
 - When this session is deleted before the trigger runs, the run happens in a new session, and its first line says so.
 - The file stays afterwards, and `/triggers` shows it as done, which does no harm. When the run should delete it, write the file's full path into the prompt, because the run knows nothing else about its trigger. Delete the file yourself when you stop waiting, which takes back a run that waits.
 
-A webhook needs its secret and an address, as [above](#work-when-a-webhook-arrives). When the event you wait for cannot reach Noesis, look again at a time with `source: once` instead.
+A webhook needs its secret and an address, as [above](#work-when-a-webhook-arrives). When the event you wait for cannot reach Noesis, look again at a time with `source: once` instead, or start a Program that looks again and again without a model, as the `execute` skill describes.
 
 ## Look back since the last run
 
@@ -347,6 +368,31 @@ One correction is enough when the user stated a lasting rule. Otherwise wait for
 ### Report
 
 Your last message is the report. The user gets a notice of it, and `/learning` shows it. When you changed something, or a judgment paused a Capability, start with the most important change. Say for each one what it is, its name and ID, why, and how to take it back, such as pausing it in `/learning` or deleting the file. List every action that was refused because it needs the user, with what you wanted and why. When you only judged outcomes or changed nothing, and nothing was refused, answer exactly `[silent]`.
+
+## Set up an integration
+
+An integration is a folder that groups what a service needs: skills, MCP servers, and Programs. They are installed, turned off, and removed together, and each works like any other skill, server, or Program. When the user wants Noesis to work with a service, look at `integrations.list` first. `available` there lists the ones that come with Noesis.
+
+1. `tools.integrations.install({ source })` with such a name, a folder, a Git URL, or `npm:PACKAGE`. It connects the servers at once and says what came along. Look at the servers of a source that did not come with Noesis before you install it, because their commands run on this computer.
+2. Read `skills/NAME/SKILL.md` in the `directory` it gives. It says how to sign in, which usually is `mcp.authenticate({ scope: "global", name })`. `skills.load` knows it from the next turn on.
+3. When it has `settings`, ask only for what matters now, and set it with `tools.integrations.configure({ name, settings: { KEY: value } })`. `null` goes back to the default. The values come with the integration's skills, and you follow them.
+4. Use a read of the service to check that it works, and tell the user what it can do now.
+5. Offer triggers that would help, and write one only when the user says yes. An install never starts any.
+
+`tools.integrations.configure({ name, enabled: false })` turns one off without losing it, its settings, or its sign-ins. Prefer it to a removal when the user only wants it out of the way. `tools.integrations.remove({ name })` deletes all of that. Triggers that need it stay, so look for them and ask. `install` with `update: true` brings newer files and keeps the settings. The user can do all of this in `/integrations`. `tools.skills.set_enabled({ name, enabled })` turns a single skill off or on. `config.json` keeps these choices, and `config.update` does not change them.
+
+A Program of an integration runs with `programs.run({ integration: NAME, name, ... })`.
+
+To make one, write a folder in `<home>/integrations/<name>/`, or `.noesis/integrations/<name>/` for one project, which must be trusted. It counts from the next turn on:
+
+```
+integration.json               {"name", "description", "settings"?: {"KEY": {"type", "description", "default"?}}}
+skills/NAME/SKILL.md           how to sign in, how to use the service well, and example triggers
+mcp.json                       {"servers": {"NAME": {...}}}, each as in mcp.configure
+programs/NAME/program.json     a Program, with index.mjs in script mode
+```
+
+The folder has the name that `integration.json` says. A setting has the type `string`, `number`, `boolean`, or `string[]`. A Program reads them with `tools.integrations.settings({ name })` and names `integrations.settings` in its `requiredTools`. Never put a secret into a setting or into `mcp.json`, which names environment references. A local server without `cwd` runs in the folder. A Git repository with these files at its top can be installed by its URL. A server of the same name that the user configured is used instead of one here. `mcp.set_enabled` and `mcp.remove` do not work on a server of an integration.
 
 ## Manage MCP servers
 

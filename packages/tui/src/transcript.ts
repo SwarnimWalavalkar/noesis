@@ -66,7 +66,7 @@ export function renderMessageBlock(
   if (message.origin === "collaboration") return renderCollaborationBlock(message, width, colorEnabled);
   const label =
     message.origin === "trigger"
-      ? "TRIGGER · started this turn"
+      ? "TRIGGER OR PROGRAM · started this turn"
       : message.role === "user"
         ? speakers.user
         : message.role === "assistant"

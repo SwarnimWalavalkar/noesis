@@ -1,0 +1,11 @@
+{
+  "name": "slack",
+  "description": "Search, read, and send messages as you, and act when something happens in Slack.",
+  "settings": {
+    "postChannels": {
+      "type": "string[]",
+      "description": "The channels to post in. When it names any, post in no other channel, and tell the user why. When it is empty, any channel the user asks for is fine.",
+      "default": []
+    }
+  }
+}

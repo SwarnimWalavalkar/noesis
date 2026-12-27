@@ -80,6 +80,19 @@ export function describeServer(
   );
   const tasks = state?.agentTasks ?? 0;
   if (tasks > 0) turns.push(counted(tasks, "subagent task"));
+  const programs = (state?.programs ?? []).map(({ program, runId, state: at, until, signal }) => {
+    const waits = [
+      ...(signal === undefined ? [] : [`the signal ${signal}`]),
+      ...(until === undefined ? [] : [localTime(until)]),
+    ].join(" or ");
+    const does = {
+      running: "runs",
+      ready: "goes on soon",
+      waiting: `waits for ${waits}`,
+      stopped: "stopped",
+    }[at];
+    return `${program} ${does} (${runId})`;
+  });
   const { secrets } = status;
   return [
     `Noesis ${version} is serving ${home}`,
@@ -113,6 +126,9 @@ export function describeServer(
             : turns.map((turn, index) =>
                 index === 0 ? line("Running now", turn) : `${" ".repeat(LABEL_WIDTH)}${turn}`,
               )),
+          ...programs.map((program, index) =>
+            index === 0 ? line("Programs", program) : `${" ".repeat(LABEL_WIDTH)}${program}`,
+          ),
           line(
             "Triggers",
             [
@@ -156,6 +172,7 @@ function serverData({ status, home, state, installed }: ServerFacts) {
         sessions: state.sessions,
         turns: state.running,
         agentTasks: state.agentTasks ?? 0,
+        programs: state.programs ?? [],
         queued: state.queued,
         maxConcurrent: state.maxConcurrent ?? null,
         paused: state.paused ?? null,

@@ -1,0 +1,437 @@
+import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { cp, mkdir, readdir, readFile, realpath, rename, rm, stat } from "node:fs/promises";
+import { basename, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { IntegrationSettingValueSchema, type NoesisConfigPatch, updateNoesisConfig } from "@noesis/config";
+import {
+  globalMcpConfigPath,
+  type McpConfigScope,
+  projectMcpConfigPath,
+  readMcpConfig,
+  type ScopedMcpServer,
+} from "@noesis/mcp";
+import type { IntegrationSetting, IntegrationSettingType, IntegrationSettingValue } from "@noesis/protocol";
+import { type PiExtraSkills, withPackageSource } from "@noesis/runtime-pi";
+import { z } from "zod";
+import { createLiveConfig } from "./live-config.ts";
+import { forgetServerCredentials } from "./mcp-integration.ts";
+
+/*
+ * An integration is a folder that groups skills, MCP servers, and Programs, so that they are installed,
+ * turned off, and removed together. Each part keeps its own format, its own loader, and its own rules:
+ *
+ *   integration.json   its name, what it is for, and the settings it offers
+ *   skills/            its skills
+ *   mcp.json           its MCP servers
+ *   programs/          its Programs
+ *
+ * What the user chose, which is whether it is on and the values of its settings, is in config.json.
+ */
+
+const MANIFEST_FILE = "integration.json";
+const SERVERS_FILE = "mcp.json";
+/** The folders of global integrations are here in the home, and those of a project in its `.noesis`. */
+const DIRECTORY = "integrations";
+
+const SettingSchema = z.discriminatedUnion("type", [
+  z.strictObject({ type: z.literal("string"), description: z.string(), default: z.string().exactOptional() }),
+  z.strictObject({ type: z.literal("number"), description: z.string(), default: z.number().exactOptional() }),
+  z.strictObject({
+    type: z.literal("boolean"),
+    description: z.string(),
+    default: z.boolean().exactOptional(),
+  }),
+  z.strictObject({
+    type: z.literal("string[]"),
+    description: z.string(),
+    default: z.array(z.string()).exactOptional(),
+  }),
+]);
+const ManifestSchema = z.strictObject({
+  name: z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/u, "must be lower-case letters, digits, - and _"),
+  description: z.string().trim().min(1),
+  settings: z.record(z.string().regex(/^[A-Za-z][A-Za-z0-9_]{0,63}$/u), SettingSchema).default({}),
+});
+type Manifest = z.output<typeof ManifestSchema>;
+
+export interface Integration {
+  readonly name: string;
+  readonly description: string;
+  readonly scope: McpConfigScope;
+  readonly directory: string;
+  /** Names it in config.json. */
+  readonly configKey: string;
+  readonly enabled: boolean;
+  /** Nothing in it is used while its `integration.json` has a mistake. */
+  readonly isReadable: boolean;
+  readonly settings: readonly IntegrationSetting[];
+  readonly problem: string | null;
+}
+export interface IntegrationContents extends Integration {
+  readonly skills: readonly string[];
+  readonly programs: readonly string[];
+  /** `replaced` when the user configured a server of the same name, which is used instead. */
+  readonly servers: readonly { readonly name: string; readonly runs: string; readonly replaced: boolean }[];
+}
+export interface IntegrationOffer {
+  readonly name: string;
+  readonly description: string;
+}
+
+async function readManifest(directory: string): Promise<Manifest> {
+  const path = join(directory, MANIFEST_FILE);
+  let value: unknown;
+  try {
+    value = JSON.parse(await readFile(path, "utf8"));
+  } catch (error) {
+    throw new Error(`${path} cannot be read: ${errorMessage(error)}`, { cause: error });
+  }
+  const parsed = ManifestSchema.safeParse(value);
+  if (parsed.success) return parsed.data;
+  const [issue] = parsed.error.issues;
+  throw new Error(`${path}: ${issue ? `${issue.path.join(".")} ${issue.message}`.trim() : "is not valid"}`);
+}
+
+const errorMessage = (cause: unknown): string => (cause instanceof Error ? cause.message : String(cause));
+
+const subdirectories = async (directory: string): Promise<readonly string[]> => {
+  const entries = await readdir(directory).catch(() => []);
+  const found = await Promise.all(
+    entries
+      // A folder that is being installed starts with a dot until it is complete.
+      .filter((name) => !name.startsWith("."))
+      .map(async (name) =>
+        (await stat(join(directory, name)).catch(() => undefined))?.isDirectory() ? [name] : [],
+      ),
+  );
+  return found.flat().toSorted();
+};
+const integrationsIn = async (root: string): Promise<readonly string[]> =>
+  (await subdirectories(root))
+    .map((name) => join(root, name))
+    .filter((directory) => existsSync(join(directory, MANIFEST_FILE)));
+
+const fits = (type: IntegrationSettingType, value: IntegrationSettingValue): boolean =>
+  type === "string[]" ? Array.isArray(value) : typeof value === type;
+const IN_WORDS: Readonly<Record<IntegrationSettingType, string>> = Object.freeze({
+  string: "text",
+  number: "a number",
+  boolean: "true or false",
+  "string[]": "a list of text",
+});
+
+/** Those that come with Noesis. They do nothing until one is installed. */
+const bundledRoot = fileURLToPath(new URL("../integrations", import.meta.url));
+
+export function createIntegrations(input: {
+  readonly home: string;
+  /** Left out for the global ones alone. */
+  readonly projectDirectory?: string;
+  /** Nothing in a project's own integrations is used before this. */
+  readonly projectTrusted?: boolean;
+  /** Where a relative path of a source starts. */
+  readonly cwd?: string;
+}) {
+  const { home, projectDirectory } = input;
+  let projectTrusted = input.projectTrusted ?? false;
+  const readConfig = createLiveConfig(home);
+  const globalRoot = join(home, DIRECTORY);
+  const rootOf = async (scope: McpConfigScope): Promise<string | undefined> => {
+    if (scope === "global") return globalRoot;
+    if (projectDirectory === undefined) return undefined;
+    const root = join(projectDirectory, ".noesis", DIRECTORY);
+    // A home inside the project it is used from has its own integrations in the same place.
+    const [own, global] = await Promise.all(
+      [root, globalRoot].map(async (path) => await realpath(path).catch(() => path)),
+    );
+    return own === global ? undefined : root;
+  };
+
+  const readOne = async (
+    directory: string,
+    scope: McpConfigScope,
+    config: Awaited<ReturnType<typeof readConfig>>,
+  ): Promise<Integration> => {
+    const folder = basename(directory);
+    const configKey = scope === "global" ? folder : await realpath(directory);
+    const chosen = config?.integrations?.[configKey];
+    const base = { scope, directory, configKey, enabled: chosen?.enabled ?? true };
+    try {
+      const manifest = await readManifest(directory);
+      if (manifest.name !== folder)
+        throw new Error(`${directory} must be named ${manifest.name}, as its ${MANIFEST_FILE} says.`);
+      const problems: string[] = [];
+      const settings = Object.entries(manifest.settings).map(([key, setting]): IntegrationSetting => {
+        const value = chosen?.settings?.[key];
+        const isSet = value !== undefined && fits(setting.type, value);
+        if (value !== undefined && !isSet)
+          problems.push(`The setting ${key} in config.json must be ${IN_WORDS[setting.type]}.`);
+        return {
+          key,
+          type: setting.type,
+          description: setting.description,
+          value: (isSet ? value : setting.default) ?? null,
+          isSet,
+        };
+      });
+      return {
+        ...base,
+        name: manifest.name,
+        description: manifest.description,
+        isReadable: true,
+        settings,
+        problem: problems[0] ?? null,
+      };
+    } catch (error) {
+      return {
+        ...base,
+        name: folder,
+        description: "",
+        isReadable: false,
+        settings: [],
+        problem: errorMessage(error),
+      };
+    }
+  };
+  /** Those of the project come first, so that they come before a global one with the same name. */
+  const readAll = async (): Promise<readonly Integration[]> => {
+    const config = await readConfig();
+    const found: Integration[] = [];
+    for (const scope of ["project", "global"] as const) {
+      const root = await rootOf(scope);
+      if (root === undefined) continue;
+      found.push(
+        ...(await Promise.all(
+          (await integrationsIn(root)).map(async (directory) => await readOne(directory, scope, config)),
+        )),
+      );
+    }
+    return found;
+  };
+  /** Those that count now. */
+  const active = async (): Promise<readonly Integration[]> =>
+    (await readAll()).filter(
+      ({ enabled, isReadable, scope }) => enabled && isReadable && (scope === "global" || projectTrusted),
+    );
+
+  const readServers = async (integration: Integration): Promise<readonly ScopedMcpServer[]> => {
+    const sourcePath = join(integration.directory, SERVERS_FILE);
+    return Object.entries((await readMcpConfig(sourcePath)).servers).map(([name, config]) => ({
+      name,
+      scope: integration.scope,
+      sourcePath,
+      // A command of the folder names its files as they lie in the folder.
+      config: config.type === "local" ? { cwd: integration.directory, ...config } : config,
+    }));
+  };
+  /** The servers of several of one scope. A file that cannot be read never hides those of the others. */
+  const mergeServers = async (integrations: readonly Integration[]) => {
+    const servers = new Map<string, ScopedMcpServer>();
+    const problems = new Map<string, string>();
+    for (const integration of integrations)
+      try {
+        for (const server of await readServers(integration)) {
+          const earlier = servers.get(server.name);
+          if (earlier)
+            problems.set(
+              integration.directory,
+              `${earlier.sourcePath} already brings a server named ${server.name}.`,
+            );
+          else servers.set(server.name, server);
+        }
+      } catch (error) {
+        problems.set(integration.directory, errorMessage(error));
+      }
+    return { servers: [...servers.values()], problems };
+  };
+  const servers = async (scope: McpConfigScope): Promise<readonly ScopedMcpServer[]> =>
+    (await mergeServers((await active()).filter((integration) => integration.scope === scope))).servers;
+
+  /** The servers that the user configured, which come before those of an integration. */
+  const configured = async (scope: McpConfigScope) =>
+    scope === "global" || projectDirectory !== undefined
+      ? (
+          await readMcpConfig(
+            scope === "global" ? globalMcpConfigPath(home) : projectMcpConfigPath(projectDirectory ?? home),
+          )
+        ).servers
+      : {};
+  const contentsOf = async (
+    integration: Integration,
+    merged: Awaited<ReturnType<typeof mergeServers>>,
+    replacements: Awaited<ReturnType<typeof configured>>,
+  ): Promise<IntegrationContents> => {
+    const { directory } = integration;
+    const sourcePath = join(directory, SERVERS_FILE);
+    return {
+      ...integration,
+      skills: await subdirectories(join(directory, "skills")),
+      programs: await subdirectories(join(directory, "programs")),
+      servers: merged.servers
+        .filter((server) => server.sourcePath === sourcePath)
+        .map(({ name, config }) => ({
+          name,
+          runs: config.type === "remote" ? config.url : [config.command, ...(config.args ?? [])].join(" "),
+          replaced: Object.hasOwn(replacements, name),
+        })),
+      problem: integration.problem ?? merged.problems.get(directory) ?? null,
+    };
+  };
+  const contents = async (): Promise<readonly IntegrationContents[]> => {
+    const all = await readAll();
+    const byScope = await Promise.all(
+      (["global", "project"] as const).map(async (scope) => {
+        const own = all.filter((integration) => integration.scope === scope && integration.isReadable);
+        const inUse = await mergeServers(own.filter(({ enabled }) => enabled));
+        const replacements = await configured(scope).catch(() => ({}));
+        return await Promise.all(
+          all
+            .filter((integration) => integration.scope === scope)
+            .map(
+              async (integration) =>
+                await contentsOf(
+                  integration,
+                  // One that is off brings nothing, so it cannot be in the way of another.
+                  integration.enabled && integration.isReadable
+                    ? inUse
+                    : await mergeServers(integration.isReadable ? [integration] : []),
+                  replacements,
+                ),
+            ),
+        );
+      }),
+    );
+    return byScope.flat();
+  };
+  const available = async (): Promise<readonly IntegrationOffer[]> => {
+    const offers = await Promise.all(
+      (await integrationsIn(bundledRoot))
+        .filter((directory) => !existsSync(join(globalRoot, basename(directory))))
+        .map(readManifest),
+    );
+    return offers.map(({ name, description }) => ({ name, description }));
+  };
+  const find = async (name: string, scope?: McpConfigScope): Promise<Integration> => {
+    const found = (await readAll()).find(
+      (integration) =>
+        integration.name === name && (scope === undefined ? true : integration.scope === scope),
+    );
+    if (!found) throw new Error(`There is no ${scope ? `${scope} ` : ""}integration named ${name}.`);
+    return found;
+  };
+  const updateConfig = async (
+    key: string,
+    change: NonNullable<NonNullable<NoesisConfigPatch["integrations"]>[string]> | null,
+  ): Promise<void> => {
+    // A home that is not set up yet stays so, since what is not listed is on anyway.
+    if ((await readConfig()) === undefined && (change === null || (change.enabled && !change.settings)))
+      return;
+    await updateNoesisConfig(home, { integrations: { [key]: change } });
+  };
+
+  return Object.freeze({
+    trustProject: () => {
+      projectTrusted = true;
+    },
+    active,
+    servers,
+    contents,
+    available,
+    find,
+    /** The skills of those that are on, each with the user's settings, for the model that reads them. */
+    skills: async (): Promise<readonly PiExtraSkills[]> =>
+      (await active()).map(({ name, directory, scope, settings }) => ({
+        directory: join(directory, "skills"),
+        scope: scope === "global" ? "personal" : "workspace",
+        ...(settings.length > 0 && {
+          note: [
+            `## Settings of the integration ${name}`,
+            "",
+            "The user chose these values. Follow them.",
+            "",
+            ...settings.map(
+              ({ key, description, value }) =>
+                `- \`${key}\`: ${value === null ? "not set" : JSON.stringify(value)}. ${description}`,
+            ),
+          ].join("\n"),
+        }),
+      })),
+    /** Copies one into the home. `update` puts it in the place of an installed one and keeps its settings. */
+    install: async (source: string, { update = false } = {}): Promise<IntegrationContents> => {
+      const copy = async (from: string): Promise<string> => {
+        const { name } = await readManifest(from);
+        const target = join(globalRoot, name);
+        const isThere = existsSync(target);
+        if (isThere && !update)
+          throw new Error(`${name} is already installed in ${target}. Update it instead.`);
+        if (!isThere && update) throw new Error(`${name} is not installed.`);
+        if (isThere && (await realpath(target)) === (await realpath(from)))
+          throw new Error(`${from} is the installed ${name} itself.`);
+        await mkdir(globalRoot, { recursive: true, mode: 0o700 });
+        const complete = join(globalRoot, `.${name}.${randomUUID()}`);
+        const replaced = `${complete}.old`;
+        try {
+          await cp(from, complete, { recursive: true, filter: (path) => basename(path) !== ".git" });
+          if (isThere) await rename(target, replaced);
+          try {
+            await rename(complete, target);
+          } catch (error) {
+            if (isThere) await rename(replaced, target);
+            throw error;
+          }
+        } finally {
+          await rm(complete, { recursive: true, force: true });
+          await rm(replaced, { recursive: true, force: true });
+        }
+        return name;
+      };
+      const own = (await integrationsIn(bundledRoot)).find((directory) => basename(directory) === source);
+      const name = own ? await copy(own) : await withPackageSource(source, input.cwd ?? home, copy);
+      if (!update) await updateConfig(name, { enabled: true });
+      const installed = (await contents()).find(
+        (integration) => integration.scope === "global" && integration.name === name,
+      );
+      if (!installed) throw new Error(`${name} was installed but cannot be found.`);
+      return installed;
+    },
+    /** Deletes a global one with its settings, and forgets how to sign in to its servers. */
+    remove: async (name: string): Promise<void> => {
+      const integration = await find(name, "global");
+      const own = integration.isReadable ? (await mergeServers([integration])).servers : [];
+      const replacements = await configured("global");
+      await rm(integration.directory, { recursive: true });
+      await updateConfig(integration.configKey, null);
+      for (const server of own)
+        if (!Object.hasOwn(replacements, server.name))
+          await forgetServerCredentials(home, projectDirectory ?? home, server);
+    },
+    configure: async (
+      integration: Integration,
+      change: {
+        readonly enabled?: boolean | undefined;
+        readonly settings?: Readonly<Record<string, IntegrationSettingValue | null>> | undefined;
+      },
+    ): Promise<Integration> => {
+      if (integration.scope === "project" && !projectTrusted)
+        throw new Error("This project is not trusted, so its integrations stay off.");
+      const settings: Record<string, z.output<typeof IntegrationSettingValueSchema> | null> = {};
+      for (const [key, value] of Object.entries(change.settings ?? {})) {
+        const setting = integration.settings.find((candidate) => candidate.key === key);
+        if (!setting)
+          throw new Error(
+            `${integration.name} has no setting ${key}. It has ${integration.settings.map((candidate) => candidate.key).join(", ") || "none"}.`,
+          );
+        if (value !== null && !fits(setting.type, value))
+          throw new Error(`The setting ${key} must be ${IN_WORDS[setting.type]}.`);
+        settings[key] = value === null ? null : IntegrationSettingValueSchema.parse(value);
+      }
+      await updateConfig(integration.configKey, {
+        ...(change.enabled !== undefined && { enabled: change.enabled }),
+        ...(Object.keys(settings).length > 0 && { settings }),
+      });
+      return await find(integration.name, integration.scope);
+    },
+  });
+}
+export type Integrations = ReturnType<typeof createIntegrations>;

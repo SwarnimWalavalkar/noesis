@@ -1,6 +1,6 @@
 ---
 name: execute
-description: Compose multi-call work through Noesis Code Mode and its injected SDK. Use for tool discovery, session analysis, subagents, MCP access, or authoring and running Programs.
+description: Compose multi-call work through Noesis Code Mode and its injected SDK. Use for tool discovery, session analysis, subagents, MCP access, or authoring and running Programs, including ones that go on by themselves, such as to watch or wait for something for hours or days without a model.
 ---
 
 # Execute Code Mode
@@ -103,3 +103,50 @@ Choose `script` for one reusable computation and `workflow` for a durable sequen
 Workflow phases run in order and pass each returned value to the next phase. A failed phase pauses; `programs.resume` retries its recorded input or applies a supplied correction, while completed phases remain complete. A retry with the same input reuses the recorded results of the calls that completed, also of a command that ended with an error. After you fixed the cause outside the Program, pass a correction that changes the input, so that they run again.
 
 Save the Program, then run its exact returned `definitionRevisionId`. Later runs may pass `name` instead of `definitionRevisionId`: it resolves to the revision visible when the turn started, project first and then global, and the result reports the exact revision that ran. Keep a Program in the project unless other projects need it. Pass `scope: "global"` to `programs.save`, or call `programs.promote` to copy a project Program to global as a new revision. Pass `scope: "global"` to `programs.run` to run a global Program whose name a project Program shadows. A global Program runs under the current authority and fails if a tool it requires is missing here. A skill or Capability folder can hold Programs under `programs/<name>/`. They become available when `skills.load` loads that folder, and the result lists them. A loaded folder's Program takes priority over a saved one with the same name; pass `skill` to `programs.run` to load that folder and use its Program, which also settles a name two loaded folders share. A `definitionRevisionId` that `skills.load` returned runs once that folder is loaded. A Capability supplies its later applicability, scope, activation, and restoration.
+
+### Programs that go on by themselves
+
+A workflow-mode Program can outlive the turn: it waits hours or days for a time or an event, goes on after a restart, and asks no model until it has something to say. Use one to watch something, to retry later, or to do long work while the conversation goes on. Keep a judgment for the turn that its output starts, or spawn an agent with `tools: []` in a phase.
+
+```js
+await tools.programs.save({
+  mode: "workflow",
+  scope: "global",
+  name: "wait-for-site",
+  description: "Looks every ten minutes until a page answers.",
+  inputSchema: { type: "object", properties: { url: { type: "string" } }, required: ["url"] },
+  outputSchema: {},
+  phases: [
+    {
+      name: "look",
+      description: "Looks once, then waits or ends.",
+      inputSchema: {},
+      outputSchema: {},
+      requiredTools: [],
+      source: `const ok = await fetch(input.url).then((answer) => answer.ok, () => false);
+      if (ok) return { up: input.url };
+      return noesis.wait({ until: Date.now() + 600_000, again: true, value: input });`,
+    },
+  ],
+});
+return await tools.programs.run({
+  mode: "workflow",
+  scope: "global",
+  name: "wait-for-site",
+  input: { url: "https://example.com" },
+  detached: true,
+  prompt: "Tell the user that the page is back.",
+});
+```
+
+- `detached: true` starts the run and returns its `runId` at once. End the turn then. A run that reaches a wait goes on the same way without it.
+- `return noesis.wait({ until?, signal?, value?, again? })` ends a phase and waits. `until` is a time, `signal` a name, and with both whichever comes first counts. Then the next phase gets `value` as its input, or with `again: true` this phase does. Keep in `value` what the next look needs, such as what was already seen. It works only as the return value of a phase.
+- `run.wake` in a phase says what ended the wait: `{ reason: "time" }` or `{ reason: "signal", name, value, at }`. It is `undefined` in a phase that did not wait. `run.id` is the ID of the run.
+- `tools.programs.signal({ runId, name, value, id? })` sends a signal, and a webhook trigger with `run: RUN_ID` sends each event as a signal with the name of the trigger. A signal that comes early is kept.
+- The output of the last phase starts a turn in the session that started the run, with `prompt` before it. An output of `null` says nothing. An empty `prompt` shows the output to the user without a model. A phase that fails is always reported, and the run stays until `programs.resume` or `programs.cancel`.
+- To go on watching after a report, let the output hold the input for the next run, and say so in `prompt`.
+- After a restart, a phase that was cut off runs from its start. Tool calls that were completed give their recorded results. What the code does itself, such as `fetch` or a child process, happens again, so do everything with an effect through `tools`. A run fails instead of repeating an effect whose end is unknown.
+- Catch errors that pass by themselves, such as a network that is away, and wait again. Give up after several in a row, so that somebody hears of it.
+- Each action through `tools` that is not a `read` is reviewed as in a turn, and one that needs approval waits for the user. A script that looks often costs nothing when it uses `fetch` or a command through `node:child_process`.
+- Its tools are those of the turn that started it. It keeps going after an update of Noesis, and stops with a report when a tool it needs stays away.
+- `tools.programs.runs({ everywhere: true })` lists what goes on, and `tools.programs.cancel({ runId })` ends one. `/pause` holds them all.

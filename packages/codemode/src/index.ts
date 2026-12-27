@@ -64,6 +64,13 @@ const childMessageSchema = z.union([
     value: JsonValueSchema,
     logsTruncated: z.boolean(),
     storeMutations: z.array(z.tuple([z.string(), JsonValueSchema])),
+    wait: z
+      .strictObject({
+        until: z.iso.datetime().optional(),
+        signal: z.string().optional(),
+        again: z.boolean(),
+      })
+      .optional(),
   }),
   z.strictObject({
     type: z.literal("failure"),
@@ -82,6 +89,7 @@ type ParentMessage =
       readonly input?: JsonValue;
       readonly contextDocument?: CodeExecutionContextDocument;
       readonly agentContext?: CodeExecutionAgentContext;
+      readonly run?: CodeExecutionRun;
     }
   | {
       readonly type: "sdk-result";
@@ -160,6 +168,19 @@ export interface CodeExecutionRequest {
   readonly timeoutMs?: number;
   readonly contextDocument?: CodeExecutionContextDocument;
   readonly agentContext?: CodeExecutionAgentContext;
+  /** The workflow run whose phase this is. Only a phase may end with `noesis.wait`. */
+  readonly run?: CodeExecutionRun;
+}
+/** What a workflow phase reads as `run`. `wake` says what ended the wait before it. */
+export interface CodeExecutionRun {
+  readonly id: string;
+  readonly wake?: JsonValue;
+}
+/** What a phase that ended with `noesis.wait` waits for. */
+export interface CodeExecutionWait {
+  readonly until?: string | undefined;
+  readonly signal?: string | undefined;
+  readonly again: boolean;
 }
 export type CodeExecutionCompletionMode = "explicit" | "last-expression";
 export interface CodeExecutionAgentContext {
@@ -181,6 +202,7 @@ export interface CodeExecutionResult {
   readonly logsTruncated: boolean;
   readonly calls: number;
   readonly durationMs: number;
+  readonly wait?: CodeExecutionWait;
 }
 export interface CodeModeRuntime {
   readonly execute: (
@@ -518,6 +540,7 @@ export function createCodeModeRuntime(options: CreateCodeModeRuntimeOptions): Co
         const finishSuccess = async (
           value: JsonValue,
           storeMutations: readonly (readonly [string, JsonValue])[],
+          wait: CodeExecutionWait | undefined,
         ): Promise<void> => {
           if (terminal || settlingResult) return;
           settlingResult = true;
@@ -549,6 +572,7 @@ export function createCodeModeRuntime(options: CreateCodeModeRuntimeOptions): Co
               logsTruncated,
               calls,
               durationMs,
+              ...(wait ? { wait } : undefined),
             }),
           );
         };
@@ -716,6 +740,7 @@ export function createCodeModeRuntime(options: CreateCodeModeRuntimeOptions): Co
                       ? { agentContext: request.agentContext }
                       : undefined,
                   )
+                  .addOptional(request.run ? { run: request.run } : undefined)
                   .finish(),
               );
             } else if (message.type === "sdk-call") {
@@ -747,7 +772,7 @@ export function createCodeModeRuntime(options: CreateCodeModeRuntimeOptions): Co
                 );
                 return;
               }
-              void finishSuccess(message.value, message.storeMutations);
+              void finishSuccess(message.value, message.storeMutations, message.wait);
             } else {
               if (Buffer.byteLength(message.error, "utf8") > DEFAULT_MAX_FAILURE_MESSAGE_BYTES) {
                 finishFailure(

@@ -13,6 +13,8 @@ import {
   type PiModelServices,
   preparePiModelSelection,
 } from "@noesis/runtime-pi";
+import { createIntegrations } from "./integrations.ts";
+import { createSkillSettings } from "./skill-settings.ts";
 import { createApplicationMcp } from "./mcp-integration.ts";
 import { prepareNoesisBuiltInSkills } from "./noesis-skill.ts";
 import { NOESIS_VERSION } from "./update.ts";
@@ -47,6 +49,8 @@ export async function createApplicationHost(
   preparePiModelSelection(services.catalog, config.agents);
   const builtInSkills = await prepareNoesisBuiltInSkills(config.home);
   const requests = createClientRequestStore();
+  const skillSettings = createSkillSettings(config.home);
+  const globalIntegrations = createIntegrations({ home: config.home });
   const mcp = createApplicationMcp({
     home: config.home,
     directory: join(config.home, "workspace"),
@@ -57,18 +61,30 @@ export async function createApplicationHost(
       reasoning: config.agent.thinkingLevel,
     }),
     requests,
+    integrationServers: async () => await globalIntegrations.servers("global"),
   });
   const base: ApplicationRuntimeCompositionOptions = {
     config,
-    openProject: (project, trusted) => ({
-      skills: createPiSkillLibrary({
+    openProject: (project, trusted) => {
+      const integrations = createIntegrations({
+        home: config.home,
+        projectDirectory: project.root,
+        projectTrusted: trusted,
         cwd: project.root,
-        agentDirectory: join(config.home, "agent"),
-        workspaceTrusted: trusted,
-        builtInSkills,
-      }),
-      mcp: mcp.openProject(project.root, trusted),
-    }),
+      });
+      return {
+        integrations,
+        skills: createPiSkillLibrary({
+          cwd: project.root,
+          agentDirectory: join(config.home, "agent"),
+          workspaceTrusted: trusted,
+          builtInSkills,
+          readDisabled: skillSettings.readDisabled,
+          readExtraSkills: integrations.skills,
+        }),
+        mcp: mcp.openProject(project.root, trusted, async () => await integrations.servers("project")),
+      };
+    },
     createAgent: (codeExecution, skills) =>
       createPiAgentRuntime(config.home, services.models, {
         codeExecution,

@@ -1,7 +1,10 @@
-import { readFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { readFile, realpath } from "node:fs/promises";
+import { basename, dirname, relative, resolve, sep } from "node:path";
 import {
   DefaultPackageManager,
   DefaultResourceLoader,
+  loadSkillsFromDir,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import {
@@ -32,6 +35,31 @@ export interface PiSkillSnapshot {
   readonly skills: readonly PiSkillResource[];
   readonly diagnostics: readonly PiSkillDiagnostic[];
 }
+/** Where a skill that is not built in lies. */
+export interface PiSkillFolder {
+  readonly name: string;
+  readonly directory: string;
+  /** False for a single Markdown file, whose directory is not its own. */
+  readonly hasOwnFolder: boolean;
+  readonly scope: "personal" | "workspace";
+}
+/** Skills that something other than Pi's own places brings, such as an integration. */
+export interface PiExtraSkills {
+  readonly directory: string;
+  readonly scope: PiSkillFolder["scope"];
+  /** Is added to the instructions of each of them. */
+  readonly note?: string;
+}
+/** Reads the skills inside a directory, without making them part of any library. */
+export function readPiSkillFolders(
+  directory: string,
+): readonly { readonly name: string; readonly description: string; readonly directory: string }[] {
+  return Object.freeze(
+    loadSkillsFromDir({ dir: directory, source: "path" }).skills.map(({ name, description, baseDir }) =>
+      Object.freeze({ name, description, directory: baseDir }),
+    ),
+  );
+}
 export interface PiSkillLibrary {
   /** Live inspection load; callers may wait for newly discovered resources. */
   readonly snapshot: (signal?: AbortSignal) => Promise<PiSkillSnapshot>;
@@ -46,6 +74,11 @@ export interface PiSkillLibrary {
   ) => Promise<PiSkillSnapshot>;
   readonly claimPinnedSnapshot: (key: string) => PiSkillSnapshot | undefined;
   readonly discardPinnedSnapshot: (key: string) => void;
+  /**
+   * The skills that are not built in, read anew, also those that are off or that another of the same name
+   * hides. A workspace that is not trusted has none.
+   */
+  readonly folders: () => Promise<readonly PiSkillFolder[]>;
   /** Loads workspace-selected skills from now on. Snapshots already taken stay as they are. */
   readonly trustWorkspace: () => void;
   readonly install: (source: string, scope: "personal" | "workspace") => Promise<void>;
@@ -73,6 +106,15 @@ interface InFlightSkillPin {
   readonly token: object;
   readonly promise: Promise<PiSkillSnapshot>;
 }
+const noFolders: ReadonlySet<string> = new Set();
+/** A folder as the record of what is turned off names it, whichever links lead to it. */
+export async function canonicalSkillDirectory(directory: string): Promise<string> {
+  return await realpath(directory).catch(() => resolve(directory));
+}
+const isInside = (path: string, directory: string): boolean => {
+  const inner = relative(directory, path);
+  return inner !== ".." && !inner.startsWith(`..${sep}`);
+};
 function compareText(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
 }
@@ -85,6 +127,10 @@ export function createPiSkillLibrary(input: {
   readonly workspaceTrusted?: boolean;
   readonly readSkillFile?: (path: string) => Promise<string>;
   readonly builtInSkills?: readonly PiBuiltInSkill[];
+  /** The folders that are turned off, each as `canonicalSkillDirectory` gives it. */
+  readonly readDisabled?: () => Promise<ReadonlySet<string>>;
+  /** Read at each load. A skill from Pi's own places comes before one of the same name here. */
+  readonly readExtraSkills?: () => Promise<readonly PiExtraSkills[]>;
 }): PiSkillLibrary {
   let workspaceTrusted = input.workspaceTrusted ?? false;
   const settings = SettingsManager.create(input.cwd, input.agentDirectory, {
@@ -118,6 +164,7 @@ export function createPiSkillLibrary(input: {
       builtInCommands.set(command, skill.name);
     }
   }
+  const isReserved = (name: string): boolean => builtInCommands.has(name);
   const awaitWithSignal = <Value>(promise: Promise<Value>, signal?: AbortSignal): Promise<Value> => {
     if (!signal) return promise;
     if (signal.aborted) return Promise.reject(new Error("Skill loading was cancelled"));
@@ -140,12 +187,66 @@ export function createPiSkillLibrary(input: {
       );
     });
   };
+  /** Every skill that is not built in, in the order in which one of the same name comes first. */
+  const loadSkills = async () => {
+    const extra = (await input.readExtraSkills?.()) ?? [];
+    await loader.reload();
+    const present = extra.filter(({ directory }) => existsSync(directory));
+    if (present.length > 0)
+      loader.extendResources({
+        skillPaths: present.map(({ directory, scope }) => ({
+          path: directory,
+          metadata: {
+            source: "noesis",
+            scope: scope === "workspace" ? ("project" as const) : ("user" as const),
+            origin: "top-level" as const,
+            baseDir: directory,
+          },
+        })),
+      });
+    const { skills, diagnostics } = loader.getSkills();
+    const extraOf = (path: string) => present.find(({ directory }) => isInside(path, directory));
+    const hidden = diagnostics.flatMap(({ collision }) => {
+      if (collision === undefined) return [];
+      const { loserPath: path } = collision;
+      const isWorkspace =
+        extraOf(path)?.scope === "workspace" || (!extraOf(path) && isInside(path, input.cwd));
+      return loadSkillsFromDir({ dir: dirname(path), source: "path" })
+        .skills.filter(({ filePath }) => filePath === path)
+        .map((skill) => ({ skill, scope: isWorkspace ? ("workspace" as const) : ("personal" as const) }));
+    });
+    const disabled = (await input.readDisabled?.()) ?? noFolders;
+    const found = await Promise.all(
+      [
+        ...skills.map((skill) => ({
+          skill,
+          scope: skill.sourceInfo.scope === "project" ? ("workspace" as const) : ("personal" as const),
+        })),
+        ...hidden,
+      ]
+        .filter(({ skill }) => !isReserved(skill.name))
+        .map(async ({ skill, scope }) => ({
+          skill,
+          scope,
+          note: extraOf(skill.filePath)?.note,
+          enabled:
+            disabled.size === 0 ||
+            basename(skill.filePath) !== "SKILL.md" ||
+            !disabled.has(await canonicalSkillDirectory(skill.baseDir)),
+        })),
+    );
+    return { skills, found, diagnostics };
+  };
   const loadSnapshot = (owner: SkillLoadOwner): Promise<PiSkillSnapshot> => {
     if (!loading) {
       const current = (async () => {
-        await loader.reload();
-        const loaded = loader.getSkills();
-        const externalSkills = loaded.skills.filter((skill) => !builtInCommands.has(skill.name));
+        const loaded = await loadSkills();
+        const externalSkills = loaded.found
+          .filter(({ enabled }) => enabled)
+          .filter(
+            ({ skill }, index, enabled) =>
+              enabled.findIndex((candidate) => candidate.skill.name === skill.name) === index,
+          );
         const resources = await Promise.all(
           [
             ...builtInSkills.map((skill) => ({
@@ -155,7 +256,8 @@ export function createPiSkillLibrary(input: {
               aliases: skill.aliases,
               disableModelInvocation: skill.disableModelInvocation,
             })),
-            ...externalSkills.map((skill) => ({
+            ...externalSkills.map(({ skill, note }) => ({
+              note,
               name: skill.name,
               description: skill.description,
               filePath: skill.filePath,
@@ -163,7 +265,11 @@ export function createPiSkillLibrary(input: {
             })),
           ].map(async (skill) => {
             try {
-              const content = await readSkillFile(skill.filePath);
+              const written = await readSkillFile(skill.filePath);
+              const content =
+                "note" in skill && skill.note !== undefined
+                  ? `${written.trimEnd()}\n\n${skill.note}\n`
+                  : written;
               // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
               return Object.freeze({
                 kind: "skill" as const,
@@ -326,6 +432,20 @@ export function createPiSkillLibrary(input: {
       const captured = pinned.get(key);
       pinned.delete(key);
       return captured;
+    },
+    folders: async () => {
+      // A load that began before this call may have missed what changed since.
+      await loading?.promise.catch(() => undefined);
+      return Object.freeze(
+        (await loadSkills()).found.map(({ skill, scope }) =>
+          Object.freeze({
+            name: skill.name,
+            directory: skill.baseDir,
+            hasOwnFolder: basename(skill.filePath) === "SKILL.md",
+            scope,
+          }),
+        ),
+      );
     },
     trustWorkspace: () => {
       workspaceTrusted = true;

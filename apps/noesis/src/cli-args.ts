@@ -9,6 +9,8 @@ export interface CliInput {
   readonly subcommand?: string;
   readonly authProvider?: string;
   readonly skillSource?: string;
+  /** `integrations set NAME KEY VALUE` and what the others take. Without a value, the default counts again. */
+  readonly integration?: { readonly target?: string; readonly key?: string; readonly value?: string };
   readonly skillScope?: "personal" | "workspace";
   readonly workspaceTrusted: boolean;
   readonly home: string;
@@ -83,6 +85,7 @@ const COMMANDS = new Set([
   "config",
   "auth",
   "skills",
+  "integrations",
   "learning",
   "update",
   "help",
@@ -106,7 +109,8 @@ const SHORT_OPTIONS = new Map([
   ["-f", "--follow"],
   ["-n", "--count"],
 ]);
-const SKILL_COMMANDS = new Set(["list", "install", "update", "remove"]);
+const SKILL_COMMANDS = new Set(["list", "install", "enable", "disable", "update", "remove"]);
+const INTEGRATION_COMMANDS = new Set(["list", "install", "update", "remove", "enable", "disable", "set"]);
 const SECRET_COMMANDS = new Set(["set", "list", "remove", "status", "unseal", "key"]);
 // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
 const AGENT_OPTIONS = ["--provider", "--model", "--thinking-level"] as const;
@@ -203,7 +207,7 @@ export function parseArgs(argv: readonly string[]): CliInput {
   const command = args[0] === undefined || args[0].startsWith("--") ? "tui" : args[0];
   if (!COMMANDS.has(command))
     throw new Error(
-      `Unknown command ${command}. Use tui, run, serve, server, triggers, secrets, reflect, pause, resume, onboard, inspect, rebuild, config, auth, skills, learning, update, or help.`,
+      `Unknown command ${command}. Use tui, run, serve, server, triggers, secrets, reflect, pause, resume, onboard, inspect, rebuild, config, auth, skills, integrations, learning, update, or help.`,
     );
   const commandIndex = command === "tui" && args[0]?.startsWith("--") ? -1 : 0;
   const consumed = new Set<number>();
@@ -236,6 +240,7 @@ export function parseArgs(argv: readonly string[]): CliInput {
   let subcommand: string | undefined;
   let authProvider: string | undefined;
   let skillSource: string | undefined;
+  let integration: CliInput["integration"];
   let prompt: string | undefined;
   let secretName: string | undefined;
   let triggerName: string | undefined;
@@ -254,11 +259,34 @@ export function parseArgs(argv: readonly string[]): CliInput {
   } else if (command === "skills") {
     subcommand = operands[0] ?? "list";
     if (!SKILL_COMMANDS.has(subcommand))
-      throw new Error("Unknown skills command. Use skills list, install, update, or remove.");
+      throw new Error(
+        "Unknown skills command. Use skills list, install, enable, disable, update, or remove.",
+      );
     skillSource = operands[1];
     if ((subcommand === "install" || subcommand === "remove") && !skillSource)
       throw new Error(`skills ${subcommand} requires a package, Git, URL, or local path source`);
+    if ((subcommand === "enable" || subcommand === "disable") && !skillSource)
+      throw new Error(`skills ${subcommand} requires the name of a skill`);
     if (operands[2]) throw new Error(`Unexpected skills argument ${operands[2]}`);
+  } else if (command === "integrations") {
+    const [action = "list", target, key, value, extra] = operands;
+    subcommand = action;
+    if (!INTEGRATION_COMMANDS.has(action))
+      throw new Error(
+        "Unknown integrations command. Use integrations list, install SOURCE, update SOURCE, remove NAME, enable NAME, disable NAME, or set NAME KEY [VALUE].",
+      );
+    if (action !== "list" && !target)
+      throw new Error(
+        `integrations ${action} requires ${action === "install" || action === "update" ? "the name of one that comes with Noesis, a folder, a Git URL, or npm:PACKAGE" : "the name of an integration"}`,
+      );
+    if (action === "set" && !key) throw new Error("integrations set requires the name of a setting");
+    const unexpected = action === "set" ? extra : action === "list" ? target : key;
+    if (unexpected) throw new Error(`Unexpected integrations argument ${unexpected}`);
+    integration = createConditionalObject({})
+      .addOptional(target === undefined ? undefined : { target })
+      .addOptional(key === undefined ? undefined : { key })
+      .addOptional(value === undefined ? undefined : { value })
+      .finish();
   } else if (command === "learning") {
     subcommand = operands[0] ?? "report";
     if (subcommand !== "report") throw new Error("Unknown learning command. Use learning report.");
@@ -347,14 +375,14 @@ export function parseArgs(argv: readonly string[]): CliInput {
   if (command === "serve" || (command === "server" && (subcommand === "start" || subcommand === "restart")))
     for (const name of ["--listen", "--allow-any-address", "--webhooks"]) allowedOptions.add(name);
   if (command === "learning") allowedOptions.add("--days");
-  if (command === "skills") {
+  if (command === "skills" || command === "integrations") {
     allowedOptions.add("--workspace");
     allowedOptions.add("--trust-workspace");
   }
   if (flags.has("--workspace") && !allowedOptions.has("--workspace"))
-    throw new Error("--workspace is valid only for skills commands");
+    throw new Error("--workspace is valid only for skills and integrations commands");
   if (flags.has("--trust-workspace") && !allowedOptions.has("--trust-workspace"))
-    throw new Error("--trust-workspace is valid only for the tui, run, or skills command");
+    throw new Error("--trust-workspace is valid only for the tui, run, skills, or integrations command");
   const startupOption =
     startup.session.mode === "new" ? [] : startup.session.mode === "continue" ? ["--continue"] : ["--resume"];
   const otherFlags = [...flags].filter((name) => name !== "--help" && name !== "--version");
@@ -405,12 +433,13 @@ export function parseArgs(argv: readonly string[]): CliInput {
     .addOptional(subcommand ? { subcommand } : undefined)
     .addOptional(authProvider ? { authProvider } : undefined)
     .addOptional(skillSource ? { skillSource } : undefined)
+    .addOptional(integration ? { integration } : undefined)
     .addOptional(sinceDays === undefined ? undefined : { sinceDays })
     .addOptional(since === undefined ? undefined : { since })
     .addOptional(count === undefined ? undefined : { count })
     .addOptional(triggerName === undefined ? undefined : { triggerName })
     .addOptional(
-      command === "skills"
+      command === "skills" || command === "integrations"
         ? {
             skillScope: flags.has("--workspace") ? ("workspace" as const) : ("personal" as const),
           }

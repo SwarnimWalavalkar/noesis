@@ -83,6 +83,7 @@ export * from "./role-context.ts";
 export * from "./role-runner.ts";
 export * from "./role-types.ts";
 export * from "./skill-invocation.ts";
+export * from "./package-source.ts";
 export * from "./skill-library.ts";
 export * from "./subagent-output.ts";
 export * from "./subagent-run.ts";

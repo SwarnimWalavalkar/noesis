@@ -124,6 +124,7 @@ If you used Capabilities in Noesis 0.0.5 or earlier, see [bring back your Capabi
 | ----------------------------------------------------- | -------------------------------------------------------------------------------------------- |
 | `/learning`                                           | Inspect and manage Capabilities, reflection, feedback, and history.                          |
 | `/mcp`                                                | Add, authenticate, inspect, enable, disable, or remove MCP servers.                          |
+| `/integrations`                                       | See the integrations of all projects and of this one, turn them on or off, or install one.   |
 | `/compact [FOCUS]`                                    | Compact older settled turns for future model context. The visible transcript stays complete. |
 | `/context`                                            | Inspect the context for the current session.                                                 |
 | `/capabilities`                                       | Inspect the Capabilities selected for the current turn.                                      |

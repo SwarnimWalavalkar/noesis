@@ -44,6 +44,7 @@ import {
 } from "@noesis/domain";
 import { z } from "zod";
 import { createWorkspaceAuthorityBoundary } from "./authority-state.ts";
+import { createDetachedRunStore } from "./detached-runs.ts";
 import { closeRun, createRunJournalStore } from "./run-journals.ts";
 import { createReflectionStateStore, createTurnReadStore } from "./reflection-state.ts";
 import { createTriggerStateStore } from "./trigger-state.ts";
@@ -2039,6 +2040,8 @@ function createOperationalRepositories(
              AND NOT EXISTS(SELECT 1 FROM sessions AS fork WHERE fork.parent_session_id = sessions.session_id
                AND json_extract(fork.metadata_json, '$.kind') IS NOT 'subagent')
              AND NOT EXISTS(SELECT 1 FROM unread_results WHERE unread_results.session_id = sessions.session_id)
+             AND NOT EXISTS(SELECT 1 FROM detached_runs JOIN workflow_runs USING (run_id)
+               WHERE workflow_runs.session_id = sessions.session_id AND detached_runs.state != 'told')
              AND NOT EXISTS(SELECT 1 FROM user_intents WHERE user_intents.session_id = sessions.session_id
                AND (user_intents.source = 'client' OR user_intents.status IN ('pending', 'dispatching')))
              AND ? = (SELECT trim(messages.content) FROM messages
@@ -3923,7 +3926,8 @@ function createOperationalRepositories(
         const transitions = {
           pending: ["pending", "running", "cancelled"],
           running: ["running", "completed", "failed", "cancelled"],
-          completed: ["completed"],
+          // Another round of a phase that waited for something and runs again.
+          completed: ["completed", "running"],
           failed: ["running", "failed", "cancelled"],
           cancelled: ["cancelled"],
         } satisfies Readonly<
@@ -3938,7 +3942,16 @@ function createOperationalRepositories(
             `Workflow phase ${record.runId}/${String(record.phaseIndex)} has an invalid attempt`,
           );
         if (
-          (current.status === "completed" || current.status === "cancelled") &&
+          current.status === "completed" &&
+          record.status === "running" &&
+          (record.attempt !== current.attempt + 1 || record.logicalExecutionId === current.logicalExecutionId)
+        )
+          throw new Error(
+            `Completed workflow phase ${record.runId}/${String(record.phaseIndex)} runs again only as a new round`,
+          );
+        if (
+          ((current.status === "completed" && record.status !== "running") ||
+            current.status === "cancelled") &&
           !isDeepStrictEqual(JSON.parse(JSON.stringify(current)), JSON.parse(JSON.stringify(record)))
         )
           throw new Error(
@@ -4099,6 +4112,7 @@ function createOperationalRepositories(
       },
     }),
     runJournals: createRunJournalStore(database),
+    detachedRuns: createDetachedRunStore(database),
     sessions: Object.freeze({
       get: async (sessionId: string) =>
         decodeOptional(
@@ -4855,6 +4869,8 @@ function createOperationalRepositories(
             recordActivity(systemActor, "workflow_phase.interrupted", "workflow_run", runId, [phaseIndex]);
           }
           const runningRuns = db.prepare("SELECT run_id FROM workflow_runs WHERE status = 'running'").all();
+          db.prepare(`UPDATE detached_runs SET cuts = cuts + 1
+             WHERE run_id IN (SELECT run_id FROM workflow_runs WHERE status = 'running')`).run();
           for (const row of runningRuns) {
             const runId = requiredString(row, "run_id");
             db.prepare(`UPDATE workflow_runs

@@ -1,0 +1,10 @@
+{
+  "servers": {
+    "readwise": {
+      "type": "remote",
+      "url": "https://mcp2.readwise.io/mcp",
+      "description": "Readwise's own MCP server, for Readwise and Reader",
+      "oauth": true
+    }
+  }
+}

@@ -568,7 +568,8 @@ export function createConfigurationTools(port: ConfigurationPort, session: Route
       label: "Update Noesis configuration",
       description:
         "Change Noesis's configuration with one partial patch of agent, agents, context, titles, reflection, review, unattended, server, and webhooks fields. null clears a field so its default applies; for agents it inherits the foreground route, for the provider and model of titles and review it uses the session's own, and for reflection the foreground route. A change to review always asks the user. Provider and model IDs are checked against providers.list. Returns the previous and new effective values, fields still overridden by command-line or environment settings, and provider sign-in status for routes that need it.",
-      inputSchema: NoesisConfigPatchSchema,
+      // skills.set_enabled and integrations.configure change the others, which also know what is there.
+      inputSchema: NoesisConfigPatchSchema.omit({ skills: true, integrations: true }),
       outputSchema: ConfigUpdateOutputSchema,
       effect: () => ({ effect: "write", resource: "config:noesis", estimatedCost: 0 }),
       execute: async (patch, context) => {

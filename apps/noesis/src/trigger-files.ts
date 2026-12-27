@@ -1,6 +1,6 @@
 import { lstat, mkdir, readdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
 import { basename, isAbsolute, join } from "node:path";
-import { frontmatterValue, readFrontmatter } from "@noesis/domain";
+import { frontmatterValue, type JsonValue, JsonValueSchema, readFrontmatter } from "@noesis/domain";
 import { REFLECTION_TRIGGER } from "@noesis/workspace";
 import { Cron } from "croner";
 import { SecretNameSchema } from "./secrets.ts";
@@ -50,7 +50,26 @@ export type WebhookConditions = z.output<typeof ConditionsSchema>;
 export const TriggerNotifySchema = z.enum(["always", "failures", "never"]);
 export const MAX_DESCRIPTION_CHARACTERS = 200;
 
+/** The input of a Program, as JSON on one line. */
+const ProgramInputSchema = z.string().transform((text, context): JsonValue => {
+  try {
+    return JsonValueSchema.parse(JSON.parse(text));
+  } catch {
+    context.addIssue({ code: "custom", message: 'must be JSON on one line, such as {"days": 7}' });
+    return z.NEVER;
+  }
+});
+
 const common = {
+  /**
+   * A workflow-mode Program that runs in place of the model. Only an output other than null starts the
+   * model, with the prompt of the file.
+   */
+  program: z
+    .string()
+    .regex(/^[a-z][a-z0-9-]{0,63}$/u, "must be the name of a saved Program")
+    .exactOptional(),
+  input: ProgramInputSchema.exactOptional(),
   /** One line about what the trigger is for. */
   description: z.string().trim().exactOptional(),
   notify: TriggerNotifySchema.default("always"),
@@ -100,6 +119,8 @@ const TriggerSettingsSchema = z.discriminatedUnion("source", [
     /** Until when it waits for that delivery. Then it runs once without one. */
     at: z.string().exactOptional(),
     timezone,
+    /** A Program that goes on by itself. Its deliveries are signals to that run, and no turn starts. */
+    run: z.string().min(1).max(100).exactOptional(),
     ...common,
   }),
 ]);
@@ -304,7 +325,15 @@ export function parseTriggerFile(path: string, text: string): TriggerFile {
         .join("; "),
     );
   const prompt = document.body.trim();
-  if (!prompt) return invalid("The prompt below the frontmatter is empty");
+  const { program, input } = parsed.data;
+  const run = parsed.data.source === "webhook" ? parsed.data.run : undefined;
+  if (input !== undefined && program === undefined) return invalid("input: only a program has one");
+  if (run !== undefined && (program !== undefined || (parsed.data.source === "webhook" && parsed.data.once)))
+    return invalid("run: a webhook that signals a run has no program and no once");
+  if (program !== undefined && name === REFLECTION_TRIGGER)
+    return invalid("program: reflection is work for the model");
+  if (!prompt && program === undefined && run === undefined)
+    return invalid("The prompt below the frontmatter is empty");
   if (prompt.length > PROMPT_CHARACTERS)
     return invalid(`The prompt is longer than ${PROMPT_CHARACTERS.toLocaleString("en")} characters`);
   if (name === REFLECTION_TRIGGER && parsed.data.source !== "cron")

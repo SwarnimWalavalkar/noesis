@@ -166,6 +166,22 @@ A task that runs when Noesis stops or crashes goes on at the next start, by the 
 
 The code of an `execute` does not go on. When it waited for an agent, its result names the wait that was cut off and says that the agent goes on. The parent can join the same `taskId` again or leave it, and then the result arrives as a notice.
 
+## Programs that go on by themselves
+
+A workflow-mode Program can outlive the turn that started it. `programs.run({ mode: "workflow", …, detached: true })` returns the ID of the run at once, and a run that waits goes on in the same way.
+
+A phase waits by returning `noesis.wait({ until, signal, value, again })`. It needs a time, the name of a signal, or both. Then the next phase starts with `value`, or with `again: true` the same one. `run.wake` tells it what came. Nothing runs while it waits, so a Program can wait for months.
+
+A signal comes from `programs.signal`, or from a webhook trigger with `run: RUN_ID`. It is stored before it is acknowledged, kept when it comes too early, and taken once for each ID.
+
+- The output starts a turn in the session that started the run, as data after the `prompt` that was given to `programs.run`. `null` says nothing. An empty prompt shows the output without a model.
+- When the end of the process cuts a phase off, it runs again from its start at the next start. Completed tool calls give their recorded results. An effect that had begun and has no result stops the run, and so does the fourth cut of one phase. Code outside of `tools`, such as a `fetch`, happens again. When the tools of Noesis also changed in between, for example through an update, a phase that was cut stops too. One that waited goes on.
+- A phase that fails stops the run and is reported. `programs.resume` runs it again, with a corrected input when one is given. `programs.cancel` ends it.
+- A run keeps the permissions, the project, and the model route of the turn that started it. The [action reviewer](configuration.md#review-the-agents-actions) judges its actions as actions of that turn.
+- A phase takes a place under `unattended.maxConcurrent`, and a wait takes none. `/pause` holds a phase before its next tool call.
+
+`programs.runs({ everywhere: true })` and `noesis server status` list them.
+
 ## Model routing
 
 The default subagent provider, model, and thinking level come from `agents` in `config.json`. Omitted fields inherit the foreground `agent` configuration. See the [configuration example](configuration.md#configure-models-and-context).

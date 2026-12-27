@@ -4,6 +4,7 @@ import {
   clientPortError,
   hasErrorCode,
   type CapabilityManagementIntent,
+  type IntegrationChange,
   type LearningActivitySummary,
   type LearningInspection,
   type McpMutationIntent,
@@ -24,8 +25,13 @@ import {
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, realpath, stat } from "node:fs/promises";
 import { resolveAttachmentHistory } from "./attachment-history.ts";
+import {
+  createDetachedPrograms,
+  type DetachedPrograms,
+  type DetachedProgramsOptions,
+} from "./detached-programs.ts";
 import { readInterruptedExecution } from "./interrupted-execution.ts";
-import { isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type {
   AgentMessage,
@@ -182,6 +188,7 @@ import {
 import {
   createWorkspaceStore,
   type CodeExecutionRecord,
+  type DetachedRunRecord,
   type AgentMailboxMessageRecord,
   type MessageRecord,
   type NoesisWorkspaceStore,
@@ -214,6 +221,8 @@ import {
 } from "./action-review.ts";
 import {
   createUnattendedWork,
+  isProgramItem,
+  programItemId,
   homeOptionFor,
   SILENT,
   triggeredTurnPrompt,
@@ -222,7 +231,7 @@ import {
 } from "./unattended.ts";
 import { prepareTriggersDirectory } from "./trigger-files.ts";
 import { createSecrets, createSecretTools } from "./secrets.ts";
-import { MAX_DELIVERY_BYTES, renderDelivery, type WebhookReceiver } from "./webhooks.ts";
+import { MAX_DELIVERY_BYTES, renderDelivery, renderProgramResult, type WebhookReceiver } from "./webhooks.ts";
 import { createConfigurationTools, reviewRoute, type ConfigurationPort } from "./config-tools.ts";
 import { createSessionTools, SessionTitleSchema, type SessionPort } from "./session-tools.ts";
 import {
@@ -242,7 +251,7 @@ import { createCapabilityTools } from "./capability-tools.ts";
 import {
   createCapabilityProgramLibrary,
   createTurnProgramLibrary,
-  compileSkillFolderPrograms,
+  compileFolderPrograms,
   findPinnedWorkflowRevision,
   findScriptRevision,
   findWorkflowRevision,
@@ -265,7 +274,14 @@ import {
   reconcileStoredWorkflows,
 } from "./program-library.ts";
 import { loadLearningAuditSnapshot } from "./learning-audit-read-model.ts";
-import type { ApplicationMcpIntegration } from "./mcp-integration.ts";
+import { type ApplicationMcpIntegration } from "./mcp-integration.ts";
+import {
+  createIntegrationSettingTools,
+  createIntegrationsView,
+  createIntegrationTools,
+} from "./integration-tools.ts";
+import type { Integrations } from "./integrations.ts";
+import { createSkillSettings, createSkillSettingTools } from "./skill-settings.ts";
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf8", { fatal: true });
 const SHUTDOWN_GRACE_MS = 250;
@@ -476,6 +492,34 @@ function frozenFolderPrograms(selection: FrozenTurnPlan["selectedCapabilities"][
     ),
   });
 }
+/** How far a workflow run got. One that has not ended goes on without the call that started it. */
+type WorkflowProgress = {
+  readonly runId: string;
+  readonly workflowRevision: number;
+} & (
+  | { readonly status: "completed"; readonly value: JsonValue }
+  | { readonly status: "running" | "waiting" }
+);
+/** What a run that goes on by itself does now, for `programs.runs`. */
+const describeDetachedRun = (run: DetachedRunRecord | undefined) =>
+  run
+    ? {
+        state: run.state === "told" ? ("over" as const) : run.state,
+        waits: run.state === "waiting" ? { until: run.until ?? null, signal: run.signal ?? null } : null,
+      }
+    : null;
+/** The call that a trigger's turn makes in place of the model. The digest of past turns knows it by this. */
+const PROGRAM_CALL_SUFFIX = ":program";
+/** What a Program left, for a person: its text, or its data as it is. */
+const displayOutput = (output: JsonValue): string =>
+  typeof output === "string" ? output : JSON.stringify(output, null, 2);
+const workflowProgress = (progress: WorkflowProgress) => ({
+  runId: progress.runId,
+  programRevision: progress.workflowRevision,
+  status: progress.status,
+  /** Null until the run has ended. */
+  value: progress.status === "completed" ? progress.value : null,
+});
 function withoutWorkflowTerminalFields(
   record: WorkflowRunRecord,
 ): Omit<WorkflowRunRecord, "error" | "completedAt"> {
@@ -513,6 +557,7 @@ export interface ApplicationRuntime extends NoesisClientPort {
 /** What only one project has. Everything else in the runtime is shared by all of them. */
 export interface ProjectServices {
   readonly skills?: PiSkillLibrary;
+  readonly integrations?: Integrations;
   readonly mcp?: ApplicationMcpIntegration;
 }
 interface ProjectContext {
@@ -613,6 +658,7 @@ const projectPermissions = (project: ProjectRef, triggers: string): PermissionMa
       "capability:*",
       "program:*",
       "skill:*",
+      "integration:*",
       "noesis-history:*",
       "reflection:*",
       "mcp:*",
@@ -1559,6 +1605,7 @@ export async function createApplicationRuntimeComposition(
   const sessionEvents = createSessionEventLog();
   /** Assigned once the interaction controller exists; wakes an idle session for pending reminders. */
   let wakeForCollaboration: (sessionId: string) => boolean = () => false;
+  let detachedPrograms: DetachedPrograms | undefined;
   /** Assigned once the interaction controller exists. No work runs before. */
   let unattended: UnattendedWork | undefined;
   const countSpending = async (sessionId: string, usage: AgentUsage): Promise<void> =>
@@ -1716,7 +1763,20 @@ export async function createApplicationRuntimeComposition(
       await askReviewer(sessionId, messages, signal, ReviewVerdictSchema),
     pauseTimeLimits,
   });
-  const prepareCodeExecution: PiCodeExecutionAdapter["prepare"] = async (plan, signal, resources) => {
+  type PrepareWork = PiCodeExecutionAdapter["prepare"];
+  /**
+   * Builds what a turn's code can do. With `detached`, it does that for a Program that goes on without
+   * the turn, so nothing it records belongs to the turn, which may be over or running.
+   */
+  const prepareWork = async (
+    plan: Parameters<PrepareWork>[0],
+    signal: Parameters<PrepareWork>[1],
+    resources: Parameters<PrepareWork>[2],
+    detached?: {
+      readonly runId: string;
+      readonly call: <Result>(call: () => Promise<Result>) => Promise<Result>;
+    },
+  ) => {
     const { project } = plan;
     if (!project) throw new Error(`Frozen turn plan ${plan.planId} names no project`);
     const origin = await workOrigin(plan);
@@ -1725,7 +1785,8 @@ export async function createApplicationRuntimeComposition(
     // ordinary one, except that in a dry run nothing happens that the user did not ask for there.
     const isPassTurn = reader.trigger === REFLECTION_TRIGGER && startedBy === "trigger";
     const isDryRun = reader.dryRun !== undefined;
-    const callsBefore = continuedTurns.get(plan.turnId);
+    const callsBefore = detached ? undefined : continuedTurns.get(plan.turnId);
+    const codeOwner = plan.subAgentActor || detached ? undefined : { turnId: plan.turnId };
     const dryRun = isDryRun ? { madeBefore: await digest.capabilitiesMadeBefore(reader) } : undefined;
     const hasRead = async (turnId: string): Promise<boolean> => await digest.hasRead(plan, turnId);
     const refuseFlagged = isDryRun
@@ -1758,7 +1819,10 @@ export async function createApplicationRuntimeComposition(
         .finish(),
     );
     const review = isDryRun ? reviewForDryRun(reviewAction) : reviewAction;
-    const { mcp } = await openProject(project);
+    const services = await openProject(project);
+    const { mcp, integrations, skills: skillLibrary } = services;
+    // Frozen for the turn, like the skills and the servers that they bring.
+    const activeIntegrations = (await integrations?.active()) ?? [];
     const projectOwner = projectProgramOwner(project);
     await reconcileStoredScripts(workspace, projectOwner);
     await reconcileStoredWorkflows(workspace, projectOwner);
@@ -1770,6 +1834,8 @@ export async function createApplicationRuntimeComposition(
           history,
           authorization: Object.freeze({ currentSessionId: plan.sessionId }),
         }).definitions;
+    // An integration may have been added or taken away by any means. One that cannot be read waits.
+    await mcp?.syncIntegrationServers().catch(() => undefined);
     await mcp?.host.refreshDiscovery(signal);
     const mcpTools = mcp
       ? createMcpToolDefinitions(mcp.host, {
@@ -1797,6 +1863,18 @@ export async function createApplicationRuntimeComposition(
         capabilityRevisionIds: [capabilityRevisionId],
         loadedAt: new Date().toISOString(),
       });
+    /** Makes the Programs of an integration reachable. One of the project comes before a global one. */
+    const loadIntegrationPrograms = async (name: string) => {
+      const integration = activeIntegrations.find((candidate) => candidate.name === name);
+      if (!integration) return undefined;
+      const programs = await compileFolderPrograms(workspace, {
+        owner: { integration: name },
+        directory: integration.directory,
+        sessionId: plan.sessionId,
+      });
+      turnPrograms.loadFolder(programs);
+      return programs;
+    };
     /** Makes one skill's or Capability's folder Programs reachable. Reports what it made reachable. */
     const loadSkillFolder = async (skillName: string) => {
       const selection = plan.selectedCapabilities.find(
@@ -1810,13 +1888,21 @@ export async function createApplicationRuntimeComposition(
       }
       const skill = resources?.skills.find((candidate) => candidate.name === skillName);
       if (!skill || skill.capabilityRevision) return undefined;
-      const programs = await compileSkillFolderPrograms(workspace, {
-        skillName,
-        skillFilePath: skill.filePath,
+      const programs = await compileFolderPrograms(workspace, {
+        owner: { skillName },
+        directory: dirname(skill.filePath),
         sessionId: plan.sessionId,
       });
       turnPrograms.loadFolder(programs);
-      return programs;
+      // The skill of an integration tells how to use its Programs.
+      const around = activeIntegrations.find(({ directory }) =>
+        skill.filePath.startsWith(join(directory, "skills", sep)),
+      );
+      const beside = around && (await loadIntegrationPrograms(around.name));
+      return {
+        scripts: [...programs.scripts, ...(beside?.scripts ?? [])],
+        workflows: [...programs.workflows, ...(beside?.workflows ?? [])],
+      };
     };
     // What the turn loaded before a restart stays loaded.
     for (const call of callsBefore?.values() ?? []) {
@@ -1877,26 +1963,35 @@ export async function createApplicationRuntimeComposition(
       readonly mode: "script" | "workflow";
       readonly name: string;
       readonly skill?: string | undefined;
+      readonly integration?: string | undefined;
       readonly definitionRevisionId?: string | undefined;
       readonly scope?: "project" | "global" | undefined;
     };
-    /** The exact revision a programs.run call runs. Loads the folder of a named skill. */
+    /** The exact revision a programs.run call runs. Loads the folder of a named skill or integration. */
     const resolveProgramRun = async (
       request: ProgramRunRequest,
     ): Promise<StoredScriptProgram | StoredWorkflowProgram> => {
-      const { mode, name, skill, definitionRevisionId } = request;
-      if (skill && request.scope) throw new Error("Pass skill or scope to programs.run, not both");
+      const { mode, name, skill, integration, definitionRevisionId } = request;
+      if ([skill, integration, request.scope].filter((given) => given !== undefined).length > 1)
+        throw new Error("Pass only one of skill, integration, and scope to programs.run");
       if (skill && !(await loadSkillFolder(skill)))
         throw new Error(`Unknown skill ${skill} for Program ${name}`);
-      const runOwner = skill ? undefined : programRunOwner(request);
+      if (integration && !(await loadIntegrationPrograms(integration)))
+        throw new Error(`There is no integration ${integration} that is on for Program ${name}`);
+      const runOwner = skill || integration ? undefined : programRunOwner(request);
       const ownedHere = (candidate: ProgramOwner) =>
         runOwner
           ? candidate.kind === runOwner.kind &&
             (candidate.kind !== "folder" ||
               runOwner.kind !== "folder" ||
               candidate.folderId === runOwner.folderId)
-          : candidate.kind === "folder" && candidate.skillName === skill;
-      const lookup: ProgramLookup = skill ? { skill } : { scope: runOwner?.kind ?? "project" };
+          : candidate.kind === "folder" &&
+            (skill ? candidate.skillName === skill : candidate.integration === integration);
+      const lookup: ProgramLookup = skill
+        ? { skill }
+        : integration
+          ? { integration }
+          : { scope: runOwner?.kind ?? "project" };
       const saved = runOwner && runOwner.kind !== "folder" ? runOwner.kind : undefined;
       const stored =
         mode === "workflow"
@@ -1910,7 +2005,7 @@ export async function createApplicationRuntimeComposition(
             : turnPrograms.script(name, lookup);
       if (!stored)
         throw new Error(
-          `Unknown ${mode}-mode Program ${name}${definitionRevisionId ? ` revision ${definitionRevisionId}` : ""} in ${skill ? `skill ${skill}` : (runOwner?.kind ?? "project")}`,
+          `Unknown ${mode}-mode Program ${name}${definitionRevisionId ? ` revision ${definitionRevisionId}` : ""} in ${skill ? `skill ${skill}` : integration ? `integration ${integration}` : (runOwner?.kind ?? "project")}`,
         );
       return stored;
     };
@@ -1972,6 +2067,7 @@ export async function createApplicationRuntimeComposition(
     const activeExecutionSessionViews = new Map<string, Map<string, RuntimeExecutionContextDocument>>();
     /** The workflow run whose pins govern session views opened by an active execution. */
     const activeExecutionWorkflowRuns = new Map<string, string>();
+    const phaseExecutions = new Set<string>();
     const activeExecutionEventSinks = new Map<
       string,
       Parameters<Awaited<ReturnType<PiCodeExecutionAdapter["prepare"]>>["execute"]>[3]
@@ -2057,7 +2153,7 @@ export async function createApplicationRuntimeComposition(
             readonly parentToolCallId?: string;
             readonly subAgentAncestor?: boolean;
           },
-          validateResult?: (value: JsonValue) => JsonValue,
+          validateResult?: (value: JsonValue, wait: CodeExecutionResult["wait"]) => JsonValue,
           program?: NonNullable<CodeExecutionRecord["program"]>,
         ) => Promise<CodeExecutionResult>)
       | undefined;
@@ -2074,14 +2170,15 @@ export async function createApplicationRuntimeComposition(
             readonly callId: string;
             readonly signal: AbortSignal;
           },
-          existingRunId?: string,
-          resumeValue?: JsonValue,
-        ) => Promise<{
-          readonly runId: string;
-          readonly workflowRevision: number;
-          readonly status: "completed";
-          readonly value: JsonValue;
-        }>)
+          run?: {
+            /** The run to go on with, and another input for the phase that failed. */
+            readonly runId?: string;
+            readonly correction?: JsonValue | undefined;
+            /** `start`: only stores a run that goes on by itself. `advance`: goes on with one that does. */
+            readonly detached?: "start" | "advance";
+            readonly prompt?: string | undefined;
+          },
+        ) => Promise<WorkflowProgress>)
       | undefined;
     const programCoreTools = Object.freeze([
       defineTool({
@@ -2095,6 +2192,7 @@ export async function createApplicationRuntimeComposition(
             mode: z.enum(["script", "workflow"]),
             scope: ProgramScopeSchema,
             skill: z.string().nullable(),
+            integration: z.string().nullable(),
             shadowed: z.boolean(),
             name: z.string(),
             description: z.string(),
@@ -2113,7 +2211,8 @@ export async function createApplicationRuntimeComposition(
             ...turnPrograms.scripts().map(({ manifest, definitionRevision, owner }) => ({
               mode: "script" as const,
               scope: owner.kind,
-              skill: owner.kind === "folder" ? owner.skillName : null,
+              skill: owner.kind === "folder" ? (owner.skillName ?? null) : null,
+              integration: owner.kind === "folder" ? (owner.integration ?? null) : null,
               shadowed: turnPrograms.isShadowed("script", owner, manifest.name),
               name: manifest.name,
               description: manifest.description,
@@ -2124,7 +2223,8 @@ export async function createApplicationRuntimeComposition(
             ...turnPrograms.workflows().map(({ manifest, definitionRevision, owner }) => ({
               mode: "workflow" as const,
               scope: owner.kind,
-              skill: owner.kind === "folder" ? owner.skillName : null,
+              skill: owner.kind === "folder" ? (owner.skillName ?? null) : null,
+              integration: owner.kind === "folder" ? (owner.integration ?? null) : null,
               shadowed: turnPrograms.isShadowed("workflow", owner, manifest.name),
               name: manifest.name,
               description: manifest.description,
@@ -2447,12 +2547,13 @@ export async function createApplicationRuntimeComposition(
         name: "programs.run",
         label: "Run program",
         description:
-          "Run one Program with JSON-schema-validated input and output. Pass a name to use the revision that name had when this turn started: a loaded skill's Program first, then project, then global. Pass skill to choose one skill's Program, which also loads that skill's folder, or scope to choose the global Program when a project Program shadows its name. Pass definitionRevisionId to run that exact immutable revision, including one skills.load returned. The result reports the exact revision that ran. Programs run under the current authority and fail when a required tool is unavailable.",
+          "Run one Program with JSON-schema-validated input and output. Pass a name to use the revision that name had when this turn started: a loaded skill's or integration's Program first, then project, then global. Pass skill to choose one skill's Program, which also loads that skill's folder, integration to choose one of an integration by its name, or scope to choose the global Program when a project Program shadows its name. Pass definitionRevisionId to run that exact immutable revision, including one skills.load returned. The result reports the exact revision that ran. Programs run under the current authority and fail when a required tool is unavailable. In workflow mode, detached: true starts a run that goes on without this turn, also after a restart, and returns its runId at once. A run whose phase returns noesis.wait goes on the same way and gives status waiting. When it ends, its output starts a turn in this session, except null, which says nothing. prompt says what that turn should do with the output, and an empty prompt only shows the output to the user.",
         inputSchema: z.discriminatedUnion("mode", [
           z.strictObject({
             mode: z.literal("script"),
             name: z.string().regex(/^[a-z][a-z0-9-]{0,63}$/u),
             skill: z.string().min(1).optional(),
+            integration: z.string().min(1).optional(),
             definitionRevisionId: z.string().min(1).optional(),
             scope: z.enum(["project", "global"]).optional(),
             input: JsonValueSchema,
@@ -2461,9 +2562,12 @@ export async function createApplicationRuntimeComposition(
             mode: z.literal("workflow"),
             name: z.string().regex(/^[a-z][a-z0-9-]{0,63}$/u),
             skill: z.string().min(1).optional(),
+            integration: z.string().min(1).optional(),
             definitionRevisionId: z.string().min(1).optional(),
             scope: z.enum(["project", "global"]).optional(),
             input: JsonValueSchema,
+            detached: z.boolean().optional(),
+            prompt: z.string().max(20_000).optional(),
           }),
         ]),
         outputSchema: z.discriminatedUnion("mode", [
@@ -2483,7 +2587,7 @@ export async function createApplicationRuntimeComposition(
             definitionRevisionId: z.string(),
             runId: z.string(),
             programRevision: z.number().int().positive(),
-            status: z.literal("completed"),
+            status: z.enum(["completed", "running", "waiting"]),
             value: JsonValueSchema,
           }),
         ]),
@@ -2491,7 +2595,7 @@ export async function createApplicationRuntimeComposition(
         // Naming a skill loads its folder when the call runs, so the skill itself is the resource.
         effect: (request) => ({
           effect: "execute",
-          resource: `program:${request.skill ? `skill:${request.skill}` : programResourceOwner(programRunOwner(request))}:${request.mode}:${request.name}:run`,
+          resource: `program:${request.skill ? `skill:${request.skill}` : request.integration ? `integration:${request.integration}` : programResourceOwner(programRunOwner(request))}:${request.mode}:${request.name}:run`,
           estimatedCost: 1,
         }),
         program: async (request, context) => {
@@ -2500,19 +2604,29 @@ export async function createApplicationRuntimeComposition(
           return await programCode(stored);
         },
         execute: async ({ input, ...request }, context) => {
+          const { detached: startDetached = false, prompt } =
+            request.mode === "workflow" ? request : { prompt: undefined };
+          if (prompt !== undefined && !startDetached) throw new Error("Pass prompt only with detached: true");
+          if (
+            startDetached &&
+            (isDryRun || plan.subAgentActor || subAgentExecutionIds.has(context.executionId))
+          )
+            throw new Error("Only a turn of the session can start a Program that goes on without it.");
           const stored = reviewedPrograms.get(context.callId) ?? (await resolveProgramRun(request));
           reviewedPrograms.delete(context.callId);
           if (!isScriptProgram(stored)) {
             if (!runWorkflow) throw new Error("Workflow runtime is not initialized");
-            const result = await runWorkflow(stored, input, context);
+            const result = await runWorkflow(
+              stored,
+              input,
+              context,
+              startDetached ? { detached: "start", prompt } : undefined,
+            );
             return {
               mode: "workflow" as const,
               scope: stored.owner.kind,
               definitionRevisionId: stored.definitionRevision.revisionId,
-              runId: result.runId,
-              programRevision: result.workflowRevision,
-              status: result.status,
-              value: result.value,
+              ...workflowProgress(result),
             };
           }
           const { manifest, definitionRevision, owner } = stored;
@@ -2530,7 +2644,7 @@ export async function createApplicationRuntimeComposition(
               signal: context.signal,
               agentContext: codeExecutionAgentContext(plan),
             } as const)
-              .addOptional(!plan.subAgentActor ? { turnId: plan.turnId } : undefined)
+              .addOptional(codeOwner)
               .finish(),
             context.parentExecutionId,
             undefined,
@@ -2556,8 +2670,9 @@ export async function createApplicationRuntimeComposition(
       defineTool({
         name: "programs.runs",
         label: "List Program runs",
-        description: "List script- and workflow-mode Program runs in this session.",
-        inputSchema: z.strictObject({}),
+        description:
+          "List script- and workflow-mode Program runs in this session. With everywhere: true, list the runs of every session that go on by themselves and are not over. waits says what a run waits for, and stopped that a phase failed and only programs.resume goes on.",
+        inputSchema: z.strictObject({ everywhere: z.boolean().optional() }),
         outputSchema: z.array(
           z.discriminatedUnion("mode", [
             z.strictObject({
@@ -2582,6 +2697,16 @@ export async function createApplicationRuntimeComposition(
               currentPhase: z.number().int().nonnegative(),
               createdAt: z.string(),
               updatedAt: z.string(),
+              sessionId: z.string(),
+              error: z.string().nullable(),
+              detached: z
+                .strictObject({
+                  state: z.enum(["ready", "waiting", "stopped", "over"]),
+                  waits: z
+                    .strictObject({ until: z.string().nullable(), signal: z.string().nullable() })
+                    .nullable(),
+                })
+                .nullable(),
             }),
           ]),
         ),
@@ -2590,12 +2715,27 @@ export async function createApplicationRuntimeComposition(
           resource: `program:${project.projectId}:runs:${plan.sessionId}`,
           estimatedCost: 0,
         }),
-        execute: async () => {
-          const [executions, workflowRuns] = await Promise.all([
-            workspace.operational.codeExecutions.listForSession(plan.sessionId),
-            workspace.operational.workflows.listRunsForSession(plan.sessionId),
-          ]);
-          const visibleRuns = workflowRuns.filter((run) => workflowRunVisibleInProject(project, run));
+        execute: async ({ everywhere = false }) => {
+          const open = everywhere ? await workspace.operational.detachedRuns.listOpen() : [];
+          const [executions, workflowRuns] = everywhere
+            ? [
+                [],
+                (
+                  await Promise.all(
+                    open.map(async ({ runId }) => await workspace.operational.workflows.getRun(runId)),
+                  )
+                ).flatMap((run) => run ?? []),
+              ]
+            : await Promise.all([
+                workspace.operational.codeExecutions.listForSession(plan.sessionId),
+                workspace.operational.workflows.listRunsForSession(plan.sessionId),
+              ]);
+          const visibleRuns = everywhere
+            ? workflowRuns
+            : workflowRuns.filter((run) => workflowRunVisibleInProject(project, run));
+          const detachedRuns = await Promise.all(
+            visibleRuns.map(async ({ runId }) => await workspace.operational.detachedRuns.get(runId)),
+          );
           const runOwners = await Promise.all(
             visibleRuns.map(
               async (run) =>
@@ -2643,8 +2783,70 @@ export async function createApplicationRuntimeComposition(
               currentPhase: run.currentPhase,
               createdAt: run.createdAt,
               updatedAt: run.updatedAt,
+              sessionId: run.sessionId,
+              error: run.error ?? null,
+              detached: describeDetachedRun(detachedRuns[index]),
             })),
           ].sort((left, right) => left.createdAt.localeCompare(right.createdAt));
+        },
+      }),
+      defineTool({
+        name: "programs.signal",
+        label: "Signal Program",
+        description:
+          "Send a signal to a Program that goes on by itself, in any session. A phase that waits for this name goes on with value as run.wake.value. A signal that comes before the wait is kept for it. The same id is taken once, so pass one when the signal may be sent again.",
+        inputSchema: z.strictObject({
+          runId: z.string().min(1),
+          name: z.string().min(1).max(200),
+          value: JsonValueSchema.optional(),
+          id: z.string().min(1).max(200).optional(),
+        }),
+        outputSchema: z.strictObject({ status: z.enum(["accepted", "repeated"]) }),
+        effect: ({ runId }) => ({
+          effect: "write",
+          resource: `program:run:${runId}:signal`,
+          estimatedCost: 0,
+        }),
+        execute: async ({ runId, name, value, id }, context) => {
+          const status = await workspace.operational.detachedRuns.signal({
+            runId,
+            name,
+            // A call that is made again after a restart is the same signal.
+            signalId: id ?? context.callId,
+            value: value ?? null,
+            receivedAt: now().toISOString(),
+          });
+          if (status === "accepted" || status === "repeated") {
+            detachedPrograms?.check();
+            return { status };
+          }
+          throw new Error(
+            status === "over"
+              ? `Run ${runId} is over.`
+              : status === "full"
+                ? `Run ${runId} has too many signals that no phase took.`
+                : `There is no run ${runId} that goes on by itself.`,
+          );
+        },
+      }),
+      defineTool({
+        name: "programs.cancel",
+        label: "Cancel Program",
+        description:
+          "End a Program that goes on by itself, in any session. What it did stays done, and it says nothing more.",
+        inputSchema: z.strictObject({ runId: z.string().min(1) }),
+        outputSchema: z.strictObject({ status: z.enum(["cancelled", "over"]) }),
+        effect: ({ runId }) => ({
+          effect: "write",
+          resource: `program:run:${runId}:cancel`,
+          estimatedCost: 0,
+        }),
+        execute: async ({ runId }) => {
+          if (runId === detached?.runId)
+            throw new Error("A run cannot cancel itself. Return null to end it.");
+          if (!(await workspace.operational.detachedRuns.get(runId)))
+            throw new Error(`There is no run ${runId} that goes on by itself.`);
+          return { status: (await detachedPrograms?.cancel(runId)) ? "cancelled" : "over" };
         },
       }),
       defineTool({
@@ -2661,7 +2863,7 @@ export async function createApplicationRuntimeComposition(
           definitionRevisionId: z.string(),
           runId: z.string(),
           programRevision: z.number().int().positive(),
-          status: z.literal("completed"),
+          status: z.enum(["completed", "running", "waiting"]),
           value: JsonValueSchema,
         }),
         effect: ({ runId }) => ({
@@ -2685,6 +2887,20 @@ export async function createApplicationRuntimeComposition(
         execute: async ({ runId, correction }, context) => {
           const run = await workspace.operational.workflows.getRun(runId);
           if (!run) throw new Error(`Unknown workflow run ${runId}`);
+          if (await workspace.operational.detachedRuns.get(runId)) {
+            if (!(await workspace.operational.detachedRuns.resume(runId, correction)))
+              throw new Error(
+                `Workflow run ${runId} goes on by itself and has not stopped. programs.signal ends a wait for a signal.`,
+              );
+            return {
+              mode: "workflow" as const,
+              definitionRevisionId: run.definitionRevisionId,
+              runId,
+              programRevision: run.workflowRevision,
+              status: "running" as const,
+              value: null,
+            };
+          }
           if (run.sessionId !== plan.sessionId)
             throw new Error(`Workflow run ${runId} belongs to another session`);
           if (run.projectId !== project.projectId)
@@ -2711,14 +2927,11 @@ export async function createApplicationRuntimeComposition(
           );
           if (!stored) throw new Error(`Pinned workflow revision ${run.definitionRevisionId} is missing`);
           if (!runWorkflow) throw new Error("Workflow runtime is not initialized");
-          const result = await runWorkflow(stored, run.input, context, runId, correction);
+          const result = await runWorkflow(stored, run.input, context, { runId, correction });
           return {
             mode: "workflow" as const,
             definitionRevisionId: run.definitionRevisionId,
-            runId: result.runId,
-            programRevision: result.workflowRevision,
-            status: result.status,
-            value: result.value,
+            ...workflowProgress(result),
           };
         },
       }),
@@ -2791,7 +3004,7 @@ export async function createApplicationRuntimeComposition(
                       signal: context.signal,
                       agentContext: codeExecutionAgentContext(plan),
                     } as const)
-                      .addOptional(!plan.subAgentActor ? { turnId: plan.turnId } : undefined)
+                      .addOptional(codeOwner)
                       .finish(),
                     context.parentExecutionId,
                     undefined,
@@ -2845,7 +3058,9 @@ export async function createApplicationRuntimeComposition(
                   inputAdapter.unwrap(JsonValueSchema.parse(input)),
                   context,
                 );
-                return result.value;
+                return result.status === "completed"
+                  ? result.value
+                  : { runId: result.runId, status: result.status };
               },
             }),
           ];
@@ -3605,15 +3820,24 @@ export async function createApplicationRuntimeComposition(
             projectDirectory: project.root,
           })
         : []),
+      ...(integrations ? createIntegrationSettingTools(integrations) : []),
+      ...(!plan.subAgentActor && mcp && integrations
+        ? createIntegrationTools(integrations, mcp.syncIntegrationServers)
+        : []),
+      ...(!plan.subAgentActor && skillLibrary
+        ? createSkillSettingTools(createSkillSettings(options.config.home), skillLibrary.folders)
+        : []),
       ...createSecretTools({
         home: options.config.home,
         homeOption: homeOptionFor(options.config.home),
         // A turn is attended only when a person or a client submitted the item that started it.
         unattendedReason: plan.subAgentActor
           ? "A subagent cannot ask the user for a secret."
-          : startedBy !== "user"
-            ? "Nobody at a client started this turn, so nobody is there to answer."
-            : undefined,
+          : detached
+            ? "This Program runs on its own, so nobody is there to answer."
+            : startedBy !== "user"
+              ? "Nobody at a client started this turn, so nobody is there to answer."
+              : undefined,
         origin,
         canPresent: requests.canPresent,
         ask: requests.ask.elicitForm,
@@ -3657,7 +3881,11 @@ export async function createApplicationRuntimeComposition(
       search: broker.search,
       describe: broker.describe,
       invoke: async (...arguments_: Parameters<ToolBroker["invoke"]>) => {
-        const result = await broker.invoke(...arguments_);
+        const invoke = async () => await broker.invoke(...arguments_);
+        // What a call runs inside is part of that call.
+        const result = await (detached && phaseExecutions.has(arguments_[2].executionId)
+          ? detached.call(invoke)
+          : invoke());
         if (arguments_[0] === "programs.save" && result.ok) {
           const saved = ProgramSaveResultSchema.parse(result.value);
           if (
@@ -3864,7 +4092,7 @@ export async function createApplicationRuntimeComposition(
               event.name !== "noesis.search" && event.name !== "noesis.describe",
             );
         });
-        const value = validateResult ? validateResult(result.value) : result.value;
+        const value = validateResult ? validateResult(result.value, result.wait) : result.value;
         const validatedResult = Object.freeze({ ...result, value });
         const logArtifacts = await persistLogs(result.stdout, result.stderr);
         await workspace.operational.codeExecutions.put({
@@ -3897,7 +4125,9 @@ export async function createApplicationRuntimeComposition(
         subAgentExecutionIds.delete(executionId);
       }
     };
-    runWorkflow = async (stored, input, context, existingRunId, resumeValue) => {
+    runWorkflow = async (stored, input, context, run = {}) => {
+      const { runId: existingRunId, detached: detachedMode } = run;
+      const isDetached = detachedMode === "advance";
       const { manifest, definitionRevision } = stored;
       z.fromJSONSchema(manifest.inputSchema).parse(input);
       for (const phase of manifest.phases) {
@@ -3917,39 +4147,46 @@ export async function createApplicationRuntimeComposition(
         throw new Error(`Workflow run ${existing.runId} belongs to another session`);
       if (existing?.projectId !== undefined && existing.projectId !== project.projectId)
         throw new Error(`Workflow run ${existing.runId} belongs to another project`);
+      const going =
+        existing && isDetached ? await workspace.operational.detachedRuns.get(existing.runId) : undefined;
+      const resumeValue = going ? going.correction : run.correction;
       if (existing && existing.status !== "paused")
         throw new Error(`Workflow run ${existing.runId} is ${existing.status} and cannot be resumed`);
       const permissionDigest = sha256(canonicalJson(plan.permissionSnapshot));
       const currentDefinitionDependenciesDigest = definitionDependenciesDigest();
-      if (existing && (!existing.catalogId || !existing.catalogDigest))
-        throw new Error(`Workflow run ${existing.runId} has no frozen tool catalog pin`);
-      if (
-        existing &&
-        (existing.catalogId !== executionCatalogId || existing.catalogDigest !== executionCatalogDigest)
-      )
-        throw new Error(
-          `Workflow run ${existing.runId} is pinned to unavailable tool catalog ${existing.catalogId ?? "unknown"}`,
-        );
-      if (existing && !existing.definitionDependenciesDigest)
-        throw new Error(`Workflow run ${existing.runId} has no frozen definition dependency pin`);
-      if (
-        existing?.definitionDependenciesDigest !== undefined &&
-        existing.definitionDependenciesDigest !== currentDefinitionDependenciesDigest
-      )
-        throw new Error(`Workflow run ${existing.runId} is pinned to changed saved definitions`);
-      if (existing && !existing.permissionDigest)
-        throw new Error(`Workflow run ${existing.runId} has no frozen permission pin`);
-      if (existing?.permissionDigest !== undefined && existing.permissionDigest !== permissionDigest)
-        throw new Error(`Workflow run ${existing.runId} is pinned to a different permission snapshot`);
-      if (existing && (!existing.provider || !existing.model || existing.thinkingLevel === undefined))
-        throw new Error(`Workflow run ${existing.runId} has no frozen model routing pin`);
-      if (
-        existing?.provider &&
-        (existing.provider !== plan.provider ||
-          existing.model !== plan.model ||
-          existing.thinkingLevel !== plan.thinkingLevel)
-      )
-        throw new Error(`Workflow run ${existing.runId} is pinned to different model routing`);
+      // A run that goes on by itself has its turn's permissions and model. It needs only the tools it
+      // declares, which were checked above, so an update or another library does not end it.
+      if (!isDetached) {
+        if (existing && (!existing.catalogId || !existing.catalogDigest))
+          throw new Error(`Workflow run ${existing.runId} has no frozen tool catalog pin`);
+        if (
+          existing &&
+          (existing.catalogId !== executionCatalogId || existing.catalogDigest !== executionCatalogDigest)
+        )
+          throw new Error(
+            `Workflow run ${existing.runId} is pinned to unavailable tool catalog ${existing.catalogId ?? "unknown"}`,
+          );
+        if (existing && !existing.definitionDependenciesDigest)
+          throw new Error(`Workflow run ${existing.runId} has no frozen definition dependency pin`);
+        if (
+          existing?.definitionDependenciesDigest !== undefined &&
+          existing.definitionDependenciesDigest !== currentDefinitionDependenciesDigest
+        )
+          throw new Error(`Workflow run ${existing.runId} is pinned to changed saved definitions`);
+        if (existing && !existing.permissionDigest)
+          throw new Error(`Workflow run ${existing.runId} has no frozen permission pin`);
+        if (existing?.permissionDigest !== undefined && existing.permissionDigest !== permissionDigest)
+          throw new Error(`Workflow run ${existing.runId} is pinned to a different permission snapshot`);
+        if (existing && (!existing.provider || !existing.model || existing.thinkingLevel === undefined))
+          throw new Error(`Workflow run ${existing.runId} has no frozen model routing pin`);
+        if (
+          existing?.provider &&
+          (existing.provider !== plan.provider ||
+            existing.model !== plan.model ||
+            existing.thinkingLevel !== plan.thinkingLevel)
+        )
+          throw new Error(`Workflow run ${existing.runId} is pinned to different model routing`);
+      }
       const workflowContext = existing ? await restoreWorkflowContextDocument(existing) : planContextDocument;
       if (!workflowContext) throw new Error("A new workflow run requires a frozen context document");
       const runId = existingRunId ?? createId("workflow_run");
@@ -3979,7 +4216,8 @@ export async function createApplicationRuntimeComposition(
               byteLength: workflowContext.frozen.byteLength,
             }),
             sessionId: plan.sessionId,
-            status: "running",
+            // One that goes on by itself waits until it is its turn.
+            status: detachedMode === "start" ? "paused" : "running",
             currentPhase: 0,
             input,
             createdAt,
@@ -3997,6 +4235,14 @@ export async function createApplicationRuntimeComposition(
             attempt: 0,
             input,
           });
+        if (detachedMode === "start") {
+          await workspace.operational.detachedRuns.detach(runId, run.prompt);
+          return Object.freeze({
+            runId,
+            workflowRevision: manifest.revision,
+            status: "running" as const,
+          });
+        }
       } else {
         const claimed = await workspace.operational.workflows.claimPausedRun(
           existing.runId,
@@ -4018,7 +4264,9 @@ export async function createApplicationRuntimeComposition(
             : input;
       for (const [phaseIndex, phase] of manifest.phases.entries()) {
         const prior = completedPhases.find((candidate) => candidate.phaseIndex === phaseIndex);
-        if (prior?.status === "completed") {
+        const isNextRound =
+          prior?.status === "completed" && going?.again === true && phaseIndex === existing?.currentPhase;
+        if (prior?.status === "completed" && !isNextRound) {
           if (resumeValue === undefined && prior.output !== undefined) value = prior.output;
           continue;
         }
@@ -4052,12 +4300,13 @@ export async function createApplicationRuntimeComposition(
         const attempt =
           prior === undefined || prior.status === "pending"
             ? 1
-            : changesPhaseInput || prior.executionId !== undefined
+            : isNextRound || changesPhaseInput || prior.executionId !== undefined
               ? prior.attempt + 1
               : Math.max(1, prior.attempt);
-        const logicalExecutionId = changesPhaseInput
-          ? createId("workflow_phase_execution")
-          : (prior?.logicalExecutionId ?? createId("workflow_phase_execution"));
+        const logicalExecutionId =
+          isNextRound || changesPhaseInput
+            ? createId("workflow_phase_execution")
+            : (prior?.logicalExecutionId ?? createId("workflow_phase_execution"));
         const executionId = createId("execution");
         let executionPrepared = false;
         let phaseRecordedRunning = false;
@@ -4073,6 +4322,7 @@ export async function createApplicationRuntimeComposition(
             startedAt,
           });
           phaseRecordedRunning = true;
+          if (going) await workspace.operational.detachedRuns.phaseStarted(runId);
           z.fromJSONSchema(phase.inputSchema).parse(phaseInput);
           if (!runRecordedCode) throw new Error("Codemode runtime is not initialized");
           const result = await runRecordedCode(
@@ -4085,13 +4335,21 @@ export async function createApplicationRuntimeComposition(
               signal: context.signal,
               contextDocument: workflowContext.request,
               agentContext: codeExecutionAgentContext(plan),
+              run: createConditionalObject({ id: runId })
+                .addOptional(
+                  going?.wake && going.wakePhase === phaseIndex
+                    ? { wake: toJsonValue(going.wake) }
+                    : undefined,
+                )
+                .finish(),
             } as const)
-              .addOptional(!plan.subAgentActor ? { turnId: plan.turnId } : undefined)
+              .addOptional(codeOwner)
               .finish(),
             context.parentExecutionId,
             undefined,
             async () => {
               executionPrepared = true;
+              phaseExecutions.add(executionId);
               activeExecutionWorkflowRuns.set(executionId, runId);
               await workspace.operational.workflows.putPhase({
                 runId,
@@ -4106,10 +4364,36 @@ export async function createApplicationRuntimeComposition(
               });
             },
             savedProgramEventBridge(context.executionId, context.callId),
-            (phaseValue) => savedWorkflowValueSchema(phase.outputSchema).parse(phaseValue),
+            // A phase that runs again gives its next round its input.
+            (phaseValue, wait) =>
+              savedWorkflowValueSchema(wait?.again ? phase.inputSchema : phase.outputSchema).parse(
+                phaseValue,
+              ),
           );
           value = result.value;
           const completedAt = new Date().toISOString();
+          if (result.wait) {
+            if (plan.subAgentActor || isDryRun)
+              throw new Error(
+                "This run cannot wait, because a subagent or a dry run started it. Only a turn of the session can start a Program that waits.",
+              );
+            const { until, signal: signalName, again } = result.wait;
+            await workspace.operational.detachedRuns.wait({
+              runId,
+              phaseIndex,
+              value,
+              wait: createConditionalObject({ again })
+                .addOptional(until === undefined ? undefined : { until })
+                .addOptional(signalName === undefined ? undefined : { signal: signalName })
+                .finish(),
+              at: completedAt,
+            });
+            return Object.freeze({
+              runId,
+              workflowRevision: manifest.revision,
+              status: "waiting" as const,
+            });
+          }
           await workspace.operational.workflows.putPhase({
             runId,
             phaseIndex,
@@ -4132,6 +4416,7 @@ export async function createApplicationRuntimeComposition(
             output: value,
             updatedAt: completedAt,
           });
+          if (going) await workspace.operational.detachedRuns.phaseCompleted(runId);
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           const failedAt = new Date().toISOString();
@@ -4224,6 +4509,20 @@ export async function createApplicationRuntimeComposition(
       return closePromise;
     };
     const prepared = Object.freeze({
+      /** Goes on with a run that has left its turn, until it waits, ends, or fails. */
+      advanceRun: async (runId: string, runSignal: AbortSignal): Promise<WorkflowProgress> => {
+        const run = await workspace.operational.workflows.getRun(runId);
+        const stored =
+          run &&
+          (await findPinnedWorkflowRevision(workspace, project, run.workflowName, run.definitionRevisionId));
+        if (!stored || !runWorkflow) throw new Error("The revision of this Program is missing");
+        return await runWorkflow(
+          stored,
+          run.input,
+          { executionId: runId, callId: runId, signal: runSignal },
+          { runId, detached: "advance" },
+        );
+      },
       mcpServerSummaries: Object.freeze(
         (mcp?.host.listServers() ?? [])
           .filter((server) => server.status === "connected")
@@ -4298,7 +4597,7 @@ export async function createApplicationRuntimeComposition(
               sessionId: plan.sessionId,
               signal: invokeSignal,
             } as const)
-              .addOptional(!plan.subAgentActor ? { turnId: plan.turnId } : undefined)
+              .addOptional(codeOwner)
               .addOptional(
                 identity.parentExecutionId ? { parentExecutionId: identity.parentExecutionId } : undefined,
               )
@@ -4353,7 +4652,7 @@ export async function createApplicationRuntimeComposition(
             signal: executeSignal,
             agentContext: codeExecutionAgentContext(plan),
           } as const)
-            .addOptional(!plan.subAgentActor ? { turnId: plan.turnId } : undefined)
+            .addOptional(codeOwner)
             .addOptional(identity ? { logicalExecutionId: identity.logicalExecutionId } : undefined)
             .addOptional(!(timeoutMs === undefined) ? { timeoutMs } : undefined)
             .finish(),
@@ -4426,6 +4725,8 @@ export async function createApplicationRuntimeComposition(
     preparedForSubAgents = prepared;
     return prepared;
   };
+  const prepareCodeExecution: PrepareWork = async (plan, signal, resources) =>
+    await prepareWork(plan, signal, resources);
   const shutdownCodeExecution: PiCodeExecutionAdapter["shutdown"] = async () => {
     await Promise.all([...activeCodeRuntimes].map(async (runtime) => await runtime.shutdown()));
     activeCodeRuntimes.clear();
@@ -5292,6 +5593,16 @@ export async function createApplicationRuntimeComposition(
   };
   const sessionServices = async (sessionId: string): Promise<ProjectServices> =>
     await openProject(projectOf(await loadTrail(sessionId)));
+  const integrationsOf = async (sessionId: string) => {
+    const project = projectOf(await loadTrail(sessionId));
+    const { mcp, integrations } = await openProject(project);
+    if (!mcp || !integrations) throw new Error("Integrations aren't available here.");
+    return createIntegrationsView({
+      integrations,
+      mcp,
+      project: { directory: project.root, trusted: trustedProjects.has(project.projectId) },
+    });
+  };
   const closeProject = async (context: ProjectContext): Promise<void> => {
     const { services } = context;
     delete context.services;
@@ -5307,6 +5618,10 @@ export async function createApplicationRuntimeComposition(
       // The only step that can fail goes first, and changes nothing when it does.
       await services?.mcp?.trustWorkspace();
       services?.skills?.trustWorkspace();
+      services?.integrations?.trustProject();
+      trustedProjects.add(project.projectId);
+      // Now its integrations count. A server among them that fails says so in its own status.
+      await services?.mcp?.syncIntegrationServers().catch(() => undefined);
     }
     trustedProjects.add(project.projectId);
   };
@@ -5983,6 +6298,8 @@ export async function createApplicationRuntimeComposition(
     readonly sourceIntentId?: string;
     readonly attachments: readonly ComposerAttachment[];
     readonly inputOrigin?: TurnSettlementRequest["inputOrigin"];
+    /** What the turn starts in place of the model. Only its end starts the model, in a turn of its own. */
+    readonly program?: { readonly name: string; readonly input: JsonValue; readonly prompt: string };
   }
   interface TurnInteractionControl {
     readonly onReady: () => void;
@@ -6050,7 +6367,7 @@ export async function createApplicationRuntimeComposition(
   const runPlannedTurn = async (
     running: TrailState,
     plan: FrozenTurnPlan,
-    { trailId, turnId, input, sourceIntentId, attachments, inputOrigin }: TurnInput,
+    { trailId, turnId, input, sourceIntentId, attachments, inputOrigin, program }: TurnInput,
     contextTokenBudget: number,
     attachmentText: (notice: string) => string,
     runOptions?: RunTurnOptions,
@@ -6153,6 +6470,32 @@ export async function createApplicationRuntimeComposition(
                 });
               }
               if (continued?.exhausted !== undefined) throw new Error(continued.exhausted);
+              if (program) {
+                const { name, input: programInput, prompt } = program;
+                const prepared = await prepareWork(plan, new AbortController().signal, undefined);
+                try {
+                  await prepared.invoke(
+                    "programs.run",
+                    { mode: "workflow", name, input: programInput, detached: true, prompt },
+                    new AbortController().signal,
+                    {
+                      executionId: `direct:${turnId}`,
+                      logicalExecutionId: `${turnId}${PROGRAM_CALL_SUFFIX}`,
+                      callId: `${turnId}${PROGRAM_CALL_SUFFIX}`,
+                    },
+                  );
+                } finally {
+                  await prepared.close();
+                }
+                detachedPrograms?.check();
+                return Object.freeze({
+                  outcome: "completed" as const,
+                  output: SILENT,
+                  context,
+                  usedCapabilities,
+                  frozenTurnPlan: plan,
+                });
+              }
               if (skills) pinnedLibraries.set(plan.planId, skills);
               await skills?.pinSnapshot(
                 plan.planId,
@@ -6491,11 +6834,11 @@ export async function createApplicationRuntimeComposition(
     }
   };
   const executeTurn = async (
-    turn: TurnInput,
+    requested: TurnInput,
     runOptions?: RunTurnOptions,
     interactionControl?: TurnInteractionControl,
   ): Promise<TurnResult> => {
-    const { trailId, turnId, input, attachments, inputOrigin } = turn;
+    const { trailId, turnId, input, attachments, inputOrigin, sourceIntentId } = requested;
     const trail = await loadTrail(trailId);
     if (trail.status === "running") throw new Error("Trail is already running");
     if (trail.runtime !== agent.name)
@@ -6507,22 +6850,45 @@ export async function createApplicationRuntimeComposition(
     await openProject(project);
     const contextTokenBudget = effectiveContextBudget(trail);
     // What a trigger's turn has attached is the delivery of its webhook, which the model sees at once.
-    const deliveries =
+    const attached =
       inputOrigin?.kind === "trigger"
         ? await Promise.all(
-            attachments.map(async (attachment) =>
-              renderDelivery(
-                // A trigger may wake a session that it did not start.
-                unattended?.triggerBehind(trailId) ?? trail.trigger?.name ?? "",
-                attachment,
-                join(workspace.paths.root, attachment.artifact.path),
-                Buffer.from(
-                  await workspace.reads.readArtifact(attachment.artifact, MAX_DELIVERY_BYTES),
-                ).toString("utf8"),
-              ),
-            ),
+            attachments.map(async (attachment) => ({
+              attachment,
+              file: join(workspace.paths.root, attachment.artifact.path),
+              text: Buffer.from(
+                await workspace.reads.readArtifact(attachment.artifact, MAX_DELIVERY_BYTES),
+              ).toString("utf8"),
+            })),
           )
         : [];
+    const deliveries = attached.map(({ attachment, file, text }) =>
+      sourceIntentId !== undefined && isProgramItem(sourceIntentId)
+        ? renderProgramResult(file, text)
+        : // A trigger may wake a session that it did not start.
+          renderDelivery(
+            unattended?.triggerBehind(trailId) ?? trail.trigger?.name ?? "",
+            attachment,
+            file,
+            text,
+          ),
+    );
+    const program =
+      inputOrigin?.kind === "trigger" && sourceIntentId !== undefined
+        ? await unattended?.programOf(sourceIntentId)
+        : undefined;
+    const event = attached[0] && JsonValueSchema.parse(JSON.parse(attached[0].text));
+    if (program && event !== undefined && !isJsonObject(program.input))
+      throw new Error("The input of a Program that a webhook starts must be an object.");
+    const turn: TurnInput = program
+      ? {
+          ...requested,
+          program:
+            event !== undefined && isJsonObject(program.input)
+              ? { ...program, input: { ...program.input, event } }
+              : program,
+        }
+      : requested;
     const attachmentText = (notice: string): string =>
       deliveries.length > 0
         ? deliveries.join("\n\n")
@@ -7041,6 +7407,19 @@ export async function createApplicationRuntimeComposition(
     },
     queue: interactions,
     wake: (sessionId) => void interactions.wake(sessionId),
+    programGoesOn: async (sessionId, program) =>
+      (await workspace.operational.detachedRuns.listOpen()).some(
+        (run) => run.sessionId === sessionId && run.program === program && run.state !== "stopped",
+      ),
+    signalRun: async (signal) => {
+      const status = await workspace.operational.detachedRuns.signal(signal);
+      detachedPrograms?.check();
+      return status;
+    },
+    isRunOpen: async (runId) => {
+      const run = await workspace.operational.detachedRuns.get(runId);
+      return run?.status === "running" || run?.status === "paused";
+    },
     hasSubAgents: async (sessionId) => (await runningSubAgents(sessionId)).length > 0,
     stopSubAgents: async (sessionId) => {
       for (const { projectId, agentId, originTurnId } of await runningSubAgents(sessionId)) {
@@ -7095,6 +7474,92 @@ export async function createApplicationRuntimeComposition(
       ),
   });
   unattended = unattendedWork;
+  /**
+   * Tells the session of a Program how it ended. The session goes on with that in a turn, unless there
+   * is nothing to say or its starter wanted it only shown.
+   */
+  const reportProgram: DetachedProgramsOptions["report"] = async (run, problem) => {
+    const { runId, sessionId, turnId, program, status, prompt } = run;
+    if (status === "cancelled" || turnId === undefined || !(await wakeableSession(sessionId))) return;
+    const record = await workspace.operational.workflows.getRun(runId);
+    const output = record?.output ?? null;
+    const failed = status !== "completed";
+    if (!failed && output === null) return;
+    const error = problem ?? run.error ?? "No reason was recorded.";
+    const { behind } = await originOf({ sessionId, turnId });
+    await loadTrail(sessionId);
+    if (prompt === "") {
+      // The turn that started it ends first, so that its own end does not hide this one.
+      while ((await interactions.inspect(sessionId)).active?.turnId === turnId) await delay(DRAIN_CHECK_MS);
+      const text = failed ? `The Program ${program} stopped. ${error}` : displayOutput(output);
+      const { nextTimelineSequence } = await turnRecords(sessionId, turnId);
+      await noteInTurn(sessionId, turnId, text, nextTimelineSequence);
+      return await unattendedWork.programEnded({
+        sessionId,
+        turnId,
+        trigger: behind,
+        outcome: failed ? "failed" : "completed",
+        text,
+      });
+    }
+    const text = failed
+      ? `The Program ${program} (run ${runId}), which an earlier turn of this session started, stopped before it was done. ${
+          status === "paused"
+            ? "It keeps what it did, and programs.resume goes on with the phase that failed. Find the cause, fix it when you can, and resume it, or cancel it with programs.cancel."
+            : "It cannot be resumed. Check what it already did before you start it again."
+        } Tell the user what matters about it.`
+      : prompt !== undefined
+        ? prompt
+        : `The Program ${program} (run ${runId}), which an earlier turn of this session started, has ended, and its output follows. Go on with what it was started for. When there is nothing worth telling the user, end with exactly ${SILENT} as the whole last message.`;
+    const artifact = await workspace.artifacts.writeArtifact({
+      path: `program-results/${sha256(`${runId}@${run.updatedAt}`)}.json`,
+      mediaType: "application/json",
+      bytes: encoder.encode(
+        JSON.stringify(
+          createConditionalObject({ program, runId })
+            .add(failed ? { error } : { output })
+            .finish(),
+          null,
+          2,
+        ),
+      ),
+      actor: { kind: "noesis", actorId: "noesis-programs" },
+      relationshipRefs: [],
+    });
+    await interactions.dispatch(
+      sessionId,
+      {
+        type: "enqueue",
+        intentId: programItemId(behind, `${runId}@${run.updatedAt}`),
+        text,
+        attachments: [{ name: `${program}.json`, mimeType: "application/json", artifact }],
+      },
+      {},
+      "trigger",
+    );
+  };
+  detachedPrograms = createDetachedPrograms({
+    runs: workspace.operational.detachedRuns,
+    workflows: workspace.operational.workflows,
+    now,
+    checkMs: options.triggers?.checkMs,
+    isPaused: unattendedWork.isPaused,
+    takePlace: unattendedWork.takePlaceForProgram,
+    leavePlace: unattendedWork.leaveProgram,
+    advance: async ({ runId, sessionId, turnId }, signal, call) => {
+      const plan = turnId === undefined ? undefined : await protectedRuntime.turnPlans.get(sessionId, turnId);
+      if (!plan?.project) throw new Error("The turn that started this Program is missing.");
+      if (!(await isDirectory(plan.project.root)))
+        throw new Error(`The project ${plan.project.root} is no longer there.`);
+      const prepared = await prepareWork(plan, signal, undefined, { runId, call });
+      try {
+        await prepared.advanceRun(runId, signal);
+      } finally {
+        await prepared.close();
+      }
+    },
+    report: reportProgram,
+  });
   const readServerState: NoesisClientPort["readServerState"] = async () => {
     const server = options.server?.();
     if (!server) throw new Error("This Noesis runs in one terminal, without a server.");
@@ -7127,6 +7592,18 @@ export async function createApplicationRuntimeComposition(
       sessions: trailStates.size,
       running: running.flat(),
       agentTasks: (await workspace.operational.subAgents.listUnfinishedTasks()).length,
+      programs: (await workspace.operational.detachedRuns.listOpen()).map((run) =>
+        createConditionalObject({
+          runId: run.runId,
+          program: run.program,
+          sessionId: run.sessionId,
+          state: run.status === "running" ? ("running" as const) : run.state === "told" ? "ready" : run.state,
+          since: run.createdAt,
+        })
+          .addOptional(run.until === undefined ? undefined : { until: run.until })
+          .addOptional(run.signal === undefined ? undefined : { signal: run.signal })
+          .finish(),
+      ),
       ...(await unattendedWork.status()),
       approvals: (await requests.listRequests()).filter(({ kind }) => kind === "action").length,
     });
@@ -7341,6 +7818,8 @@ export async function createApplicationRuntimeComposition(
     const interaction = await interactions.inspect(trailId);
     if (interaction.phase !== "idle" || interaction.pending.length > 0)
       throw new Error("A session with active or queued work cannot be deleted.");
+    for (const run of await workspace.operational.detachedRuns.listOpen())
+      if (run.sessionId === trailId) await detachedPrograms?.cancel(run.runId);
     await workspace.operational.sessions.delete(trailId, new Date().toISOString());
     await unattended?.markRead(trailId);
     forgetTrail(trailId);
@@ -7387,6 +7866,7 @@ export async function createApplicationRuntimeComposition(
     const agents = await workspace.operational.subAgents.listForProject(projectId);
     if (agents.some(({ status }) => status === "starting" || status === "running")) return;
     for (const trail of trailStates.values()) if (projectOf(trail).projectId === projectId) return;
+    if (detachedPrograms?.active().some((run) => run.projectId === projectId)) return;
     await closeProject(context);
   };
   const unloadIdle = async (): Promise<void> => {
@@ -8067,17 +8547,22 @@ export async function createApplicationRuntimeComposition(
         return (await interactions.inspect(trailId)).phase === "idle" ? [] : [title];
       }),
     );
-    return [...running, ...agents].flat();
+    // A phase between two calls runs again without losing one, and so does a call that waits for a person.
+    const waiting = new Set((await requests.listRequests()).map(({ sessionId }) => sessionId));
+    const programs = (detachedPrograms?.busy() ?? []).filter(({ sessionId }) => !waiting.has(sessionId));
+    return [...running.flat(), ...agents.flat(), ...programs.map(({ program }) => program)];
   };
   /** How many turns and tasks the next start goes on with. */
   const unfinishedWork = async (): Promise<number> =>
     turnsGoOn
       ? (await workspace.operational.runJournals.listTurns()).length +
-        (await workspace.operational.subAgents.listUnfinishedTasks()).length
+        (await workspace.operational.subAgents.listUnfinishedTasks()).length +
+        (detachedPrograms?.active().length ?? 0)
       : 0;
   const drain: ApplicationRuntime["drain"] = async ({ timeoutMs, signal, onWaiting }) => {
     interactions.rest();
     unattendedWork.rest();
+    detachedPrograms?.rest();
     if (turnsGoOn) {
       agent.holdAtSafePoints?.();
       // Code that joins a task cannot reach a safe point before the task ends, so that one works on.
@@ -8111,6 +8596,7 @@ export async function createApplicationRuntimeComposition(
       const stop = Promise.all([
         // First, because it reports the runs that the next ones end.
         unattendedWork.stop({ turnsGoOn: goOnLater }),
+        detachedPrograms?.stop() ?? Promise.resolve(),
         unloading,
         stopCompactions(),
         // oxlint-disable-next-line unicorn/no-useless-spread
@@ -8276,6 +8762,7 @@ export async function createApplicationRuntimeComposition(
       return woken.success && woken.data.some((messageId) => waitingMessages.has(messageId));
     };
     await unattendedWork.start();
+    await detachedPrograms.start();
     const goOnWithAgents = async (): Promise<void> => {
       await options.ready;
       for (const sessionId of awaiting) {
@@ -8354,6 +8841,9 @@ export async function createApplicationRuntimeComposition(
       await (await sessionMcp(sessionId)).inspectMcpServer(scope, name),
     mutateMcp: async (sessionId: string, intent: McpMutationIntent) =>
       await (await sessionMcp(sessionId)).mutateMcp(intent),
+    listIntegrations: async (sessionId: string) => await (await integrationsOf(sessionId)).list(),
+    changeIntegration: async (sessionId: string, change: IntegrationChange) =>
+      await (await integrationsOf(sessionId)).change(change),
     setTrailThinkingLevel,
     listPrograms,
     inspectProgram,

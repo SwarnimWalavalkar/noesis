@@ -57,6 +57,9 @@ try {
     "dist/cli.js",
     "dist/apps/noesis/skills/execute/SKILL.md",
     "dist/apps/noesis/skills/noesis/SKILL.md",
+    ...["github", "slack", "notion", "readwise"].map(
+      (name) => `dist/apps/noesis/integrations/${name}/integration.json`,
+    ),
     "dist/packages/codemode/src/runner.mjs",
     "dist/packages/workspace/migrations/001_operational.sql",
     "dist/packages/workspace/migrations/048_process_scoped_subagents.sql",

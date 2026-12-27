@@ -40,6 +40,9 @@ const STARTED_BY_TRIGGER = `COALESCE(
     WHERE prompt.message_id = turns.turn_id || ':user' AND json_extract(prompt.metadata_json, '$.origin') IS NOT 'trigger')
   THEN NULL ELSE json_extract(sessions.metadata_json, '$.trigger.name') END) IS ?`;
 
+/** A turn that only started a Program in place of the model says nothing to learn from. */
+const SPOKE = "NOT EXISTS (SELECT 1 FROM tool_calls WHERE tool_call_id = turns.turn_id || ':program')";
+
 /** Settled turns after a place in their order, of sessions that still exist. An index finds them. */
 const windowQuery = ({ after = 0, since, project, sessionId, reader }: TurnWindow) => {
   const conditions: (readonly [string, ...string[]])[] = [
@@ -52,6 +55,7 @@ const windowQuery = ({ after = 0, since, project, sessionId, reader }: TurnWindo
   return {
     from: `foreground_turns AS turns JOIN sessions ON sessions.session_id = turns.session_id
       WHERE turns.settled_sequence > ? AND json_type(sessions.metadata_json, '$.deletedAt') IS NULL
+      AND ${SPOKE}
       ${conditions.map(([condition]) => `AND ${condition}`).join(" ")}`,
     bind: [after, ...conditions.flatMap(([, ...values]) => values)],
   };

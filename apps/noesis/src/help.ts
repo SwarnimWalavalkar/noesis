@@ -144,6 +144,13 @@ Both take the options of \`noesis help agent\` and --server of \`noesis help dev
   noesis config set            Keep agent options, --listen HOST:PORT|off, or --webhooks HOST:PORT|off
   noesis auth status|login|logout [PROVIDER]
   noesis skills list|install|remove|update [SOURCE]
+  noesis skills enable|disable NAME
+  noesis integrations list     Print the integrations as data, with their settings
+  noesis integrations install|update SOURCE
+                               One that comes with Noesis, a folder, a Git URL, or npm:PACKAGE
+  noesis integrations enable|disable|remove NAME
+  noesis integrations set NAME KEY [VALUE]
+                               Without a value, the default counts again. Commas separate a list
                                --workspace means those of this directory, with --trust-workspace
   noesis inspect               Print the sessions and Capabilities of the home as data
   noesis rebuild               Build the search index again
@@ -172,6 +179,7 @@ const SUBJECT_OF_COMMAND = new Map<string, Subject>([
   ["config", "setup"],
   ["auth", "setup"],
   ["skills", "setup"],
+  ["integrations", "setup"],
   ["inspect", "setup"],
   ["rebuild", "setup"],
   ["update", "setup"],

@@ -37,6 +37,7 @@ import { createContextInspector } from "./context-inspector.ts";
 import { createTuiLearningOrchestration } from "./learning.ts";
 import { oneLine, unattendedNotices, waitingActionsNotice } from "./triggers.ts";
 import { createTuiInteractionOrchestration } from "./interaction-orchestration.ts";
+import { createTuiIntegrationsOrchestration } from "./integrations-view.ts";
 import { createTuiMcpOrchestration } from "./mcp.ts";
 import { createOptimisticPromptEcho } from "./optimistic-prompt.ts";
 import {
@@ -174,6 +175,13 @@ export async function startNoesisTui(
     height: () => terminal.rows,
     mutationsEnabled: () => view.state.interaction.phase === "idle",
     openUrl: options.openUrl,
+  });
+  const integrations = createTuiIntegrationsOrchestration({
+    runtime,
+    tui,
+    colorEnabled,
+    height: () => terminal.rows,
+    mutationsEnabled: () => view.state.interaction.phase === "idle",
   });
   const contextInspector = createContextInspector({
     runtime,
@@ -354,6 +362,7 @@ export async function startNoesisTui(
         await attemptCleanup(() => selection.dispose());
         await attemptCleanup(() => learning.dispose());
         await attemptCleanup(() => contextInspector.dispose());
+        await attemptCleanup(() => integrations.dispose());
         await attemptCleanup(() => mcp.dispose());
         streamDeltas.clear();
         reasoningDeltas.clear();
@@ -820,6 +829,7 @@ export async function startNoesisTui(
     if (
       interactions.ownsKeyboardFocus() ||
       mcp.ownsKeyboardFocus() ||
+      integrations.ownsKeyboardFocus() ||
       learning.ownsKeyboardFocus() ||
       contextInspector.ownsKeyboardFocus() ||
       selection.ownsKeyboardFocus()
@@ -986,6 +996,7 @@ export async function startNoesisTui(
             requestRender: () => {
               if (isCurrentSubmission()) tui.requestRender();
             },
+            openIntegrations: () => integrations.open(submittedTrailId),
             openMcpManager: () => mcp.openManager(submittedTrailId),
             openContextInspector: () => contextInspector.open(submittedTrailId),
             openLearningAudit: (activeOnly?: boolean) => learning.open(submittedTrailId, activeOnly),
@@ -1079,6 +1090,7 @@ export async function startNoesisTui(
     learning.dispose();
     notifications.dispose();
     subAgents.dispose();
+    integrations.dispose();
     await mcp.dispose();
     throw error;
   }
