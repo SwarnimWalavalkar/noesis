@@ -500,6 +500,13 @@ describe("TUI elicitation requests", () => {
                 value: [],
                 isSet: false,
               },
+              ...Array.from({ length: 12 }, (_, index) => ({
+                key: `loud${String(index + 1)}`,
+                type: "boolean" as const,
+                description: "Whether to say it aloud.",
+                value: true,
+                isSet: false,
+              })),
             ]
           : [],
       enabled: true,
@@ -545,10 +552,12 @@ describe("TUI elicitation requests", () => {
                 ? {
                     ...entry,
                     enabled: change.enabled ?? entry.enabled,
-                    settings: entry.settings.map((setting) => ({
-                      ...setting,
-                      value: change.settings?.[setting.key] ?? setting.value,
-                    })),
+                    settings: entry.settings.map((setting) => {
+                      const value = change.settings?.[setting.key];
+                      return value === undefined
+                        ? setting
+                        : { ...setting, value: value ?? true, isSet: value !== null };
+                    }),
                   }
                 : entry,
             );
@@ -559,11 +568,11 @@ describe("TUI elicitation requests", () => {
       terminal,
     );
     /** Draws the panel anew in both widths, and gives it. Every row ends in the frame. */
-    const panel = async (text: string): Promise<string> => {
+    const panel = async (text: string, rows = 40): Promise<string> => {
       let drawn: readonly string[] = [];
       for (const columns of [80, 120]) {
         const seen = terminal.output.length;
-        terminal.resize(columns, 40);
+        terminal.resize(columns, rows);
         await vi.waitFor(() => expect(terminal.output.slice(seen)).toContain(text));
         drawn = stripVTControlCharacters(terminal.output.slice(seen))
           .split(/\r?\n/u)
@@ -599,6 +608,13 @@ describe("TUI elicitation requests", () => {
     await panel("separated by commas > #eng, #ops");
     terminal.send(ENTER);
     expect(await panel("Did configure.")).toContain("› postChannels: #eng, #ops");
+    // The selected one stays on a short screen, and one that was changed can follow the default again.
+    for (let index = 0; index < 12; index += 1) terminal.send("\u001b[B");
+    expect(await panel("loud12", 16)).toContain("› loud12: on (default)");
+    terminal.type(" ");
+    await panel("loud12: off", 16);
+    terminal.type("d");
+    await panel("loud12: on (default)", 16);
     terminal.send("\u001b");
     await panel("settings  postChannels: #eng, #ops");
     // Removing asks first, and any key but y keeps it.
@@ -610,11 +626,23 @@ describe("TUI elicitation requests", () => {
     expect(changes.at(-1)?.type).toBe("configure");
     terminal.type("y");
     await panel("Did remove.");
+    // One that somebody else removed meanwhile is not mistaken for the next one.
+    terminal.send("\u001b[A");
+    terminal.type("x");
+    await panel("y remove");
+    installed = installed.filter(({ scope }) => scope === "project");
+    await vi.waitFor(async () => expect(await panel("esc close")).not.toContain("notion"), {
+      timeout: 5_000,
+    });
+    terminal.type("y");
+    await panel("0 on");
     expect(changes).toEqual([
       { type: "configure", directory: "/global/skills/notion", enabled: false },
       { type: "configure", directory: "/project/skills/deploys", enabled: false },
       { type: "install", name: "slack" },
       { type: "configure", directory: "/global/skills/slack", settings: { postChannels: ["#eng", "#ops"] } },
+      { type: "configure", directory: "/global/skills/slack", settings: { loud12: false } },
+      { type: "configure", directory: "/global/skills/slack", settings: { loud12: null } },
       { type: "remove", directory: "/global/skills/slack" },
     ]);
     terminal.send("\u001b");

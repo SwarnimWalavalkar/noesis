@@ -342,13 +342,15 @@ interface McpScopeInput {
   readonly requests: ClientRequestStore;
   readonly integrationServers?: ReadIntegrationServers;
 }
-/** Forgets what is kept to sign in to a server: its secrets and its OAuth credentials. */
+/** Forgets what is kept to sign in to a server: its secrets and, unless `keepOAuth`, its OAuth credentials. */
 export async function forgetServerCredentials(
   home: string,
   projectDirectory: string,
   server: ScopedMcpServer,
+  keepOAuth: boolean,
 ): Promise<void> {
   await createSecureMcpSecretCredentialStore(mcpSecretCredentialPath(home)).delete(secretKey(server));
+  if (keepOAuth) return;
   await createSecureMcpOAuthCredentialStore(mcpCredentialPath(home)).delete(
     mcpOAuthCredentialKey(server, projectDirectory),
   );

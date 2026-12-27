@@ -175,7 +175,7 @@ If no check fails, answer exactly [silent].
 | `missed`      | What becomes of due times when the server was not running, triggers were paused, or the computer slept. `skip`, the default, drops them. `run-once` runs once for all of them as soon as it can. Only for `source: cron`.                                                                                                                                            |
 | `flagged`     | What becomes of an action that needs your approval. `wait`, the default, holds the run until you decide. `refuse` turns it down at once, and the run goes on without it. You get a notice either way.                                                                                                                                                                |
 | `program`     | A saved Program that runs in place of the model. See [Run a Program without a model](#run-a-program-without-a-model).                                                                                                                                                                                                                                                |
-| `input`       | The input of that Program, as JSON on one line.                                                                                                                                                                                                                                                                                                                      |
+| `input`       | The input of that Program, as JSON on one line. Put a text into two kinds of quotes, as in `'"hello"'`.                                                                                                                                                                                                                                                              |
 | `enabled`     | `false` turns the trigger off and takes back its runs that wait. The default is `true`.                                                                                                                                                                                                                                                                              |
 
 The text below is the prompt. A change counts from the next second on. A file with a mistake, such as a setting that is there twice, does not run. You get a notice after a minute, and `/triggers` shows what is wrong. Noesis itself cannot write such a file. Files in a project folder are never triggers, so cloning a repository cannot schedule anything.
@@ -224,7 +224,7 @@ Noesis does not limit what triggers and the work they cause spend. `noesis serve
 
 ### Run a Program without a model
 
-A trigger may name a saved Program, with `program: check-queue` and `input: {"limit": 100}`. The Program runs first and without a model. When it has nothing to say, it gives `null`, and the run ends there. Any other output starts a turn with the prompt of the file and that output. Without a prompt, the output is the result you see. A webhook hands its event to the Program as `event`.
+A trigger may name a saved Program, with `program: check-queue` and `input: {"limit": 100}`. The Program runs first and without a model. When it has nothing to say, it gives `null`, and the run ends there. Any other output starts a turn with the prompt of the file and that output. Without a prompt, the output is the result you see. A webhook adds its event to the input as `event`, so that input must be an object.
 
 A Program can also go on by itself for days, for example to watch a pull request: "watch this pull request and tell me when a check fails". It waits for a time or an event, goes on after a restart or an update, and starts a turn in your conversation when it has something to say. `noesis server status` lists these Programs, `/pause` holds them, and Noesis ends one when you ask. In a webhook file, `run: RUN_ID` gives each event to one such Program instead of starting a turn. [Codemode](codemode.md#programs-that-go-on-by-themselves) says how they work.
 
@@ -548,7 +548,7 @@ Connected MCP tools join the same catalog as built-in tools. The model can call 
 
 ## Integrations
 
-An integration groups what Noesis needs to use a service: skills that say how, MCP servers that connect it, and Programs for work without a model. They are installed, turned off, and removed together. It adds nothing of its own. Each part works like any other skill, [MCP server](#mcp-servers), or [Program](codemode.md), and you can have all of them without an integration.
+An integration groups what Noesis needs to use a service: skills that say how, MCP servers that connect it, and Programs for work without a model. They are installed, turned off, and removed together. It adds nothing of its own. Each part works like any other skill, [MCP server](#connect-mcp-servers), or [Program](codemode.md), and you can have all of them without an integration.
 
 Ask for one, as in "set up Notion", or install it yourself:
 
@@ -558,7 +558,7 @@ noesis integrations install notion
 
 | Name       | What it brings                                                                  | How to sign in                                                                                |
 | ---------- | ------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| `github`   | GitHub's MCP server, and a Program that watches a pull request without a model. | The `gh` command when it is signed in, or a personal access token.                            |
+| `github`   | GitHub's MCP server, and a Program that watches a pull request without a model. | A personal access token for the server, and the `gh` command, signed in, for the Program.     |
 | `slack`    | Slack's MCP server, and the manifest of the app it needs.                       | The token of an app in your workspace. Slack requires one. Noesis guides you through it once. |
 | `notion`   | Notion's MCP server.                                                            | In the browser.                                                                               |
 | `readwise` | Readwise's MCP server, for your highlights and Reader.                          | In the browser.                                                                               |
@@ -574,7 +574,7 @@ These come with Noesis and do nothing until you install one. A source can also b
 | `noesis integrations update SOURCE`               | Replace the installed one with a newer one. Your settings and sign-ins stay.    |
 | `noesis integrations disable NAME`, `enable NAME` | Turn one off or on. One that is off stays installed and signed in.              |
 | `noesis integrations set NAME KEY VALUE`          | Change a setting. Commas separate a list. Without a value, the default is back. |
-| `noesis integrations remove NAME`                 | Delete its folder, its settings, and what its servers were signed in with.      |
+| `noesis integrations remove NAME`                 | Delete its folder, its settings, and the sign-ins that no other server uses.    |
 
 For one of the project, add `--workspace --trust-workspace` to `enable`, `disable`, and `set`. When one is turned off, triggers and Programs that already run on their own go on.
 
@@ -598,7 +598,7 @@ programs/NAME/program.json   its Programs (optional)
 }
 ```
 
-The folder has the name that `integration.json` says. A folder you make in `~/.noesis/integrations/` works without an install. To share one, put these files at the top of a Git repository. One in `.noesis/integrations/` of a project belongs to that project, and nothing in it is used until you trust the project. When a project and your home have one of the same name, the one of the project is used while it is on. A server without `cwd` runs in the folder. A server in your own `mcp.json` with the same name is used instead.
+The folder has the name that `integration.json` says. A folder you make in `~/.noesis/integrations/` works without an install. To share one, put these files at the top of a Git repository. One in `.noesis/integrations/` of a project belongs to that project, and nothing in it is used until you trust the project. When a project and your home have one of the same name, the one of the project is used while it is on. A server of the global one that has a name of its own stays connected, because global servers are the same in every project. A server without `cwd` runs in the folder. A server in your own `mcp.json` with the same name is used instead.
 
 An installed one is yours to change. An update of Noesis leaves it alone, and `noesis integrations update` replaces it.
 
@@ -615,7 +615,7 @@ An installed one is yours to change. An update of Noesis leaves it alone, and `n
 }
 ```
 
-A global integration goes by its name, and one of a project by the path of its folder. One that is not listed is on. A setting is a `string`, a `number`, a `boolean`, or a `string[]`. The model reads the values with each skill of the integration, and its Programs read them with `integrations.settings`. They guide the model and block nothing, so what must never happen belongs into the permissions you give at the service. Tokens belong into the [secrets](#secrets) or the sign-in of a server, and never into a setting.
+A global integration goes by its name, and one of a project by the path of its folder. One that is not listed is on. A setting is a `string`, a `number`, a `boolean`, or a `string[]`. The model reads the values with each skill of the integration, and its Programs read them with `integrations.settings`. They guide the model and block nothing, so what must never happen belongs into the permissions you give at the service. Tokens belong into the [secrets](#where-credentials-are-kept) or the sign-in of a server, and never into a setting.
 
 ### Turn off a single skill
 

@@ -888,7 +888,7 @@ export interface OperationalRepositories {
       readonly detail?: string;
       readonly finishedAt: string;
     }) => Promise<boolean>;
-    /** Work that followed from the last run in a session ended, and says more than the run's own turn. */
+    /** Work that followed from a run of that turn, else from the last run in the session, ended and says more than the run's own turn. */
     readonly recordLaterResult: (result: {
       readonly sessionId: string;
       readonly trigger: string;
@@ -1136,11 +1136,11 @@ export interface OperationalRepositories {
     /** Lets a run go on by itself from now on. */
     readonly detach: (runId: string, prompt?: string) => Promise<void>;
     /** Lets a stopped run go on. False when it was not stopped. */
-    readonly resume: (runId: string, correction?: JsonValue) => Promise<boolean>;
-    readonly setState: (
-      runId: string,
-      state: Exclude<DetachedRunRecord["state"], "waiting">,
-    ) => Promise<void>;
+    readonly resume: (runId: string, correction: JsonValue | undefined, at: string) => Promise<boolean>;
+    /** Keeps a run that failed from going on, with the reason, until it is resumed. */
+    readonly stop: (runId: string, error: string) => Promise<void>;
+    /** The run is over, and there is nothing more to say about it. */
+    readonly told: (runId: string) => Promise<void>;
     readonly phaseStarted: (runId: string) => Promise<void>;
     readonly phaseCompleted: (runId: string) => Promise<void>;
     /** Completes the running phase, and lets the run wait. It becomes detached if it was not. */

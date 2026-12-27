@@ -1355,6 +1355,8 @@ export function createMcpHostManager(input: CreateMcpHostManagerInput): McpHostM
         const current = connections.get(name);
         if (
           current?.status === "connected" &&
+          // Another source has its own credentials.
+          current.server.sourcePath === server.sourcePath &&
           canonicalJson(current.server.config) === canonicalJson(server.config)
         )
           return;

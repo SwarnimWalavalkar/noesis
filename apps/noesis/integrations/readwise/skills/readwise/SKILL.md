@@ -7,7 +7,7 @@ description: Work with the user's Readwise highlights and their Reader library, 
 
 This integration connects Readwise's own MCP server, named `readwise`. It covers the highlights in Readwise and the documents in Reader. Find its tools with `noesis.search("readwise …")`.
 
-To sign in, run `mcp.authenticate` with scope `global` and name `readwise`. A page opens in the user's browser.
+To sign in, run `mcp.authenticate` with name `readwise` and scope `global`, or `project` when this integration belongs to the project. A page opens in the user's browser.
 
 - What the user highlighted says what mattered to them. Look there first when a question touches something they may have read, and name the source with its link.
 - Keep the user's own words, their notes, apart from the author's.

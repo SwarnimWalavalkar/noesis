@@ -534,8 +534,19 @@ export async function startNoesisTui(
       return;
     }
     const token = activeTurnToken;
-    if (!token || token.turnId !== interactionEvent.turnId || !isCurrentTurn(token)) return;
     const event = interactionEvent.event;
+    // A Program may leave its output in a turn that is over.
+    if (event.type === "notice" && token?.turnId !== interactionEvent.turnId) {
+      if (token) {
+        reasoningDeltas.flush(token);
+        streamDeltas.flush(token);
+      }
+      const action = tuiActionForAgentEvent(event);
+      if (action) view.dispatch(action);
+      tui.requestRender();
+      return;
+    }
+    if (!token || token.turnId !== interactionEvent.turnId || !isCurrentTurn(token)) return;
     if (event.type === "reasoning-delta") {
       streamDeltas.flush(token);
       streamedReasoning += event.text;

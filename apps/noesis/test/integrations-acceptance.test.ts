@@ -1,4 +1,4 @@
-import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, readlink, symlink, writeFile } from "node:fs/promises";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createSecureMcpOAuthCredentialStore, mcpCredentialPath } from "@noesis/mcp";
@@ -53,6 +53,7 @@ test("installing an integration connects its server at once, and removing it tak
   const { directory, root, start } = await controlledHome(cleanups);
   const folder = join(root, "demo");
   await writeIntegration(folder, "demo");
+  await symlink("server.mjs", join(folder, "linked.mjs"));
   const first = await start();
   const { trailId } = await first.host.startTrail({ title: "Integrations" });
   const installed = await first.ask(
@@ -66,6 +67,7 @@ test("installing an integration connects its server at once, and removing it tak
   );
   expect(installed).toContain('"echoed":"same turn"');
   expect(installed).toContain("server.mjs");
+  await expect(readlink(join(directory, "integrations", "demo", "linked.mjs"))).resolves.toBe("server.mjs");
   await first.host.shutdown();
 
   const second = await start();
@@ -111,6 +113,14 @@ test("installing an integration connects its server at once, and removing it tak
   ).resolves.toMatch(/new way[^]*kitchen/u);
   const credentials = createSecureMcpOAuthCredentialStore(mcpCredentialPath(directory));
   await credentials.write("global:demo", { serverUrl: "https://example.com/mcp" });
+  // While another integration has a server of that name, its sign-in stays.
+  const twin = join(directory, "integrations", "twin");
+  await writeIntegration(twin, "twin");
+  await writeFile(join(twin, "mcp.json"), await readFile(join(folder, "mcp.json"), "utf8"));
+  await second.ask(trailId, "Remove twin.", `return await tools.integrations.remove({ name: "twin" });`);
+  await expect(credentials.read("global:demo")).resolves.toMatchObject({
+    serverUrl: "https://example.com/mcp",
+  });
   const removed = await second.ask(
     trailId,
     "Remove it.",
@@ -156,6 +166,11 @@ test("clients see global and project integrations, and turn each on and off with
   // Two of the same name, so the one of the project is used while it is on.
   await writeIntegration(own, "shared", "Project text.");
   await writeIntegration(global, "shared");
+  await mkdir(join(global, "skills", "extra"));
+  await writeFile(
+    join(global, "skills", "extra", "SKILL.md"),
+    "---\nname: extra\ndescription: Only the global one has it.\n---\nExtra text.\n",
+  );
   const { host, ask } = await start();
   const { trailId } = await host.startTrail({ title: "Both", directory: project });
   const rows = async () =>
@@ -180,6 +195,8 @@ test("clients see global and project integrations, and turn each on and off with
     ["shared", "project", true, "connected"],
   ]);
   await expect(ask(trailId, "Which?", text)).resolves.toContain("Project text.");
+  const extra = `return (await tools.skills.load({ name: "extra" }))?.content ?? "no such skill";`;
+  await expect(ask(trailId, "Extra?", extra)).resolves.toContain("no such skill");
   await turn(own, false);
   await expect(rows()).resolves.toEqual([
     ["shared", "global", true, "connected"],
@@ -187,6 +204,7 @@ test("clients see global and project integrations, and turn each on and off with
   ]);
   // The global one takes the place of the one that is off.
   await expect(ask(trailId, "Which now?", text)).resolves.toContain("Use it.");
+  await expect(ask(trailId, "Extra now?", extra)).resolves.toContain("Extra text.");
   await ask(
     trailId,
     "Off.",
@@ -247,22 +265,23 @@ const path = process.argv[3];
 appendFileSync(${JSON.stringify(join(root, "looks"))}, path + "\\n");
 if (state.away) process.exit(1);
 const answer = path === "user" ? { login: "me" }
-  : path.includes("/check-runs") ? { check_runs: state.checks }
-  : path.includes("/status") ? { statuses: [] }
+  : path.includes("/check-runs") ? state.checks
+  : path.includes("/status") ? []
   : path.includes("/issues/") ? state.comments
-  : path.includes("/comments") || path.includes("/reviews") ? []
+  : path.includes("/reviews") ? state.reviews
+  : path.includes("/comments") ? []
   : { state: "open", merged: false, title: "Fix it", html_url: "https://github.com/a/b/pull/1", head: { sha: "c0ffee" } };
-console.log(JSON.stringify(answer));
+// Without --paginate, gh gives the first page alone.
+const page = process.argv.includes("--paginate") ? Infinity : 100;
+console.log((Array.isArray(answer) ? answer.slice(0, page) : [answer]).map((entry) => JSON.stringify(entry)).join("\\n"));
 `,
   );
   await chmod(command, 0o755);
   vi.stubEnv("PATH", `${dirname(command)}${delimiter}${process.env["PATH"] ?? ""}`);
   const say = async (state: Readonly<Record<string, JsonValue>>) =>
-    await writeFile(github, JSON.stringify({ checks: [], comments: [], ...state }));
-  const looks = async () =>
-    (await readFile(join(root, "looks"), "utf8").catch(() => ""))
-      .split("\n")
-      .filter((path) => path === "user").length;
+    await writeFile(github, JSON.stringify({ checks: [], comments: [], reviews: [], ...state }));
+  const requests = async () => (await readFile(join(root, "looks"), "utf8").catch(() => "")).split("\n");
+  const looks = async () => (await requests()).filter((path) => path === "user").length;
   await say({});
 
   const first = await start();
@@ -275,36 +294,45 @@ console.log(JSON.stringify(answer));
     trailId,
     "Watch it.",
     `return await tools.programs.run({ mode: "workflow", integration: "github", name: "watch-pull-request",
-       input: { pull: "a/b#1", everyMinutes: 0.001 }, detached: true });`,
+       input: { pull: "a/b#1", everyMinutes: 0.001, tellWhenPassed: true }, detached: true });`,
   );
   await vi.waitFor(async () => expect(await looks()).toBeGreaterThan(1), { timeout: 15_000 });
   await first.host.shutdown();
-  const before = await looks();
+  const before = (await requests()).length;
   await say({ away: true });
 
   const second = await start();
-  await vi.waitFor(
-    async () =>
-      expect((await readFile(join(root, "looks"), "utf8")).split("\n").length).toBeGreaterThan(before * 6),
-    { timeout: 15_000 },
-  );
-  const comment = (login: string, body: string) => ({
+  // GitHub is away, so each look asks for the pull request alone.
+  await vi.waitFor(async () => expect((await requests()).length).toBeGreaterThan(before + 2), {
+    timeout: 15_000,
+  });
+  const comment = (login: string, body: string, seconds = 1) => ({
     user: { login },
     body,
-    created_at: new Date(Date.now() + 1000).toISOString(),
-    html_url: "https://github.com/a/b/pull/1#c",
+    created_at: new Date(Date.now() + seconds * 1000).toISOString(),
+    html_url: `https://github.com/a/b/pull/1#${body}`,
   });
-  await say({ comments: [comment("me", "My own words.")] });
+  // A cancelled check did not pass.
+  const cancelled = { name: "build", status: "completed", conclusion: "cancelled", html_url: "https://x" };
+  await say({ checks: [cancelled], comments: [comment("me", "My own words.", 40)] });
   const looked = await looks();
   await vi.waitFor(async () => expect(await looks()).toBeGreaterThan(looked + 1), { timeout: 15_000 });
   expect(seen).toEqual(["Install it.", "Watch it."]);
   await say({
     checks: [{ name: "lint", status: "completed", conclusion: "failure", html_url: "https://example.com" }],
-    comments: [comment("someone", "Please look at this.")],
+    // It is older than the last one that was seen, because the lists are not read at the same moment.
+    comments: [comment("someone", "Please look at this.", 20)],
+    // A busy pull request, where the newest review is on the second page.
+    reviews: [
+      ...Array.from({ length: 100 }, () => ({ ...comment("someone", "Old."), created_at: "2020-01-01" })),
+      comment("reviewer", "One more thing."),
+    ],
   });
   await vi.waitFor(() => expect(seen).toHaveLength(3), { timeout: 15_000 });
   expect(seen[2]).toContain('"name": "lint"');
   expect(seen[2]).toContain("Please look at this.");
+  expect(seen[2]).toContain("One more thing.");
+  expect(seen[2]).not.toContain("Old.");
   expect(seen[2]).toContain('"goOnWith"');
   await second.host.shutdown();
 }, 90_000);

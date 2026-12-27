@@ -379,6 +379,14 @@ export function parseArgs(argv: readonly string[]): CliInput {
     allowedOptions.add("--workspace");
     allowedOptions.add("--trust-workspace");
   }
+  if (
+    flags.has("--workspace") &&
+    command === "integrations" &&
+    ["install", "update", "remove"].includes(subcommand ?? "")
+  )
+    throw new Error(
+      `integrations ${subcommand ?? ""} is only for global ones. Those of a project are folders in its .noesis/integrations.`,
+    );
   if (flags.has("--workspace") && !allowedOptions.has("--workspace"))
     throw new Error("--workspace is valid only for skills and integrations commands");
   if (flags.has("--trust-workspace") && !allowedOptions.has("--trust-workspace"))

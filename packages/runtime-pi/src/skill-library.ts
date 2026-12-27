@@ -188,7 +188,7 @@ export function createPiSkillLibrary(input: {
     });
   };
   /** Every skill that is not built in, in the order in which one of the same name comes first. */
-  const loadSkills = async () => {
+  const loadNow = async () => {
     const extra = (await input.readExtraSkills?.()) ?? [];
     await loader.reload();
     const present = extra.filter(({ directory }) => existsSync(directory));
@@ -236,6 +236,13 @@ export function createPiSkillLibrary(input: {
         })),
     );
     return { skills, found, diagnostics };
+  };
+  let lastLoad: Promise<unknown> = Promise.resolve();
+  /** One after the other, because each changes the loader. */
+  const loadSkills = async () => {
+    const load = lastLoad.then(loadNow);
+    lastLoad = load.catch(() => undefined);
+    return await load;
   };
   const loadSnapshot = (owner: SkillLoadOwner): Promise<PiSkillSnapshot> => {
     if (!loading) {
@@ -433,10 +440,8 @@ export function createPiSkillLibrary(input: {
       pinned.delete(key);
       return captured;
     },
-    folders: async () => {
-      // A load that began before this call may have missed what changed since.
-      await loading?.promise.catch(() => undefined);
-      return Object.freeze(
+    folders: async () =>
+      Object.freeze(
         (await loadSkills()).found.map(({ skill, scope }) =>
           Object.freeze({
             name: skill.name,
@@ -445,8 +450,7 @@ export function createPiSkillLibrary(input: {
             scope,
           }),
         ),
-      );
-    },
+      ),
     trustWorkspace: () => {
       workspaceTrusted = true;
       settings.setProjectTrusted(true);

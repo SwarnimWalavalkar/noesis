@@ -43,11 +43,11 @@ export async function controlledHome(cleanups: (() => Promise<void>)[]) {
         : controlledToolCallResponse("execute", { source }, `call-${String(seen.length)}`);
     },
   });
-  const start = async () => {
+  const start = async (now = () => new Date()) => {
     const config = await resolveNoesisConfig({ home: directory, env: {}, cli: route });
     const host = await createApplicationHost(
       { ...config, reflection: { ...config.reflection, mode: "scheduled" } },
-      { services: { ...services, models }, triggers: { checkMs: 5, now: () => new Date() } },
+      { services: { ...services, models }, triggers: { checkMs: 5, now } },
     );
     cleanups.push(host.shutdown);
     const ask = async (sessionId: string, text: string, source: string): Promise<string> => {

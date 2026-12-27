@@ -23,8 +23,8 @@ export interface DetachedProgramsOptions {
     signal: AbortSignal,
     call: <Result>(call: () => Promise<Result>) => Promise<Result>,
   ) => Promise<void>;
-  /** Tells the session how a run ended or why it stopped. The same end is told once. */
-  readonly report: (run: DetachedRunRecord, problem?: string) => Promise<void>;
+  /** Tells the session how a run ended or why it stopped, once for each end. False when it is not the time yet. */
+  readonly report: (run: DetachedRunRecord) => Promise<boolean>;
 }
 
 interface ActiveRun {
@@ -45,6 +45,8 @@ export function createDetachedPrograms(options: DetachedProgramsOptions) {
   const { runs, workflows } = options;
   const active = new Map<string, ActiveRun>();
   const retries = new Map<string, { readonly count: number; readonly at: number }>();
+  /** The stopped runs whose session may not know it yet. */
+  const untold = new Set<string>();
   let resting = false;
   let started = false;
   let timer: NodeJS.Timeout | undefined;
@@ -73,15 +75,20 @@ export function createDetachedPrograms(options: DetachedProgramsOptions) {
     for (const release of waiting) release();
   };
 
-  const settle = async (run: DetachedRunRecord, problem?: string): Promise<void> => {
-    await options.report(run, problem);
-    if (isOver(run)) await runs.setState(run.runId, "told");
+  const tell = async (): Promise<void> => {
+    for (const run of await runs.listOpen()) {
+      const { runId, state } = run;
+      if (active.has(runId) || !(isOver(run) || (state === "stopped" && untold.has(runId)))) continue;
+      // One that cannot be told now is tried again, and never keeps the others from going on.
+      if (!(await options.report(run).catch(() => false))) continue;
+      untold.delete(runId);
+      if (isOver(run)) await runs.told(runId);
+    }
   };
   /** A phase failed. The run keeps what it did, and goes on only when somebody resumes it. */
   const stop = async (runId: string, problem: string): Promise<void> => {
-    await runs.setState(runId, "stopped");
-    const run = await runs.get(runId);
-    if (run) await settle(run, problem);
+    await runs.stop(runId, problem);
+    untold.add(runId);
   };
 
   const advance = async (of: ActiveRun): Promise<void> => {
@@ -97,8 +104,7 @@ export function createDetachedPrograms(options: DetachedProgramsOptions) {
     if (resting && controller.signal.aborted) return;
     const now = await runs.get(runId);
     if (!now) return;
-    if (isOver(now)) return await settle(now, problem);
-    if (problem === undefined) return;
+    if (isOver(now) || problem === undefined) return;
     // Nothing of the phase ran, when even its start was not stored.
     const { count } = retries.get(runId) ?? { count: 0 };
     if (now.updatedAt === run.updatedAt && count < MAX_RETRIES) {
@@ -126,16 +132,16 @@ export function createDetachedPrograms(options: DetachedProgramsOptions) {
   };
 
   const step = async (): Promise<void> => {
+    if (resting) return;
+    await tell();
     if (isHeld()) return;
     releaseHeld();
     const now = options.now();
     await runs.wakeDue(now.toISOString());
     for (const run of await runs.listOpen()) {
       if (isHeld()) return;
-      if (active.has(run.runId)) continue;
-      // The process may have ended after a run did and before its session heard of it.
-      if (isOver(run)) await settle(run);
-      else if (run.state !== "ready" || (retries.get(run.runId)?.at ?? 0) > now.getTime()) continue;
+      if (active.has(run.runId) || isOver(run)) continue;
+      if (run.state !== "ready" || (retries.get(run.runId)?.at ?? 0) > now.getTime()) continue;
       else if (run.cuts > MAX_CUTS) await stop(run.runId, CUT_TOO_OFTEN);
       else await start(run);
     }
@@ -150,7 +156,7 @@ export function createDetachedPrograms(options: DetachedProgramsOptions) {
     check,
     start: async (): Promise<void> => {
       // Told again, in case the process ended before it was stored. That has no second effect.
-      for (const run of await runs.listOpen()) if (run.state === "stopped") await options.report(run);
+      for (const { runId, state } of await runs.listOpen()) if (state === "stopped") untold.add(runId);
       started = true;
       check();
       timer = setInterval(check, options.checkMs ?? CHECK_MS);
@@ -195,7 +201,7 @@ export function createDetachedPrograms(options: DetachedProgramsOptions) {
         });
       }
       const wasOpen = run !== undefined && (of !== undefined || run.completedAt === undefined);
-      await runs.setState(runId, "told");
+      await runs.told(runId);
       return wasOpen;
     },
   });

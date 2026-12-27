@@ -209,11 +209,13 @@ export function createIntegrations(input: {
     }
     return found;
   };
-  /** Those that count now. */
+  /** Those that count now. One of the project takes the place of a global one with the same name. */
   const active = async (): Promise<readonly Integration[]> =>
-    (await readAll()).filter(
-      ({ enabled, isReadable, scope }) => enabled && isReadable && (scope === "global" || projectTrusted),
-    );
+    (await readAll())
+      .filter(
+        ({ enabled, isReadable, scope }) => enabled && isReadable && (scope === "global" || projectTrusted),
+      )
+      .filter(({ name }, index, all) => all.findIndex((other) => other.name === name) === index);
 
   const readServers = async (integration: Integration): Promise<readonly ScopedMcpServer[]> => {
     const sourcePath = join(integration.directory, SERVERS_FILE);
@@ -372,7 +374,12 @@ export function createIntegrations(input: {
         const complete = join(globalRoot, `.${name}.${randomUUID()}`);
         const replaced = `${complete}.old`;
         try {
-          await cp(from, complete, { recursive: true, filter: (path) => basename(path) !== ".git" });
+          await cp(from, complete, {
+            recursive: true,
+            // A link inside of it must not lead to where it came from, which may be gone afterwards.
+            verbatimSymlinks: true,
+            filter: (path) => basename(path) !== ".git",
+          });
           if (isThere) await rename(target, replaced);
           try {
             await rename(complete, target);
@@ -402,9 +409,13 @@ export function createIntegrations(input: {
       const replacements = await configured("global");
       await rm(integration.directory, { recursive: true });
       await updateConfig(integration.configKey, null);
+      const others = await mergeServers(
+        (await readAll()).filter(({ scope, isReadable }) => scope === "global" && isReadable),
+      );
+      // The OAuth sign-in goes by the name of the server, so it stays while another one has that name.
+      const kept = new Set([...Object.keys(replacements), ...others.servers.map((server) => server.name)]);
       for (const server of own)
-        if (!Object.hasOwn(replacements, server.name))
-          await forgetServerCredentials(home, projectDirectory ?? home, server);
+        await forgetServerCredentials(home, projectDirectory ?? home, server, kept.has(server.name));
     },
     configure: async (
       integration: Integration,

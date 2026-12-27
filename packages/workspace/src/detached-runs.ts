@@ -80,16 +80,29 @@ export function createDetachedRunStore(database: WorkspaceDatabase): Operational
         prompt ?? null,
       );
     },
-    setState: async (runId, state) => {
-      db.prepare("UPDATE detached_runs SET state = ?, cuts = 0 WHERE run_id = ?").run(state, runId);
+    stop: async (runId, error) =>
+      database.transaction(() => {
+        db.prepare("UPDATE workflow_runs SET error = ? WHERE run_id = ? AND completed_at IS NULL").run(
+          error,
+          runId,
+        );
+        db.prepare(`UPDATE detached_runs SET state = 'stopped', cuts = 0
+            WHERE run_id = ? AND state = 'ready'`).run(runId);
+      }),
+    told: async (runId) => {
+      db.prepare("UPDATE detached_runs SET state = 'told' WHERE run_id = ?").run(runId);
     },
-    resume: async (runId, correction) =>
-      Number(
-        db
+    resume: async (runId, correction, at) =>
+      database.transaction(() => {
+        const { changes } = db
           .prepare(`UPDATE detached_runs SET state = 'ready', cuts = 0, correction_json = ?
             WHERE run_id = ? AND state = 'stopped'`)
-          .run(correction === undefined ? null : JSON.stringify(correction), runId).changes,
-      ) === 1,
+          .run(correction === undefined ? null : JSON.stringify(correction), runId);
+        if (Number(changes) !== 1) return false;
+        // When it stops again before a phase starts, that is another end, which is told too.
+        db.prepare("UPDATE workflow_runs SET updated_at = ? WHERE run_id = ?").run(at, runId);
+        return true;
+      }),
     phaseStarted: async (runId) => {
       db.prepare("UPDATE detached_runs SET again = 0, correction_json = NULL WHERE run_id = ?").run(runId);
     },
@@ -125,13 +138,14 @@ export function createDetachedRunStore(database: WorkspaceDatabase): Operational
       database.transaction(() => {
         for (const run of db.prepare(`${DETACHED} WHERE detached.state = 'waiting'`).all()) {
           const waiting = decodeDetachedRun(run);
+          // One that came after the time is kept for a later wait.
           const signal =
             waiting.signal === undefined
               ? undefined
               : db
-                  .prepare(`SELECT * FROM workflow_signals WHERE run_id = ? AND name = ? AND taken = 0
-                    ORDER BY sequence LIMIT 1`)
-                  .get(waiting.runId, waiting.signal);
+                  .prepare(`SELECT * FROM workflow_signals WHERE run_id = ?1 AND name = ?2 AND taken = 0
+                    AND (?3 IS NULL OR received_at <= ?3) ORDER BY sequence LIMIT 1`)
+                  .get(waiting.runId, waiting.signal, waiting.until ?? null);
           if (signal !== undefined) {
             db.prepare("UPDATE workflow_signals SET taken = 1 WHERE sequence = ?").run(
               requiredNumber(signal, "sequence"),

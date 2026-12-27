@@ -1407,9 +1407,13 @@ export async function createApplicationRuntimeComposition(
         record.callId.startsWith(`${directTaskId}:direct:`));
     await binding?.parentReady;
     // A call that is made again after a restart keeps the row it has.
-    const earlier = continuedTurns.has(record.turnId ?? directTaskId ?? "")
-      ? await workspace.operational.toolCalls.get(record.callId)
-      : undefined;
+    const earlier =
+      continuedTurns.has(record.turnId ?? directTaskId ?? "") ||
+      // A phase of a Program that goes on without a turn runs in a new execution then.
+      (record.turnId === undefined && !directInvocation)
+        ? await workspace.operational.toolCalls.get(record.callId)
+        : undefined;
+    const executionId = earlier?.executionId ?? record.executionId;
     const directTimelineSequence = directInvocation
       ? (earlier?.timelineSequence ?? directActionTimelines.get(record.callId))
       : undefined;
@@ -1421,12 +1425,12 @@ export async function createApplicationRuntimeComposition(
       } as const)
         .addOptional(record.turnId ? { turnId: record.turnId } : undefined)
         .addOptional(binding ? { parentToolCallId: binding.parentToolCallId } : undefined)
-        .addOptional(!directInvocation ? { executionId: record.executionId } : undefined)
+        .addOptional(!directInvocation ? { executionId } : undefined)
         .add({
           toolName: record.toolName,
           request: Object.freeze(
             createConditionalObject({} as const)
-              .addOptional(!directInvocation ? { executionId: record.executionId } : undefined)
+              .addOptional(!directInvocation ? { executionId } : undefined)
               .add({
                 catalogId: record.catalogId,
                 catalogDigest: record.catalogDigest,
@@ -2671,7 +2675,7 @@ export async function createApplicationRuntimeComposition(
         name: "programs.runs",
         label: "List Program runs",
         description:
-          "List script- and workflow-mode Program runs in this session. With everywhere: true, list the runs of every session that go on by themselves and are not over. waits says what a run waits for, and stopped that a phase failed and only programs.resume goes on.",
+          "List script- and workflow-mode Program runs in this session. With everywhere: true, list the runs of every session that go on by themselves and are not over. waits says what a run waits for, and stopped that a phase failed and only programs.resume in its session goes on.",
         inputSchema: z.strictObject({ everywhere: z.boolean().optional() }),
         outputSchema: z.array(
           z.discriminatedUnion("mode", [
@@ -2853,7 +2857,7 @@ export async function createApplicationRuntimeComposition(
         name: "programs.resume",
         label: "Resume Program",
         description:
-          "Resume a paused workflow-mode Program from its exact pinned definition. The failed phase runs again. With the same input, its calls that already completed give their recorded results and have no second effect, also a command that ended with an error. To make them run again after you fixed something outside, pass a correction that changes the phase's input.",
+          "Resume a paused workflow-mode Program of this session from its exact pinned definition. The failed phase runs again. With the same input, its calls that already completed give their recorded results and have no second effect, also a command that ended with an error. To make them run again after you fixed something outside, pass a correction that changes the phase's input.",
         inputSchema: z.strictObject({
           runId: z.string().min(1),
           correction: JsonValueSchema.optional(),
@@ -2887,8 +2891,12 @@ export async function createApplicationRuntimeComposition(
         execute: async ({ runId, correction }, context) => {
           const run = await workspace.operational.workflows.getRun(runId);
           if (!run) throw new Error(`Unknown workflow run ${runId}`);
+          if (run.sessionId !== plan.sessionId)
+            throw new Error(`Workflow run ${runId} belongs to another session`);
+          if (run.projectId !== project.projectId)
+            throw new Error(`Workflow run ${runId} belongs to another project`);
           if (await workspace.operational.detachedRuns.get(runId)) {
-            if (!(await workspace.operational.detachedRuns.resume(runId, correction)))
+            if (!(await workspace.operational.detachedRuns.resume(runId, correction, now().toISOString())))
               throw new Error(
                 `Workflow run ${runId} goes on by itself and has not stopped. programs.signal ends a wait for a signal.`,
               );
@@ -2901,10 +2909,6 @@ export async function createApplicationRuntimeComposition(
               value: null,
             };
           }
-          if (run.sessionId !== plan.sessionId)
-            throw new Error(`Workflow run ${runId} belongs to another session`);
-          if (run.projectId !== project.projectId)
-            throw new Error(`Workflow run ${runId} belongs to another project`);
           if (run.status === "completed") {
             if (run.output === undefined) throw new Error(`Completed workflow run ${runId} has no output`);
             // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
@@ -3044,7 +3048,11 @@ export async function createApplicationRuntimeComposition(
                 definitionDigest: effect.definition.revision.contentDigest,
               }),
               inputSchema: inputAdapter.schema,
-              outputSchema: savedWorkflowValueSchema(manifest.outputSchema),
+              // One that waits goes on without this call, and gives its run in place of an output.
+              outputSchema: z.union([
+                savedWorkflowValueSchema(manifest.outputSchema),
+                z.strictObject({ runId: z.string(), status: z.enum(["running", "waiting"]) }),
+              ]),
               effect: () => ({
                 effect: "execute",
                 resource: adapterResource,
@@ -4244,6 +4252,18 @@ export async function createApplicationRuntimeComposition(
           });
         }
       } else {
+        // Calls are recognized by the tools they were made with, so a phase that began with others could
+        // repeat what it did. One that only waited has not begun.
+        const begun = completedPhases.find(({ phaseIndex }) => phaseIndex === existing.currentPhase);
+        const isSameInput =
+          resumeValue === undefined || canonicalJson(resumeValue) === canonicalJson(begun?.input ?? null);
+        if (going && begun?.status === "failed" && begun.executionId !== undefined && isSameInput) {
+          const code = await workspace.operational.codeExecutions.get(begun.executionId);
+          if (code && code.catalogDigest !== executionCatalogDigest)
+            throw new Error(
+              `The tools of Noesis changed since the phase ${begun.phaseName} began, so it cannot go on where it was. Check what it already did, and resume it with a correction that changes its input, which runs it from its start.`,
+            );
+        }
         const claimed = await workspace.operational.workflows.claimPausedRun(
           existing.runId,
           plan.sessionId,
@@ -4266,9 +4286,9 @@ export async function createApplicationRuntimeComposition(
         const prior = completedPhases.find((candidate) => candidate.phaseIndex === phaseIndex);
         const isNextRound =
           prior?.status === "completed" && going?.again === true && phaseIndex === existing?.currentPhase;
-        if (prior?.status === "completed" && !isNextRound) {
+        if (prior?.status === "completed") {
           if (resumeValue === undefined && prior.output !== undefined) value = prior.output;
-          continue;
+          if (!isNextRound) continue;
         }
         if (context.signal.aborted) {
           const now = new Date().toISOString();
@@ -6332,9 +6352,10 @@ export async function createApplicationRuntimeComposition(
     text: string,
     timelineSequence: number,
     createdAt = new Date().toISOString(),
+    messageId = `${turnId}:notice:${String(timelineSequence)}`,
   ): Promise<void> => {
     await workspace.operational.messages.put({
-      messageId: `${turnId}:notice:${String(timelineSequence)}`,
+      messageId,
       sessionId,
       role: "system",
       content: text,
@@ -7478,29 +7499,35 @@ export async function createApplicationRuntimeComposition(
    * Tells the session of a Program how it ended. The session goes on with that in a turn, unless there
    * is nothing to say or its starter wanted it only shown.
    */
-  const reportProgram: DetachedProgramsOptions["report"] = async (run, problem) => {
+  const reportProgram: DetachedProgramsOptions["report"] = async (run) => {
     const { runId, sessionId, turnId, program, status, prompt } = run;
-    if (status === "cancelled" || turnId === undefined || !(await wakeableSession(sessionId))) return;
+    if (status === "cancelled" || turnId === undefined || !(await wakeableSession(sessionId))) return true;
     const record = await workspace.operational.workflows.getRun(runId);
     const output = record?.output ?? null;
     const failed = status !== "completed";
-    if (!failed && output === null) return;
-    const error = problem ?? run.error ?? "No reason was recorded.";
+    if (!failed && output === null) return true;
+    const error = run.error ?? "No reason was recorded.";
     const { behind } = await originOf({ sessionId, turnId });
     await loadTrail(sessionId);
     if (prompt === "") {
+      const messageId = `${turnId}:notice:${runId}@${run.updatedAt}`;
+      if (await workspace.operational.messages.get(messageId)) return true;
       // The turn that started it ends first, so that its own end does not hide this one.
-      while ((await interactions.inspect(sessionId)).active?.turnId === turnId) await delay(DRAIN_CHECK_MS);
+      if ((await interactions.inspect(sessionId)).active?.turnId === turnId) return false;
       const text = failed ? `The Program ${program} stopped. ${error}` : displayOutput(output);
-      const { nextTimelineSequence } = await turnRecords(sessionId, turnId);
-      await noteInTurn(sessionId, turnId, text, nextTimelineSequence);
-      return await unattendedWork.programEnded({
+      await unattendedWork.programEnded({
         sessionId,
         turnId,
         trigger: behind,
         outcome: failed ? "failed" : "completed",
         text,
       });
+      // Last, because it also says that this end was told.
+      const { nextTimelineSequence } = await turnRecords(sessionId, turnId);
+      await noteInTurn(sessionId, turnId, text, nextTimelineSequence, undefined, messageId);
+      if (sessionEvents.followed(sessionId))
+        sessionEvents.publish({ type: "agent", sessionId, turnId, event: { type: "notice", text } });
+      return true;
     }
     const text = failed
       ? `The Program ${program} (run ${runId}), which an earlier turn of this session started, stopped before it was done. ${
@@ -7537,6 +7564,7 @@ export async function createApplicationRuntimeComposition(
       {},
       "trigger",
     );
+    return true;
   };
   detachedPrograms = createDetachedPrograms({
     runs: workspace.operational.detachedRuns,

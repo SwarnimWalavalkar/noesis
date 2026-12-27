@@ -73,6 +73,12 @@ const sessionGone = (sessionId: string): string =>
   `The session ${sessionId} that this trigger was to wake no longer exists. This run is in a new session, without that conversation.`;
 const withNote = (note: string | undefined, prompt: string): string =>
   note === undefined ? prompt : `${note}\n\n${prompt}`;
+/** What the turn of a trigger works on. One that only runs a Program may have no prompt. */
+const promptOf = ({
+  settings: { program },
+  prompt,
+}: Pick<Extract<TriggerFile, { readonly ok: true }>, "settings" | "prompt">): string =>
+  prompt === "" && program !== undefined ? `Run the Program ${program}.` : prompt;
 /** Until when a webhook waits for its one delivery, when its file gives a time. */
 const deadlineOf = ({ at, timezone }: WebhookSettings): Date | undefined =>
   at === undefined ? undefined : onceDue({ at, timezone });
@@ -338,7 +344,7 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
     due: Date,
     run: TriggerRunRecord | undefined,
   ): Promise<void> => {
-    const { name, settings, prompt } = trigger;
+    const { name, settings } = trigger;
     const scheduledAt = due.toISOString();
     const skip = async (reason: string): Promise<void> =>
       await records.recordSkip({ name, startedBy: "schedule", scheduledAt, reason });
@@ -358,7 +364,7 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
       const { sessionId, note } = await openSession(name, settings);
       if (await waitsForUser(sessionId)) return isOnce ? undefined : await skip(SESSION_PAUSED);
       const intentId = itemId(name, scheduledAt);
-      const text = withNote(note, prompt);
+      const text = withNote(note, promptOf(trigger));
       await options.queue.dispatch(sessionId, { type: "enqueue", intentId, text }, {}, "trigger");
       await records.recordFire({
         name,
@@ -413,7 +419,7 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
       const opened = await openSession(name, trigger.settings);
       ({ sessionId } = opened);
       const attachment = { name: basename(body.path), mimeType: body.mediaType, artifact: body };
-      const text = withNote(opened.note, trigger.prompt);
+      const text = withNote(opened.note, promptOf(trigger));
       await options.queue.dispatch(
         sessionId,
         { type: "enqueue", intentId, text, attachments: [attachment] },
@@ -1068,10 +1074,8 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
     },
     receive: async (delivery) => {
       if (closed) throw new Error("Noesis is stopping.");
-      const { trigger, deliveryId } = delivery;
+      const { trigger, deliveryId, run: runId } = delivery;
       const receivedAt = timestamp();
-      const file = (await folder.read()).find((candidate) => candidate.name === trigger);
-      const runId = file?.ok && file.settings.source === "webhook" ? file.settings.run : undefined;
       if (runId !== undefined) {
         // A signal starts nothing by itself, so a pause does not lose it.
         const status = await options.signalRun({
@@ -1298,7 +1302,9 @@ export async function createUnattendedWork(options: UnattendedWorkOptions) {
     runNow,
     /** Runs a trigger now, as its file says it. */
     runTrigger: async (name: string): Promise<string> => {
-      const { settings, prompt } = await folder.readOne(name);
+      const trigger = await folder.readOne(name);
+      const { settings } = trigger;
+      const prompt = promptOf(trigger);
       return await runNow({
         name,
         prompt: settings.source === "webhook" ? `${prompt}\n\n${NO_DELIVERY}` : prompt,

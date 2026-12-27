@@ -33,6 +33,11 @@ describe("CLI argument grammar", () => {
       message: "--trust-workspace is valid only for the tui, run, skills, or integrations command",
     },
     {
+      args: ["integrations", "remove", "demo", "--workspace", "--trust-workspace"],
+      message:
+        "integrations remove is only for global ones. Those of a project are folders in its .noesis/integrations.",
+    },
+    {
       args: ["--continue", "--resume"],
       message: "--continue and --resume are mutually exclusive",
     },

@@ -223,7 +223,14 @@ export function renderIntegrationsPanel(
     editing
       ? ["enter save", "empty goes back to the default", "esc cancel"]
       : settingIndex !== undefined
-        ? ["↑/↓ move", "enter change", "esc back"]
+        ? [
+            "↑/↓ move",
+            "enter change",
+            ...(selected && "installed" in selected && selected.installed.settings[settingIndex]?.isSet
+              ? ["d default"]
+              : []),
+            "esc back",
+          ]
         : confirming
           ? ["y remove", "any other key keeps it"]
           : [
@@ -242,7 +249,7 @@ export function renderIntegrationsPanel(
   // Both borders and the three rules, with the header.
   const fixed = 6 + notes.length + keys.length;
   const body = Math.max(4, frame.limit - fixed);
-  const shownDetail = detail.slice(0, Math.max(1, body - Math.min(rows.length, 5)));
+  const shownDetail = around(detail, settingIndex ?? 0, Math.max(1, body - Math.min(rows.length, 5)));
   const position = Math.max(
     0,
     rows.findIndex(({ key }) => key !== undefined && key === selected?.key),
@@ -270,10 +277,15 @@ export function createTuiIntegrationsOrchestration(input: {
   const { runtime, tui, colorEnabled } = input;
   let handle: OverlayHandle | undefined;
   let close: (() => void) | undefined;
+  let openings = 0;
 
   const open = async (sessionId: string): Promise<void> => {
     close?.();
+    openings += 1;
+    const opening = openings;
     let list = await runtime.listIntegrations(sessionId);
+    // It was opened again or disposed of meanwhile.
+    if (opening !== openings) return;
     let selectedKey = entriesOf(list)[0]?.key;
     let note: { readonly text: string; readonly tone: "info" | "attention" } | undefined;
     let confirming = false;
@@ -293,6 +305,10 @@ export function createTuiIntegrationsOrchestration(input: {
       if (entries.some(({ key }) => key === selectedKey)) return;
       settingIndex = undefined;
       editor = undefined;
+      if (confirming) {
+        confirming = false;
+        note = undefined;
+      }
       selectedKey = entries[Math.min(Math.max(0, position), entries.length - 1)]?.key;
     };
     const refresh = async (): Promise<void> => {
@@ -340,14 +356,14 @@ export function createTuiIntegrationsOrchestration(input: {
       handle = undefined;
       tui.requestRender();
     };
-    const edit = (integration: IntegrationSummary, { key, type, value }: IntegrationSetting): void => {
-      const save = (next: IntegrationSettingValue | null): void =>
-        void change(`Changing ${key}…`, {
-          type: "configure",
-          directory: integration.directory,
-          settings: { [key]: next },
-        });
-      if (type === "boolean") return save(value !== true);
+    const save = (
+      { directory }: IntegrationSummary,
+      { key }: IntegrationSetting,
+      value: IntegrationSettingValue | null,
+    ): void => void change(`Changing ${key}…`, { type: "configure", directory, settings: { [key]: value } });
+    const edit = (integration: IntegrationSummary, setting: IntegrationSetting): void => {
+      const { key, type, value } = setting;
+      if (type === "boolean") return save(integration, setting, value !== true);
       const field = new Input();
       field.setValue(value === null ? "" : typeof value === "object" ? value.join(", ") : String(value));
       // To the end of what is there, so that typing goes on from it.
@@ -359,7 +375,7 @@ export function createTuiIntegrationsOrchestration(input: {
       field.onSubmit = (text) => {
         editor = undefined;
         try {
-          save(text.trim().length === 0 ? null : parseIntegrationSetting(type, text));
+          save(integration, setting, text.trim().length === 0 ? null : parseIntegrationSetting(type, text));
         } catch (cause) {
           complain(cause);
         }
@@ -369,13 +385,13 @@ export function createTuiIntegrationsOrchestration(input: {
     };
     const handleSettings = (data: string, integration: IntegrationSummary, index: number): void => {
       const { settings } = integration;
+      const setting = settings[index];
       if (matchesKey(data, "escape")) settingIndex = undefined;
       else if (matchesKey(data, "up")) settingIndex = Math.max(0, index - 1);
       else if (matchesKey(data, "down")) settingIndex = Math.min(settings.length - 1, index + 1);
-      else if ((matchesKey(data, "enter") || matchesKey(data, "space")) && !busy) {
-        const setting = settings[index];
-        if (setting) edit(integration, setting);
-      }
+      else if (!setting || busy) return;
+      else if (matchesKey(data, "enter") || matchesKey(data, "space")) edit(integration, setting);
+      else if (data === "d" && setting.isSet) save(integration, setting, null);
     };
     const handleKey = (data: string): void => {
       if (editor) return editor.field.handleInput(data);
@@ -482,6 +498,9 @@ export function createTuiIntegrationsOrchestration(input: {
   return Object.freeze({
     open,
     ownsKeyboardFocus: () => Boolean(handle?.isFocused()),
-    dispose: () => close?.(),
+    dispose: () => {
+      openings += 1;
+      close?.();
+    },
   });
 }

@@ -35,6 +35,8 @@ CREATE TABLE workflow_signals (
   taken INTEGER NOT NULL DEFAULT 0 CHECK (taken IN (0, 1)),
   UNIQUE (run_id, name, signal_id)
 ) STRICT;
+-- Those that were taken stay, so that a repeat is known, and are not read again for that.
+CREATE INDEX workflow_signals_kept ON workflow_signals(run_id, name, sequence) WHERE taken = 0;
 
 -- A completed phase may now start another round, which is a new attempt with an execution of its own.
 DROP TRIGGER workflow_phase_lineage_immutable;

@@ -196,6 +196,8 @@ export interface WebhookDelivery {
   /** What to call the file with its body. */
   readonly fileName: string;
   readonly body: Uint8Array;
+  /** The run that gets it as a signal, by the same settings that it was checked with. */
+  readonly run?: string | undefined;
 }
 
 /** BOUNDARY: The two fields of a Slack body that are for the receiver and not for the model. */
@@ -276,6 +278,7 @@ async function answer(hooks: WebhookReceiver, incoming: IncomingMessage): Promis
     deliveryId,
     fileName: `${[settings.scheme, event].filter(Boolean).join("-")}.json`,
     body,
+    run: settings.run,
   });
   if (result === "full") return { status: 503, text: "Too many deliveries are waiting. Try again later." };
   return { status: result === "accepted" ? 202 : 200, text: result };
