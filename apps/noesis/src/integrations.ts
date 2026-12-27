@@ -31,6 +31,8 @@ import { forgetServerCredentials } from "./mcp-integration.ts";
 
 const MANIFEST_FILE = "integration.json";
 const SERVERS_FILE = "mcp.json";
+/** A text in `mcp.json` may take the value of a setting with this. */
+const SETTING_REFERENCE = /\$\{settings\.([A-Za-z][A-Za-z0-9_]*)\}/gu;
 /** The folders of global integrations are here in the home, and those of a project in its `.noesis`. */
 const DIRECTORY = "integrations";
 
@@ -217,9 +219,28 @@ export function createIntegrations(input: {
       )
       .filter(({ name }, index, all) => all.findIndex((other) => other.name === name) === index);
 
-  const readServers = async (integration: Integration): Promise<readonly ScopedMcpServer[]> => {
+  /** `partly` also gives those that need a setting that has no value, so that what belongs to them is found. */
+  const readServers = async (
+    integration: Integration,
+    partly: boolean,
+  ): Promise<readonly ScopedMcpServer[]> => {
     const sourcePath = join(integration.directory, SERVERS_FILE);
-    return Object.entries((await readMcpConfig(sourcePath)).servers).map(([name, config]) => ({
+    const missing = new Set<string>();
+    const config = await readMcpConfig(sourcePath, (text) =>
+      text.replace(SETTING_REFERENCE, (reference, key: string) => {
+        const value = integration.settings.find((setting) => setting.key === key)?.value ?? null;
+        // It stands inside of a text in JSON, so it is written as one, without the quotes around it.
+        if (value !== null && value !== "") return JSON.stringify(String(value)).slice(1, -1);
+        missing.add(key);
+        return reference;
+      }),
+    ).catch((cause: unknown) => {
+      if (missing.size === 0) throw cause;
+      return undefined;
+    });
+    if (config === undefined || (missing.size > 0 && !partly))
+      throw new Error(`It needs the setting ${[...missing].join(" and ")}.`);
+    return Object.entries(config.servers).map(([name, config]) => ({
       name,
       scope: integration.scope,
       sourcePath,
@@ -228,12 +249,12 @@ export function createIntegrations(input: {
     }));
   };
   /** The servers of several of one scope. A file that cannot be read never hides those of the others. */
-  const mergeServers = async (integrations: readonly Integration[]) => {
+  const mergeServers = async (integrations: readonly Integration[], partly = false) => {
     const servers = new Map<string, ScopedMcpServer>();
     const problems = new Map<string, string>();
     for (const integration of integrations)
       try {
-        for (const server of await readServers(integration)) {
+        for (const server of await readServers(integration, partly)) {
           const earlier = servers.get(server.name);
           if (earlier)
             problems.set(
@@ -405,12 +426,13 @@ export function createIntegrations(input: {
     /** Deletes a global one with its settings, and forgets how to sign in to its servers. */
     remove: async (name: string): Promise<void> => {
       const integration = await find(name, "global");
-      const own = integration.isReadable ? (await mergeServers([integration])).servers : [];
+      const own = integration.isReadable ? (await mergeServers([integration], true)).servers : [];
       const replacements = await configured("global");
       await rm(integration.directory, { recursive: true });
       await updateConfig(integration.configKey, null);
       const others = await mergeServers(
         (await readAll()).filter(({ scope, isReadable }) => scope === "global" && isReadable),
+        true,
       );
       // The OAuth sign-in goes by the name of the server, so it stays while another one has that name.
       const kept = new Set([...Object.keys(replacements), ...others.servers.map((server) => server.name)]);

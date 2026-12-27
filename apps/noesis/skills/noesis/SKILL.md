@@ -392,7 +392,7 @@ mcp.json                       {"servers": {"NAME": {...}}}, each as in mcp.conf
 programs/NAME/program.json     a Program, with index.mjs in script mode
 ```
 
-The folder has the name that `integration.json` says. A setting has the type `string`, `number`, `boolean`, or `string[]`. A Program reads them with `tools.integrations.settings({ name })` and names `integrations.settings` in its `requiredTools`. Never put a secret into a setting or into `mcp.json`, which names environment references. A local server without `cwd` runs in the folder. A Git repository with these files at its top can be installed by its URL. A server of the same name that the user configured is used instead of one here. `mcp.set_enabled` and `mcp.remove` do not work on a server of an integration.
+The folder has the name that `integration.json` says. A setting has the type `string`, `number`, `boolean`, or `string[]`. A Program reads them with `tools.integrations.settings({ name })` and names `integrations.settings` in its `requiredTools`. A text in `mcp.json` takes the value of a setting with `${settings.KEY}`. While that setting has no value, `problem` names it and no server of the integration is connected. Never put a secret into a setting or into `mcp.json`, which names environment references. A local server without `cwd` runs in the folder. A Git repository with these files at its top can be installed by its URL. A server of the same name that the user configured is used instead of one here. `mcp.set_enabled` and `mcp.remove` do not work on a server of an integration.
 
 ## Manage MCP servers
 

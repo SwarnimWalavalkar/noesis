@@ -71,7 +71,8 @@ The first version was a skill folder that also had `mcp.json`. That was the smal
 - **What the user chose is in `config.json`**, under `integrations`: `enabled` and the values of the settings, by name, and by path for one of a project. `integration.json` only declares the settings, so an update does not overwrite a choice and a repository does not show one.
 - **Settings guide and do not protect.** The model gets the values with each skill of the integration, and Programs read them with `integrations.settings`. Limits that hold against the model need another design, which is deferred.
 - **Triggers do not start by themselves.** The skill offers examples, and the agent writes one when the user says yes.
-- **The built-in ones** are `github`, `slack`, `notion`, and `readwise`. GitHub and Slack take no client that registers itself, so they use a token in a header. Notion and Readwise use OAuth in the browser.
+- **The built-in ones** are `github`, `slack`, `notion`, and `readwise`. Notion and Readwise let a client register itself, so their sign-in is only a page in the browser. GitHub and Slack do not.
+- **No tokens to paste where the service offers OAuth.** Slack takes an app of the user's workspace, or one from its marketplace. The user creates it from a link that holds the manifest, and its client ID, which is no secret, is a setting that `mcp.json` reads. PKCE takes the place of the client secret, and refresh tokens keep the sign-in. When Noesis has an app in the marketplace, its ID becomes the default and that step goes away. GitHub comes next, with an app of Noesis and its device sign-in. Until then it takes a personal access token. Noesis never uses the client ID of another product.
 
 ## Order of work
 

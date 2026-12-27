@@ -136,8 +136,9 @@ function issueLocation(issue: z.core.$ZodIssue | undefined): string {
   return ` at /${issue.path.map((part) => String(part).replaceAll("~", "~0").replaceAll("/", "~1")).join("/")}`;
 }
 
-export async function readMcpConfig(path: string): Promise<McpConfig> {
-  return (await readMcpConfigSnapshot(path)).config;
+/** `fill` may change the text of the file before it is read. */
+export async function readMcpConfig(path: string, fill?: (text: string) => string): Promise<McpConfig> {
+  return (await readMcpConfigSnapshot(path, fill)).config;
 }
 
 export async function loadMcpConfig(input: {
@@ -187,7 +188,10 @@ interface McpConfigSnapshot {
 const configMutationTails = new Map<string, Promise<void>>();
 const MAX_CONFIG_MUTATION_ATTEMPTS = 8;
 
-async function readMcpConfigSnapshot(path: string): Promise<McpConfigSnapshot> {
+async function readMcpConfigSnapshot(
+  path: string,
+  fill?: (text: string) => string,
+): Promise<McpConfigSnapshot> {
   let raw: string;
   try {
     raw = await readFile(path, "utf8");
@@ -200,7 +204,7 @@ async function readMcpConfigSnapshot(path: string): Promise<McpConfigSnapshot> {
 
   let value: unknown;
   try {
-    value = JSON.parse(raw);
+    value = JSON.parse(fill ? fill(raw) : raw);
   } catch (error) {
     throw createMcpConfigError(path, "invalid JSON", { cause: error });
   }
