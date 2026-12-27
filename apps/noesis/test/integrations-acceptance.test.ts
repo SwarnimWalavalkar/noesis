@@ -121,6 +121,11 @@ test("installing an integration connects its server at once, and removing it tak
   await expect(credentials.read("global:demo")).resolves.toMatchObject({
     serverUrl: "https://example.com/mcp",
   });
+  // It goes with the integration, also when its server cannot be used because a setting has no value.
+  await writeFile(
+    join(directory, "integrations", "demo", "mcp.json"),
+    JSON.stringify({ servers: { demo: { type: "remote", url: "${settings.address}" } } }),
+  );
   const removed = await second.ask(
     trailId,
     "Remove it.",
@@ -289,6 +294,12 @@ test("a server that takes a setting is there once the setting has a value", asyn
   await expect(set("server")).resolves.toEqual([null, ["connected"]]);
   await expect(ask(trailId, "What is there?", tools("demo"))).resolves.toContain("mcp.demo.echo");
   await expect(set(null)).resolves.toEqual(["It needs the setting entry.", []]);
+  const servers = join(directory, "integrations", "demo", "mcp.json");
+  await writeFile(servers, (await readFile(servers, "utf8")).replace("entry", "entyr"));
+  await expect(set("server")).resolves.toEqual([
+    expect.stringContaining("takes the setting entyr, which integration.json does not have"),
+    [],
+  ]);
 }, 60_000);
 
 test("the Slack integration asks for what its app is made with", async () => {

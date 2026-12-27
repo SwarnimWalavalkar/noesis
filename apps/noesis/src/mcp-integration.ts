@@ -319,7 +319,7 @@ function clientConfig(config: McpServerConfig): ClientMcpServerConfig {
         .addOptional(config.headers ? { headers: config.headers } : undefined)
         .finish();
 }
-function secretKey(server: ScopedMcpServer): string {
+function secretKey(server: Pick<ScopedMcpServer, "scope" | "name" | "sourcePath">): string {
   return sha256(canonicalJson({ scope: server.scope, name: server.name, sourcePath: server.sourcePath }));
 }
 function secretIdentity(server: ScopedMcpServer): string {
@@ -346,7 +346,7 @@ interface McpScopeInput {
 export async function forgetServerCredentials(
   home: string,
   projectDirectory: string,
-  server: ScopedMcpServer,
+  server: Pick<ScopedMcpServer, "scope" | "name" | "sourcePath">,
   keepOAuth: boolean,
 ): Promise<void> {
   await createSecureMcpSecretCredentialStore(mcpSecretCredentialPath(home)).delete(secretKey(server));

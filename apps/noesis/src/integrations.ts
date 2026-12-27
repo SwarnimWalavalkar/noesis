@@ -55,6 +55,7 @@ const ManifestSchema = z.strictObject({
   description: z.string().trim().min(1),
   settings: z.record(z.string().regex(/^[A-Za-z][A-Za-z0-9_]{0,63}$/u), SettingSchema).default({}),
 });
+const ServerNamesSchema = z.object({ servers: z.record(z.string(), z.unknown()) });
 type Manifest = z.output<typeof ManifestSchema>;
 
 export interface Integration {
@@ -219,11 +220,7 @@ export function createIntegrations(input: {
       )
       .filter(({ name }, index, all) => all.findIndex((other) => other.name === name) === index);
 
-  /** `partly` also gives those that need a setting that has no value, so that what belongs to them is found. */
-  const readServers = async (
-    integration: Integration,
-    partly: boolean,
-  ): Promise<readonly ScopedMcpServer[]> => {
+  const readServers = async (integration: Integration): Promise<readonly ScopedMcpServer[]> => {
     const sourcePath = join(integration.directory, SERVERS_FILE);
     const missing = new Set<string>();
     const config = await readMcpConfig(sourcePath, (text) =>
@@ -236,10 +233,11 @@ export function createIntegrations(input: {
       }),
     ).catch((cause: unknown) => {
       if (missing.size === 0) throw cause;
-      return undefined;
     });
-    if (config === undefined || (missing.size > 0 && !partly))
-      throw new Error(`It needs the setting ${[...missing].join(" and ")}.`);
+    const unknown = [...missing].find((key) => !integration.settings.some((setting) => setting.key === key));
+    if (unknown !== undefined)
+      throw new Error(`${sourcePath} takes the setting ${unknown}, which ${MANIFEST_FILE} does not have.`);
+    if (!config || missing.size > 0) throw new Error(`It needs the setting ${[...missing].join(" and ")}.`);
     return Object.entries(config.servers).map(([name, config]) => ({
       name,
       scope: integration.scope,
@@ -248,13 +246,22 @@ export function createIntegrations(input: {
       config: config.type === "local" ? { cwd: integration.directory, ...config } : config,
     }));
   };
+  /** The names alone, also of servers that cannot be used now, so that what was kept for them is found. */
+  const serverNames = async ({ directory }: Integration): Promise<readonly string[]> => {
+    try {
+      const file = JSON.parse(await readFile(join(directory, SERVERS_FILE), "utf8"));
+      return Object.keys(ServerNamesSchema.parse(file).servers);
+    } catch {
+      return [];
+    }
+  };
   /** The servers of several of one scope. A file that cannot be read never hides those of the others. */
-  const mergeServers = async (integrations: readonly Integration[], partly = false) => {
+  const mergeServers = async (integrations: readonly Integration[]) => {
     const servers = new Map<string, ScopedMcpServer>();
     const problems = new Map<string, string>();
     for (const integration of integrations)
       try {
-        for (const server of await readServers(integration, partly)) {
+        for (const server of await readServers(integration)) {
           const earlier = servers.get(server.name);
           if (earlier)
             problems.set(
@@ -426,18 +433,23 @@ export function createIntegrations(input: {
     /** Deletes a global one with its settings, and forgets how to sign in to its servers. */
     remove: async (name: string): Promise<void> => {
       const integration = await find(name, "global");
-      const own = integration.isReadable ? (await mergeServers([integration], true)).servers : [];
+      const own = await serverNames(integration);
       const replacements = await configured("global");
       await rm(integration.directory, { recursive: true });
       await updateConfig(integration.configKey, null);
-      const others = await mergeServers(
-        (await readAll()).filter(({ scope, isReadable }) => scope === "global" && isReadable),
-        true,
+      const others = await Promise.all(
+        (await readAll()).filter(({ scope }) => scope === "global").map(serverNames),
       );
       // The OAuth sign-in goes by the name of the server, so it stays while another one has that name.
-      const kept = new Set([...Object.keys(replacements), ...others.servers.map((server) => server.name)]);
-      for (const server of own)
-        await forgetServerCredentials(home, projectDirectory ?? home, server, kept.has(server.name));
+      const kept = new Set([...Object.keys(replacements), ...others.flat()]);
+      const sourcePath = join(integration.directory, SERVERS_FILE);
+      for (const name of own)
+        await forgetServerCredentials(
+          home,
+          projectDirectory ?? home,
+          { name, scope: "global", sourcePath },
+          kept.has(name),
+        );
     },
     configure: async (
       integration: Integration,

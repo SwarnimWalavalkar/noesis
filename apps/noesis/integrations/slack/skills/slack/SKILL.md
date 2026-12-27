@@ -24,9 +24,9 @@ Slack lets only an app of the user's own workspace use its server, so the user c
    Say that it creates an app named Noesis that may read and write in Slack as them. Then open it in their browser, or give them the link when Noesis runs on another computer. They pick the workspace and choose **Create**.
 
 2. They copy the **Client ID** from **Basic Information** of the new app. It is not a secret, so they can paste it into the conversation. Set it with `integrations.configure({ name: "slack", settings: { clientId } })`. Never ask for the client secret, which is not needed.
-3. Run `mcp.authenticate` with name `slack` and scope `global`, or `project` when this integration belongs to the project. A page of Slack opens, where they choose **Allow**. Some workspaces need an administrator to approve the app first.
+3. Run `mcp.authenticate` with name `slack` and scope `global`, or `project` when this integration belongs to the project. A page of Slack opens, where they choose **Allow**. Some workspaces need an administrator to approve the app first. Slack then goes back to port 1456 of the computer where the browser is. When Noesis runs on another one, they forward that port first, as with `ssh -L 1456:localhost:1456 HOST`.
 
-To give fewer or more permissions, change the scopes both in the app, under **OAuth & Permissions**, and in `scope` of this integration's `mcp.json`. Then sign in again. Slack may want a new sign-in after a month, which is step 3 alone.
+To give fewer or more permissions, change the scopes both in the app, under **OAuth & Permissions**, and in `scope` of this integration's `mcp.json`. Then run `mcp.reload` and sign in again. Slack may want a new sign-in after a month, which is step 3 alone.
 
 ## Act on events
 
