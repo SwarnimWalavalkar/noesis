@@ -194,8 +194,11 @@ export function createSurfaces(options: SurfacesOptions) {
     for (const deadline = Date.now() + STOP_WAIT_MS; !isGone(child); await delay(STOP_POLL_MS))
       if (Date.now() >= deadline) {
         signalAll(child, "SIGKILL");
-        return;
+        break;
       }
+    // A kill cannot be refused, so this only lets the system take the group away.
+    for (const deadline = Date.now() + STOP_WAIT_MS; !isGone(child) && Date.now() < deadline;)
+      await delay(STOP_POLL_MS);
   };
   const end = async (name: string, entry: Supervised): Promise<void> => {
     const { child } = entry;
