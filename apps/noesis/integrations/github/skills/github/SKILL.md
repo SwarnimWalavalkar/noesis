@@ -44,10 +44,10 @@ gh api repos/OWNER/REPO/pulls/NUMBER/reviews --input review.json
 ```bash
 gh api graphql --paginate -f owner=OWNER -f name=REPO -F number=NUMBER -f query='
 query($owner:String!,$name:String!,$number:Int!,$endCursor:String){repository(owner:$owner,name:$name){pullRequest(number:$number){
-reviewThreads(first:50,after:$endCursor){pageInfo{hasNextPage endCursor} nodes{id isResolved isOutdated path line comments(first:50){nodes{databaseId author{login} body}}}}}}}'
+reviewThreads(first:50,after:$endCursor){pageInfo{hasNextPage endCursor} nodes{id isResolved isOutdated path line comments(first:100){totalCount nodes{databaseId author{login} body}}}}}}}'
 ```
 
-A review can also say something in its own text, which `gh pr view --json reviews,comments` shows.
+When `totalCount` is above 100, read the rest of that thread before you act on it. A review can also say something in its own text, which `gh pr view --json reviews,comments` shows.
 
 - Check each comment against the code. A reviewer, and even more a bot, can be wrong or speak of an older version. An outdated thread may still hold.
 - Fix what is right, and say why where you do not agree. When two comments contradict each other, ask the user.
