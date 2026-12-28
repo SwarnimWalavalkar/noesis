@@ -313,6 +313,8 @@ export async function createSlack(options: SlackOptions): Promise<SurfacePlatfor
       const ended = Promise.withResolvers<"asked" | "lost" | "disabled" | "stopped">();
       let deadline = Date.now() + HELLO_MS;
       let lastLook = Date.now();
+      // The stop may have come while Slack was asked for the address.
+      if (signal.aborted) return "stopped";
       const socket = openSocket(url, {
         message: (text) => {
           const frame = readJson(text);
@@ -347,6 +349,8 @@ export async function createSlack(options: SlackOptions): Promise<SurfacePlatfor
       }, watchMs);
       const stop = (): void => ended.resolve("stopped");
       signal.addEventListener("abort", stop, { once: true });
+      // A listener that is added after the stop is never called.
+      if (signal.aborted) stop();
       try {
         return await Promise.race([ended.promise, broken.promise]);
       } finally {
@@ -392,6 +396,9 @@ export async function createSlack(options: SlackOptions): Promise<SurfacePlatfor
         throw surfaceError("Slack did not say which direct message it opened.", "permanent");
       return channel;
     },
+    // A message outside a thread is the first of a thread, and an answer to it names that thread.
+    conversationOf: (conversation, platformId) =>
+      placeOf(conversation).thread_ts === undefined ? `${conversation}:${platformId}` : conversation,
     clearButtons,
     // Slack shows no typing for a plain bot. Only an app that is declared as an agent can show a
     // status, and this one is not, so the answer simply arrives when it is done.

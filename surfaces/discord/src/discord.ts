@@ -155,7 +155,14 @@ export function createDiscord(options: DiscordOptions): SurfacePlatform {
   let clicking: { readonly platformId: string; note?: string } | undefined;
 
   /** One call of the HTTP API. `what` finishes the sentence "Discord refused to". */
-  const call = async (what: string, method: string, path: string, body?: Fields): Promise<Json> => {
+  const call = async (
+    what: string,
+    method: string,
+    path: string,
+    body?: Fields,
+    signal?: AbortSignal,
+  ): Promise<Json> => {
+    const timeout = AbortSignal.timeout(CALL_TIMEOUT_MS);
     let response: Response;
     let reply: Json | undefined;
     try {
@@ -167,7 +174,7 @@ export function createDiscord(options: DiscordOptions): SurfacePlatform {
           "content-type": "application/json",
         },
         body: body === undefined ? null : JSON.stringify(body),
-        signal: AbortSignal.timeout(CALL_TIMEOUT_MS),
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       });
       reply = readJson(await response.text());
     } catch {
@@ -378,6 +385,11 @@ export function createDiscord(options: DiscordOptions): SurfacePlatform {
     /** One connection, from opening the socket until it is closed by either side. */
     const connection = async (url: string): Promise<void> =>
       await new Promise<void>((resolve) => {
+        // The stop may have come while the address was asked for. Then no socket is opened.
+        if (ending.aborted) {
+          resolve();
+          return;
+        }
         let over = false;
         let interval = DEFAULT_HEARTBEAT_MS;
         let beat: Timer | undefined;
@@ -476,11 +488,13 @@ export function createDiscord(options: DiscordOptions): SurfacePlatform {
         // Discord says Hello at once. A socket that stays silent is given up like a dead one.
         beat = setTimeout(() => end(CLOSE_TO_RESUME), DEFAULT_HEARTBEAT_MS);
         ending.addEventListener("abort", stop, { once: true });
+        // A signal that is already aborted never calls a new listener.
+        if (ending.aborted) stop();
       });
 
     /** Where to connect for a new session. Discord says how many new sessions are left for today. */
     const gatewayUrl = async (): Promise<string> => {
-      const gateway = await call("say where its gateway is", "GET", "/gateway/bot");
+      const gateway = await call("say where its gateway is", "GET", "/gateway/bot", undefined, ending);
       const url = asText(field(gateway, "url"));
       if (url === undefined) throw surfaceError("Discord did not say where its gateway is.", "temporary");
       const limit = field(gateway, "session_start_limit");

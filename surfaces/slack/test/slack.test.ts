@@ -239,7 +239,7 @@ describe("the Slack surface", () => {
   });
 
   it("posts a message that has no conversation yet outside any thread, and an answer into its thread", async () => {
-    const { slack, noesis } = await start();
+    const { slack, wire, noesis } = await start();
     noesis.send({ type: "message", message: outbound("m1", "The import is **done**.") });
     noesis.send({
       type: "message",
@@ -254,13 +254,28 @@ describe("the Slack surface", () => {
     expect(noesis.settled).toEqual([
       {
         messageId: "m1",
-        settlement: { status: "delivered", conversation: DIRECT, platformIds: ["500.0001"] },
+        settlement: {
+          status: "delivered",
+          conversation: `${DIRECT}:500.0001`,
+          platformIds: ["500.0001"],
+        },
       },
       {
         messageId: "m2",
         settlement: { status: "delivered", conversation: `${DIRECT}:100.0005`, platformIds: ["501.0001"] },
       },
     ]);
+
+    // What the owner answers in the thread under the first message names the conversation it was reported with.
+    wire.says("Ev1", { user: OWNER, text: "which import?", ts: "600.0001", thread_ts: "500.0001" });
+    await vi.waitFor(() => expect(noesis.received).toHaveLength(1));
+    expect(noesis.received[0]).toEqual({
+      conversation: `${DIRECT}:500.0001`,
+      messageId: "600.0001",
+      sender: OWNER,
+      text: "which import?",
+      replyTo: "500.0001",
+    });
   });
 
   it("lets only the owner approve an action with a button, and then takes the buttons away", async () => {

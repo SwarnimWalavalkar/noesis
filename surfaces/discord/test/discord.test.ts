@@ -39,6 +39,7 @@ interface ApiCall {
 async function startApi() {
   const calls: ApiCall[] = [];
   let nextId = 500;
+  let held = false;
   const server: Server = createServer((request, response) => {
     let text = "";
     request.setEncoding("utf8");
@@ -57,6 +58,7 @@ async function startApi() {
         response.writeHead(200, { "content-type": "application/json" });
         response.end(JSON.stringify(result));
       };
+      if (path === "/gateway/bot" && held) return;
       if (path === "/gateway/bot") answer({ url: GATEWAY, session_start_limit: { remaining: 1_000 } });
       else if (path === "/users/@me/channels") answer({ id: DIRECT });
       else if (method === "POST" && path.endsWith("/messages")) answer({ id: String(nextId++) });
@@ -70,6 +72,8 @@ async function startApi() {
   return {
     apiBase: `http://127.0.0.1:${String(address.port)}`,
     calls,
+    /** Leaves every later question for the gateway without an answer. */
+    holdGateway: () => (held = true),
     to: (method: string, path: string) =>
       calls.filter((call) => call.method === method && call.path === path),
     close: () => {
@@ -322,6 +326,26 @@ describe("the Discord surface", () => {
       },
     });
     expect(api.calls.filter((call) => call.method === "PATCH")).toEqual([]);
+  });
+
+  it("opens no socket when it is stopped while it asks where the gateway is", async () => {
+    const api = await startApi();
+    cleanups.push(api.close);
+    api.holdGateway();
+    const gateway = fakeGateway();
+    const ending = new AbortController();
+    const platform = createDiscord({
+      token: TOKEN,
+      apiBase: api.apiBase,
+      openGateway: gateway.open,
+      log: () => undefined,
+    });
+    const handlers = { message: async () => undefined, click: async () => "" };
+    const receiving = platform.receive(handlers, ending.signal);
+    await vi.waitFor(() => expect(api.to("GET", "/gateway/bot")).toHaveLength(1));
+    ending.abort();
+    await receiving;
+    expect(gateway.sockets).toEqual([]);
   });
 
   it("resumes the session with its id and the last sequence after the socket closes", async () => {

@@ -17,7 +17,7 @@ Send with `surfaces.send({ surface: "discord", text })` when the user is not at 
 
 Do not send what can wait until they look at the session, and do not send the same thing to the terminal and to Discord. What the user said about when to use Discord comes before these rules. For an answer to a message that came from Discord, just answer. Do not call `surfaces.send` for it, or it arrives twice.
 
-A direct message on Discord has no threads, so every session writes into the same chat. The user answers a certain session by replying to one of its messages, and what they write without replying goes to the session that was last active there. So say in the first line what the message is about, and when you need an answer, ask the user to reply to your message. When `surfaces.send` returns `queued`, the surface is not connected now and the message goes out when it returns. Say so if it matters, and do not send it again.
+A direct message on Discord has no threads, so every session writes into the same chat. The user answers a certain session by replying to one of its messages, and what they write without replying goes to the session that was last active there. So say in the first line what the message is about, and when you need an answer, ask the user to reply to your message. When `surfaces.send` returns `queued`, the message was not shown within a few seconds and goes out by itself, and `detail` says why. Say so if it matters, and do not send it again.
 
 An action that waits for approval is shown there with buttons by Noesis itself. Never ask for a password, a token, or another secret in the chat, and never ask the user to send one there.
 
