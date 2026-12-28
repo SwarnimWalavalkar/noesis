@@ -1,7 +1,7 @@
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createPiSkillLibrary, resolvePiSkillInvocation } from "@noesis/runtime-pi";
+import { createPiSkillLibrary, MODEL_OUTPUT_BYTES, resolvePiSkillInvocation } from "@noesis/runtime-pi";
 import { afterEach, describe, expect, test } from "vitest";
 import {
   EXECUTE_BUILT_IN_SKILL,
@@ -9,6 +9,7 @@ import {
   NOESIS_BUILT_IN_SKILLS,
   prepareNoesisBuiltInSkills,
 } from "../src/noesis-skill.ts";
+import { readSkillPart } from "../src/skill-sections.ts";
 
 const roots: string[] = [];
 
@@ -64,6 +65,32 @@ describe("built-in Noesis skill", () => {
     expect(resolvePiSkillInvocation("/execute inspect this session", snapshot.skills)).toMatchObject({
       name: "execute",
     });
+  });
+
+  test("gives a skill of any length in parts that one result shows, without losing any of it", async () => {
+    const filler = "Some guidance.\n".repeat(1500);
+    const long = [
+      "---\nname: long\n# not a heading\n---\n# Long skill\n\nIntro.\n",
+      `## First\n\n\`\`\`sh\n# a comment\n## another\n\`\`\`\n${filler}`,
+      `## Second\n\n${filler}### Deep one\n\n${filler}### Deep two\n\nEnd.\n`,
+    ].join("");
+    const whole = (text: string, section?: string): string => {
+      const part = readSkillPart(text, section);
+      expect(Buffer.byteLength(JSON.stringify(part.content))).toBeLessThan(MODEL_OUTPUT_BYTES);
+      return part.content + (part.sections ?? []).map((title) => whole(text, title)).join("");
+    };
+    expect(readSkillPart(long).sections).toEqual(["First", "Second"]);
+    expect(readSkillPart(long, "## second").sections).toEqual(["Deep one", "Deep two"]);
+    for (const text of [
+      long,
+      ...(await Promise.all(NOESIS_BUILT_IN_SKILLS.map(({ filePath }) => readFile(filePath, "utf8")))),
+    ])
+      expect(whole(text)).toBe(text);
+
+    expect(readSkillPart("# Short\n\n## One\n")).toEqual({ content: "# Short\n\n## One\n" });
+    expect(() => readSkillPart(long, "Third")).toThrow("Its sections: Long skill; First; Second");
+    const flat = "no headings ".repeat(5000);
+    expect(readSkillPart(flat)).toEqual({ content: flat });
   });
 
   test("backs up edits when bundled contents change and preserves reconciled edits on restart", async () => {

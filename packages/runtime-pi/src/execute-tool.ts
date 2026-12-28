@@ -18,6 +18,7 @@ const MAX_STARTER_OUTPUT_CONTRACT_BYTES = 1024;
 const EXECUTE_DESCRIPTION = [
   "Execute JavaScript on the user's machine and compose work tools through the injected SDK.",
   "Compose related multi-call work in one program.",
+  "Call a known tool with `tools.<family>.<operation>(input)`. The global `noesis` finds and calls the others: `noesis.search(query)`, `noesis.describe(name)`, and `noesis.invoke(name, input)`.",
   'Load the `execute` skill with tools.skills.load({ name: "execute" }) for SDK, composition, subagent, and Program guidance.',
 ].join(" ");
 function shellOutputContract(catalog: {

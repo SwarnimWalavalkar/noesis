@@ -435,6 +435,18 @@ describe("codemode runtime", () => {
       "Unknown tool: math.multiply. Discover the frozen catalog with noesis.search(query), then inspect an exact contract with noesis.describe(name).",
     );
   });
+  it("says what is wrong when describe or search gets something else than a known name", async () => {
+    const lookUp = (source: string) => runtime().execute({ source, sessionId: "session-wrong-lookup" });
+    await expect(lookUp('return await noesis.describe("math.doubel");')).rejects.toThrow(
+      "Unknown tool: math.doubel. Did you mean math.double?",
+    );
+    await expect(lookUp('return await noesis.describe({ names: ["math.double"] });')).rejects.toThrow(
+      "noesis.describe(name) takes text",
+    );
+    await expect(lookUp('return await noesis.search({ query: "math" });')).rejects.toThrow(
+      "noesis.search(query, limit?) takes text",
+    );
+  });
   it("reports tool calls that succeeded before the program failed", async () => {
     await expect(
       runtime().execute({

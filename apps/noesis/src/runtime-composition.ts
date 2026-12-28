@@ -281,6 +281,7 @@ import {
   createIntegrationTools,
 } from "./integration-tools.ts";
 import type { Integrations } from "./integrations.ts";
+import { readSkillPart } from "./skill-sections.ts";
 import { createSkillSettings, createSkillSettingTools } from "./skill-settings.ts";
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf8", { fatal: true });
@@ -3106,7 +3107,8 @@ export async function createApplicationRuntimeComposition(
     const skillLoadTool = defineTool({
       name: "skills.load",
       label: "Load skill",
-      description: "Load the full frozen instructions for one skill from this turn's skill snapshot.",
+      description:
+        "Load the frozen instructions for one skill from this turn's skill snapshot. A skill that is longer than one result shows comes back as its start, with the titles of its other parts in sections. Load one of them with section.",
       identityMaterial: toJsonValue(
         (resources?.skills ?? []).map((skill) => ({
           name: skill.name,
@@ -3114,13 +3116,19 @@ export async function createApplicationRuntimeComposition(
           revisionId: skill.capabilityRevision?.revisionId ?? null,
         })),
       ),
-      inputSchema: z.strictObject({ name: z.string().trim().min(1).max(256) }),
+      inputSchema: z.strictObject({
+        name: z.string().trim().min(1).max(256),
+        section: z.string().trim().min(1).max(1024).optional(),
+      }),
       outputSchema: z.union([
         z.null(),
         z.strictObject({
           name: z.string(),
           description: z.string(),
           content: z.string(),
+          /** Only when content is not all of it: the titles to load next, and how. */
+          sections: z.array(z.string()).exactOptional(),
+          note: z.string().exactOptional(),
           filePath: z.string(),
           contentDigest: z.string(),
           revision: z.union([EvidenceRevisionRefSchema, FileRevisionRefSchema]).nullable(),
@@ -3140,14 +3148,19 @@ export async function createApplicationRuntimeComposition(
         resource: `skill:${name}`,
         estimatedCost: 0,
       }),
-      execute: async ({ name }) => {
+      execute: async ({ name, section }) => {
         const skill = resources?.skills.find((candidate) => candidate.name === name);
         if (!skill) return null;
+        const { content, sections } = readSkillPart(skill.content, section);
         const loaded = await loadSkillFolder(name);
-        return {
+        return toJsonValue({
           name: skill.name,
           description: skill.description,
-          content: skill.content,
+          content,
+          ...(sections && {
+            sections: [...sections],
+            note: "This is only the start, because all of it is longer than one result shows. Load each section the task needs with tools.skills.load({ name, section }).",
+          }),
           filePath: skill.filePath,
           contentDigest: skill.contentDigest,
           revision: skill.admittedRevision ?? skill.capabilityRevision ?? null,
@@ -3159,7 +3172,7 @@ export async function createApplicationRuntimeComposition(
               definitionRevisionId: definitionRevision.revisionId,
             }),
           ),
-        };
+        });
       },
     });
     const contextHandleSchema = z.strictObject({

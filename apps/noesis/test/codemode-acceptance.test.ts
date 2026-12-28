@@ -55,7 +55,7 @@ describe("production codemode journey", () => {
               content: expect.stringContaining("# Execute Code Mode"),
               contentDigest: expect.any(String),
             },
-            stdout: "skill loaded\n",
+            stdout: "section loaded\nskill loaded\n",
           });
           return "The frozen execute skill is loaded.";
         }
@@ -63,7 +63,7 @@ describe("production codemode journey", () => {
           "execute",
           {
             source:
-              'const noesis = await tools.skills.load({ name: "execute" }); console.log("skill loaded"); noesis;',
+              'const long = await tools.skills.load({ name: "noesis" }); const part = await tools.skills.load({ name: "noesis", section: long.sections[0] }); console.log(long.note !== undefined && part.content.startsWith("## " + long.sections[0]) && part.sections === undefined ? "section loaded" : "wrong section"); const noesis = await tools.skills.load({ name: "execute" }); console.log("skill loaded"); noesis;',
           },
           "call-load-execute-skill",
         );
@@ -97,7 +97,12 @@ describe("production codemode journey", () => {
       output: "The frozen execute skill is loaded.",
     });
     const calls = await runtime.debug.workspace.operational.toolCalls.listForSession(trail.trailId);
-    expect(calls.map((call) => call.toolName)).toEqual(["execute", "skills.load"]);
+    expect(calls.map((call) => call.toolName)).toEqual([
+      "execute",
+      "skills.load",
+      "skills.load",
+      "skills.load",
+    ]);
     expect(calls.at(-1)?.response).toMatchObject({
       output: {
         name: "execute",

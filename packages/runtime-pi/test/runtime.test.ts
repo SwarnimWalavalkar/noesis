@@ -1454,7 +1454,7 @@ describe("agent runtime factories", () => {
     ).rejects.toThrow("UTF-8 bytes");
     expect(byteBounded.description).toContain("Compose related multi-call work in one program");
     expect(byteBounded.description).toContain('tools.skills.load({ name: "execute" })');
-    expect(byteBounded.description).not.toContain("noesis.search");
+    expect(byteBounded.description).toContain("`noesis.search(query)`");
     expect(byteBounded.description).not.toContain("agents.run");
     expect(byteBounded.description).not.toContain("programs.save");
     expect(byteBounded.description).not.toContain("store(key, value)");

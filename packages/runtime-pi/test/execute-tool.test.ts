@@ -95,7 +95,7 @@ describe("execute progressive disclosure", () => {
     expect(Buffer.byteLength(baseline, "utf8")).toBeLessThanOrEqual(1024);
     expect(baseline).not.toContain("docs<&");
     expect(baseline).toContain("Load the `execute` skill");
-    for (const guidance of ["programs.save", "agents.run", "noesis.search", "available_workflows"])
+    for (const guidance of ["programs.save", "agents.run", "agents.spawn", "available_workflows"])
       expect(baseline).not.toContain(guidance);
   });
 });
