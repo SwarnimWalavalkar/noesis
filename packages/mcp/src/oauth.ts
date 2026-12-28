@@ -179,6 +179,8 @@ export function createMcpOAuthProvider(input: CreateMcpOAuthProviderInput): OAut
       );
     },
     redirectToAuthorization: async (authorizationUrl) => {
+      // The SDK asks for every scope that the server knows, and an app may be registered for fewer.
+      if (input.config?.scope) authorizationUrl.searchParams.set("scope", input.config.scope);
       await input.onRedirect({ serverName: input.serverName, authorizationUrl });
     },
     saveCodeVerifier: async (codeVerifier) => {

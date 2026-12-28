@@ -2,6 +2,10 @@
   "name": "slack",
   "description": "Search, read, and send messages as you, and act when something happens in Slack.",
   "settings": {
+    "clientId": {
+      "type": "string",
+      "description": "The Client ID of the Slack app that Noesis signs in with, from Basic Information in the app's settings. It is not a secret. Ask Noesis to set up Slack, and it gives you a link that creates the app."
+    },
     "postChannels": {
       "type": "string[]",
       "description": "The channels to post in. When it names any, post in no other channel, and tell the user why. When it is empty, any channel the user asks for is fine.",

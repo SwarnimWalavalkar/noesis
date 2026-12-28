@@ -121,6 +121,11 @@ test("installing an integration connects its server at once, and removing it tak
   await expect(credentials.read("global:demo")).resolves.toMatchObject({
     serverUrl: "https://example.com/mcp",
   });
+  // It goes with the integration, also when its server cannot be used because a setting has no value.
+  await writeFile(
+    join(directory, "integrations", "demo", "mcp.json"),
+    JSON.stringify({ servers: { demo: { type: "remote", url: "${settings.address}" } } }),
+  );
   const removed = await second.ask(
     trailId,
     "Remove it.",
@@ -249,6 +254,62 @@ test("clients see global and project integrations, and turn each on and off with
   });
   expect(Object.keys((await config()).integrations).toSorted()).toEqual([own, "shared"].toSorted());
 }, 60_000);
+
+test("a server that takes a setting is there once the setting has a value", async () => {
+  const { directory, root, start } = await controlledHome(cleanups);
+  const folder = join(root, "demo");
+  await writeIntegration(folder, "demo");
+  await writeFile(
+    join(folder, "integration.json"),
+    JSON.stringify({
+      name: "demo",
+      description: "Works with demo.",
+      settings: { entry: { type: "string", description: "What to start." } },
+    }),
+  );
+  await writeFile(
+    join(folder, "mcp.json"),
+    JSON.stringify({
+      servers: { demo: { type: "local", command: process.execPath, args: ["${settings.entry}.mjs"] } },
+    }),
+  );
+  const { host, ask } = await start();
+  const { trailId } = await host.startTrail({ title: "Setting" });
+  await expect(
+    ask(
+      trailId,
+      "Install it.",
+      `return (await tools.integrations.install({ source: ${JSON.stringify(folder)} })).problem;`,
+    ),
+  ).resolves.toContain("needs the setting entry");
+  const set = async (entry: string | null) => {
+    await host.changeIntegration(trailId, {
+      type: "configure",
+      directory: join(directory, "integrations", "demo"),
+      settings: { entry },
+    });
+    const [demo] = (await host.listIntegrations(trailId)).installed;
+    return [demo?.problem, demo?.servers.map(({ status }) => status)];
+  };
+  await expect(set("server")).resolves.toEqual([null, ["connected"]]);
+  await expect(ask(trailId, "What is there?", tools("demo"))).resolves.toContain("mcp.demo.echo");
+  await expect(set(null)).resolves.toEqual(["It needs the setting entry.", []]);
+  const servers = join(directory, "integrations", "demo", "mcp.json");
+  await writeFile(servers, (await readFile(servers, "utf8")).replace("entry", "entyr"));
+  await expect(set("server")).resolves.toEqual([
+    expect.stringContaining("takes the setting entyr, which integration.json does not have"),
+    [],
+  ]);
+}, 60_000);
+
+test("the Slack integration asks for what its app is made with", async () => {
+  const folder = fileURLToPath(new URL("../integrations/slack/", import.meta.url));
+  const read = async (path: string) => JSON.parse(await readFile(join(folder, path), "utf8"));
+  const { oauth } = (await read("mcp.json")).servers.slack;
+  const { oauth_config: app } = await read("skills/slack/references/app-manifest.json");
+  expect(oauth.scope.split(" ")).toEqual(app.scopes.user);
+  expect(app.redirect_urls).toEqual([oauth.redirectUri]);
+});
 
 test("the GitHub integration watches a pull request across a restart and speaks only when something is new", async () => {
   const { directory, root, seen, start } = await controlledHome(cleanups);

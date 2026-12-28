@@ -337,12 +337,19 @@ test.each([false, true])(
     let origin = "";
     let tokensRequested = 0;
     let connectionFails = failConnection;
+    const tokenRequests: URLSearchParams[] = [];
+    /** The only tokens that count. Each refresh gives new ones, as Slack does. */
+    const current = { access: "", refresh: "" };
     const server = createServer((request, response) => {
       const path = new URL(request.url ?? "/", origin).pathname;
       const json = (value: JsonValue) =>
         response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(value));
       if (path.startsWith("/.well-known/oauth-protected-resource")) {
-        json({ resource: `${origin}/mcp`, authorization_servers: [origin] });
+        json({
+          resource: `${origin}/mcp`,
+          authorization_servers: [origin],
+          scopes_supported: ["chat:write", "files:write", "search:read"],
+        });
       } else if (path === "/.well-known/oauth-authorization-server") {
         json({
           issuer: origin,
@@ -350,13 +357,28 @@ test.each([false, true])(
           token_endpoint: `${origin}/token`,
           response_types_supported: ["code"],
           code_challenge_methods_supported: ["S256"],
-          token_endpoint_auth_methods_supported: ["none"],
+          token_endpoint_auth_methods_supported: ["client_secret_post"],
         });
       } else if (path === "/token") {
-        tokensRequested += 1;
-        json({ access_token: "controlled-oauth-token", token_type: "Bearer", expires_in: 3600 });
+        void requestBody(request).then((body) => {
+          const form = new URLSearchParams(body);
+          tokenRequests.push(form);
+          if (form.get("grant_type") === "refresh_token" && form.get("refresh_token") !== current.refresh) {
+            response.writeHead(400).end(JSON.stringify({ error: "invalid_grant" }));
+            return;
+          }
+          tokensRequested += 1;
+          current.access = `access-${String(tokensRequested)}`;
+          current.refresh = `refresh-${String(tokensRequested)}`;
+          json({
+            access_token: current.access,
+            refresh_token: current.refresh,
+            token_type: "Bearer",
+            expires_in: 43_200,
+          });
+        });
       } else if (path === "/mcp") {
-        if (request.headers.authorization !== "Bearer controlled-oauth-token") {
+        if (request.headers.authorization !== `Bearer ${current.access}`) {
           response
             .writeHead(401, {
               "WWW-Authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"`,
@@ -394,7 +416,7 @@ test.each([false, true])(
           type: "remote",
           url: `${origin}/mcp`,
           transport: "streamable_http",
-          oauth: { clientId: "controlled-client", callbackPort },
+          oauth: { clientId: "controlled-client", callbackPort, scope: "chat:write search:read" },
         },
         signal(),
       );
@@ -408,6 +430,8 @@ test.each([false, true])(
         });
       void authentication.catch(() => undefined);
       const authorizationUrl = new URL(await browserOpened);
+      // The app is registered for these, and not for everything the server knows.
+      expect(authorizationUrl.searchParams.get("scope")).toBe("chat:write search:read");
       expect(completed).toBe(false);
       expect(tokensRequested).toBe(0);
       const callback = new URL(authorizationUrl.searchParams.get("redirect_uri") ?? "");
@@ -430,13 +454,25 @@ test.each([false, true])(
       expect(integration.host.inspectServer("remote")?.status).toBe("connected");
       const ping = integration.host.listTools("remote")[0];
       if (!ping) throw new Error("Missing authenticated tool");
-      expect(
+      const call = async () =>
         await integration.host.callTool(
           ping.canonicalName,
           {},
           { expectedIdentityDigest: ping.identityDigest },
-        ),
-      ).toMatchObject({ content: [{ text: "pong" }] });
+        );
+      expect(await call()).toMatchObject({ content: [{ text: "pong" }] });
+      // An access token that ran out is replaced without the user, also by calls at the same time.
+      for (const _round of [1, 2]) {
+        current.access = "ran out";
+        for (const result of await Promise.all([call(), call()]))
+          expect(result).toMatchObject({ content: [{ text: "pong" }] });
+      }
+      expect(tokensRequested).toBe(3);
+      expect(browserOpens).toBe(1);
+      expect(tokenRequests.map((form) => form.get("client_id"))).toEqual(
+        tokenRequests.map(() => "controlled-client"),
+      );
+      expect(tokenRequests.some((form) => form.has("client_secret"))).toBe(false);
     } finally {
       await integration.close();
       await protocol.close();

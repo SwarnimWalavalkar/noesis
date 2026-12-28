@@ -556,12 +556,12 @@ Ask for one, as in "set up Notion", or install it yourself:
 noesis integrations install notion
 ```
 
-| Name       | What it brings                                                                  | How to sign in                                                                                |
-| ---------- | ------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| `github`   | GitHub's MCP server, and a Program that watches a pull request without a model. | A personal access token for the server, and the `gh` command, signed in, for the Program.     |
-| `slack`    | Slack's MCP server, and the manifest of the app it needs.                       | The token of an app in your workspace. Slack requires one. Noesis guides you through it once. |
-| `notion`   | Notion's MCP server.                                                            | In the browser.                                                                               |
-| `readwise` | Readwise's MCP server, for your highlights and Reader.                          | In the browser.                                                                               |
+| Name       | What it brings                                                                  | How to sign in                                                                                                                     |
+| ---------- | ------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `github`   | GitHub's MCP server, and a Program that watches a pull request without a model. | A personal access token for the server, and the `gh` command, signed in, for the Program.                                          |
+| `slack`    | Slack's MCP server, and the manifest of the app it needs.                       | In the browser, with an app that you create in your workspace once. Slack requires one. Noesis gives you the link that creates it. |
+| `notion`   | Notion's MCP server.                                                            | In the browser.                                                                                                                    |
+| `readwise` | Readwise's MCP server, for your highlights and Reader.                          | In the browser.                                                                                                                    |
 
 These come with Noesis and do nothing until you install one. A source can also be a folder, a Git URL, or `npm:PACKAGE`. Installing copies the integration to `~/.noesis/integrations/` and connects its MCP servers, which runs the commands they name. The command prints what came along. Install only what you trust. A running Noesis takes it up at the next turn. An install starts no trigger; Noesis offers some and writes one when you say yes.
 
@@ -616,6 +616,8 @@ An installed one is yours to change. An update of Noesis leaves it alone, and `n
 ```
 
 A global integration goes by its name, and one of a project by the path of its folder. One that is not listed is on. A setting is a `string`, a `number`, a `boolean`, or a `string[]`. The model reads the values with each skill of the integration, and its Programs read them with `integrations.settings`. They guide the model and block nothing, so what must never happen belongs into the permissions you give at the service. Tokens belong into the [secrets](#where-credentials-are-kept) or the sign-in of a server, and never into a setting.
+
+A text in the integration's `mcp.json` can take the value of a setting with `${settings.KEY}`, such as the address of your own server or the ID of an app. Until such a setting has a value, `/integrations` says which one is needed, and none of the integration's servers are connected.
 
 ### Turn off a single skill
 

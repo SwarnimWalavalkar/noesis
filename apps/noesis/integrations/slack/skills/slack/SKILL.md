@@ -11,14 +11,22 @@ It acts as the user. Before sending anything, make sure the user asked for that 
 
 ## Sign in
 
-Slack lets only an app of the user's own workspace use its server, so this takes a few minutes once. Guide the user through it:
+Slack lets only an app of the user's own workspace use its server, so the user creates one, once. Then they sign in through the browser, and Noesis stays signed in by itself. There is no token to copy.
 
-1. Open https://api.slack.com/apps?new_app=1, choose to create the app from a manifest, pick the workspace, and paste `references/app-manifest.json` from this skill's folder. Show them its content. Leave out the scopes they don't want to give.
-2. In the app's settings, open **Agents** and turn on the **Slack Model Context Protocol (MCP) Server**.
-3. Under **OAuth & Permissions**, install the app to the workspace. Some workspaces need an administrator to approve it.
-4. Run `mcp.authenticate` with name `slack` and scope `global`, or `project` when this integration belongs to the project. The user enters `Bearer ` followed by the **User OAuth Token**, which starts with `xoxp-`. Never ask for it in the conversation.
+1. Make the link that creates the app, with `SKILL_FOLDER` as the folder of this file:
 
-A missing scope makes a tool fail with its name. The user adds it to the same app and installs the app again.
+   ```js
+   const { readFile } = await import("node:fs/promises");
+   const manifest = JSON.parse(await readFile("SKILL_FOLDER/references/app-manifest.json", "utf8"));
+   return `https://api.slack.com/apps?new_app=1&manifest_json=${encodeURIComponent(JSON.stringify(manifest))}`;
+   ```
+
+   Say that it creates an app named Noesis that may read and write in Slack as them. Then open it in their browser, or give them the link when Noesis runs on another computer. They pick the workspace and choose **Create**.
+
+2. They copy the **Client ID** from **Basic Information** of the new app. It is not a secret, so they can paste it into the conversation. Set it with `integrations.configure({ name: "slack", settings: { clientId } })`. Never ask for the client secret, which is not needed.
+3. Run `mcp.authenticate` with name `slack` and scope `global`, or `project` when this integration belongs to the project. A page of Slack opens, where they choose **Allow**. Some workspaces need an administrator to approve the app first. Slack then goes back to port 1456 of the computer where the browser is. When Noesis runs on another one, they forward that port first, as with `ssh -L 1456:localhost:1456 HOST`.
+
+To give fewer or more permissions, change the scopes both in the app, under **OAuth & Permissions**, and in `scope` of this integration's `mcp.json`. Then run `mcp.reload` and sign in again. Slack may want a new sign-in after a month, which is step 3 alone.
 
 ## Act on events
 
