@@ -192,6 +192,24 @@ describe("session compaction", () => {
     if (!window) throw new Error("Expected a repeated compaction window");
     expect(serializeCompactionWindow(window)).toContain('"previousCheckpointId":"checkpoint-1"');
     expect(serializeCompactionWindow(window)).not.toContain("prior summary");
+
+    // Calls beside the notes take room too, also when the newer turns made none.
+    const status = { toolCallId: "call", contentDigest: "a".repeat(64), estimatedTokens: 60 };
+    const withCalls = messages.map((entry, index) =>
+      index === 0
+        ? {
+            ...entry,
+            toolCalls: Array.from({ length: 4 }, () => ({
+              full: { ...status, result: "full" as const },
+              status: { ...status, result: "status" as const },
+            })),
+          }
+        : { ...entry, content: index > 1 ? "x".repeat(680) : entry.content },
+    );
+    expect(resolvedSessionContext(withCalls, checkpoint, 1_000, notebook).exceedsBudget).toBe(true);
+    expect(prepareCompactionWindow(withCalls, checkpoint, 1_000, { notebook })?.sourceMessages).toHaveLength(
+      2,
+    );
   });
 
   test("renders independent checkpoint notes without recompressing prior note text", () => {

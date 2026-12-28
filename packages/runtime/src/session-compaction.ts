@@ -300,9 +300,7 @@ export function prepareCompactionWindow(
   if (groups.length === 0) return undefined;
   const summaryTokenLimit = contextNotebookTokenBudget(tokenBudget);
   // The calls of the covered turns stay beside the notes, under a limit of the same size.
-  const callTokenLimit = current.messages.some((message) => message.toolCalls?.length)
-    ? summaryTokenLimit
-    : 0;
+  const callTokenLimit = messages.some((message) => message.toolCalls?.length) ? summaryTokenLimit : 0;
   const rawTailBudget = Math.max(0, tokenBudget - summaryTokenLimit - callTokenLimit);
   let retainedStart = groups.length;
   let retainedTokens = 0;

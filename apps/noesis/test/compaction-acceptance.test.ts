@@ -1,7 +1,7 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rename, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { initializeNoesisConfig, resolveNoesisConfig } from "@noesis/config";
 import { createPiAgentRuntime, createPiAgentRoleRunner } from "@noesis/runtime-pi";
 import { createApplicationRuntimeComposition } from "../src/runtime-composition.ts";
@@ -123,21 +123,27 @@ test("a later turn gets earlier calls as they were, and after compaction only wh
   });
   const steps = [
     ["execute", { source: "return { channels: 'general '.repeat(40) };" }],
-    ["shell", { command: "node -e \"console.log('x'.repeat(40000))\"" }],
+    ["shell", { command: "node -e \"setTimeout(() => console.log('x'.repeat(40000)), 1000)\"" }],
     ["execute", { source: "throw new Error('channel not found');" }],
   ] as const;
   type Messages = Parameters<
     NonNullable<NonNullable<Parameters<typeof createControlledPiModels>[0]>["respond"]>
   >[0]["context"]["messages"];
   const requests: Messages[] = [];
+  let steered: Promise<unknown> | undefined;
   const controlled = createControlledPiModels({
-    respond: ({ context, systemPrompt }) => {
+    respond: async ({ context, systemPrompt }) => {
       if (systemPrompt.includes("role: session_compactor"))
         return JSON.stringify({ notes: [{ kind: "fact", text: "Slack was explored." }] });
       if (systemPrompt.startsWith("Noesis protected role:"))
         return '{"observation":{"kind":"other","reason":"No learning."},"decision":"no_change","reason":"No change."}';
       requests.push([...context.messages]);
       const step = steps[requests.length - 1];
+      // Sent while the shell command runs, because a call that waits is skipped for it.
+      if (requests.length === 2)
+        steered = new Promise((resolve) => setTimeout(resolve, 500)).then(() =>
+          runtime.interact(trailId, { type: "steer", text: "Only the public ones." }),
+        );
       return step ? controlledToolCallResponse(step[0], step[1], `call-${requests.length}`) : "Done.";
     },
   });
@@ -159,9 +165,14 @@ test("a later turn gets earlier calls as they were, and after compaction only wh
         ? message.content.map((part) => [part.type === "text" ? part.text : "", message.isError])
         : [],
     );
+  const { trailId } = await runtime.startTrail({ title: "Past calls" });
   try {
-    const { trailId } = await runtime.startTrail({ title: "Past calls" });
-    await runtime.debug.runTurn(trailId, "Look at the channels.");
+    await runtime.interact(trailId, { type: "submit", text: "Look at the channels." });
+    await vi.waitFor(
+      async () => expect(await runtime.getTrail(trailId)).toMatchObject({ status: "idle", turns: [{}] }),
+      10_000,
+    );
+    await steered;
     const seen = resultsOf(requests.at(-1));
     expect(seen).toHaveLength(3);
     expect(seen[1]?.[0]).toContain("fullOutputPath");
@@ -170,16 +181,33 @@ test("a later turn gets earlier calls as they were, and after compaction only wh
     const later = requests.at(-1);
     expect(later?.map(({ role }) => role)).toEqual([
       "user",
-      ...steps.flatMap(() => ["assistant", "toolResult"]),
+      "assistant",
+      "toolResult",
+      "assistant",
+      "toolResult",
+      "user",
+      "assistant",
+      "toolResult",
       "assistant",
       "user",
     ]);
     expect(callsOf(later)).toEqual(steps);
     expect(resultsOf(later)).toEqual(seen);
 
-    const fork = await runtime.forkTrail(trailId);
+    const fork = await runtime.forkTrail((await runtime.forkTrail(trailId)).trailId);
     await runtime.debug.runTurn(fork.trailId, "The same, elsewhere.");
     expect(resultsOf(requests.at(-1))).toEqual(seen);
+    expect(requests.at(-1)?.map(({ role }) => role)).toEqual([
+      ...(later ?? []).map(({ role }) => role),
+      "assistant",
+      "user",
+    ]);
+
+    // A result whose full text could not be kept does not name a file for it.
+    const saved = String(seen[1]?.[0]).match(/"fullOutputPath":"([^"]+)"/u)?.[1] ?? "";
+    await rename(saved, `${saved}.gone`);
+    await runtime.debug.runTurn(fork.trailId, "Again.");
+    expect(resultsOf(requests.at(-1))[1]?.[0]).toContain('"recoveryAvailable":false');
 
     await runtime.compact(trailId);
     await runtime.debug.runTurn(trailId, "And after compaction?");

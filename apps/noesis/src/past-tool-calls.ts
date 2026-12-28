@@ -1,3 +1,4 @@
+import { access } from "node:fs/promises";
 import { resolve } from "node:path";
 import { estimateInputTokens, pastToolCallDigest } from "@noesis/agent-types";
 import type { FrozenPastToolCall, PastToolCall } from "@noesis/agent-types";
@@ -33,9 +34,12 @@ async function resultText(record: ToolCallRecord, artifactsRoot: string): Promis
         .flatMap((part) => (isJsonObject(part) && typeof part["text"] === "string" ? [part["text"]] : []))
         .join("\n");
     if (output !== undefined)
-      return await presentModelOutput(JSON.stringify(output), async (text) =>
-        resolve(artifactsRoot, modelOutputPath(record.sessionId, record.turnId ?? "", text)),
-      );
+      return await presentModelOutput(JSON.stringify(output), async (text) => {
+        const path = resolve(artifactsRoot, modelOutputPath(record.sessionId, record.turnId ?? "", text));
+        // When it could not be saved, this throws, and the text says so as it did then.
+        await access(path);
+        return path;
+      });
     if (typeof error === "string" && reason !== "interrupted") return error;
   }
   return "The call was cut off before it gave a result. It may have taken effect.";

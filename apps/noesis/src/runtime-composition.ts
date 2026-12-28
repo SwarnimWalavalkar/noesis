@@ -900,9 +900,7 @@ function replayHistoryKind(message: MessageRecord): "turn" | "steer" {
   return message.role === "user" && message.metadata["deliveryMode"] === "steer" ? "steer" : "turn";
 }
 function replayHistoryTurnKey(message: MessageRecord): string | undefined {
-  const inherited = inheritedReplayKind(message);
-  if (inherited === "steer") return undefined;
-  if (inherited === "turn") return metadataString(message, "historyTurnKey");
+  if (inheritedReplayKind(message) !== undefined) return metadataString(message, "historyTurnKey");
   const turnId = metadataString(message, "turnId");
   return turnId === undefined ? undefined : `${message.sessionId}:${turnId}`;
 }
