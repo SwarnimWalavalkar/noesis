@@ -5,6 +5,7 @@ import {
   type FrozenCapabilitySelection,
   type FrozenContextCheckpoint,
   type FrozenContextDocument,
+  type FrozenPastToolCall,
   type FrozenRevisionMaterial,
   type FrozenTurnPlan,
   frozenTurnPlanDigest,
@@ -51,6 +52,8 @@ export interface TurnPlanningRequest {
   readonly baseSystemPrompt: string;
   readonly priorHistory?: readonly TurnRoutingHistoryMessage[];
   readonly contextCheckpointId?: string;
+  /** Calls of the turns that the checkpoint's notes cover. */
+  readonly notebookToolCalls?: readonly FrozenPastToolCall[];
   readonly contextTokenBudget?: number;
   readonly requestTokenBudget?: number;
   readonly subAgentDefaults?: FrozenTurnPlan["subAgentDefaults"];
@@ -63,6 +66,7 @@ async function freezeContextCheckpoint(
   sessionId: string,
   checkpointId: string | undefined,
   contextTokenBudget: number | undefined,
+  toolCalls: readonly FrozenPastToolCall[] = [],
 ): Promise<FrozenContextCheckpoint | undefined> {
   if (checkpointId === undefined) return undefined;
   if (contextTokenBudget === undefined)
@@ -108,6 +112,7 @@ async function freezeContextCheckpoint(
       ),
     ),
     omittedNoteCount: notebook.omittedCheckpointCount,
+    ...(toolCalls.length > 0 && { toolCalls }),
   });
 }
 interface ContextDocumentLine {
@@ -443,6 +448,7 @@ export interface TurnRoutingHistoryMessage {
   readonly content: string;
   readonly createdAt: string;
   readonly turnStatus?: "completed" | "failed" | "aborted";
+  readonly toolCalls?: readonly FrozenPastToolCall[];
 }
 export interface TurnIntelligencePlannerOptions {
   readonly workspace: NoesisWorkspaceStore;
@@ -532,6 +538,7 @@ async function freezeConversationHistory(
           contentDigest: sha256(message.content),
         } as const)
           .addOptional(!(message.turnStatus === undefined) ? { turnStatus: message.turnStatus } : undefined)
+          .addOptional(message.toolCalls?.length ? { toolCalls: message.toolCalls } : undefined)
           .addOptional(
             attachments.length > 0
               ? {
@@ -576,6 +583,7 @@ export function createTurnIntelligencePlanner(
         request.sessionId,
         request.contextCheckpointId,
         request.contextTokenBudget,
+        request.notebookToolCalls,
       ),
       freezeContextDocument(options.workspace, request.sessionId),
     ]);

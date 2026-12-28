@@ -141,6 +141,8 @@ See [long sessions and compaction](session-compaction.md) for the design and its
 
 Automatic compaction is enabled by default. Before a new turn, Noesis uses the same notebook compactor if history exceeds its allocation. To disable automatic compaction, ask Noesis to turn it off, or set `context.autoCompact` to `false` and restart Noesis. Manual `/compact` remains available. With automation disabled, an over-budget turn stops with guidance instead of silently dropping history.
 
+Earlier tool calls keep their results until the results no longer fit the history allocation or the session is compacted. After that only the calls and one line about how each ended remain in context.
+
 The notebook uses at most one quarter of the history allocation, capped at 8,000 estimated tokens. If an existing note exceeds a reduced allocation, increase `context.tokenBudget` or shorten the new request. `/compact` cannot shrink an immutable note, and the selected model still limits the available budget.
 
 ## Run work on a schedule

@@ -24,7 +24,8 @@ import {
 } from "@noesis/protocol";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, realpath, stat } from "node:fs/promises";
-import { resolveAttachmentHistory } from "./attachment-history.ts";
+import { resolveAttachmentHistory, resolvePastToolCalls } from "./attachment-history.ts";
+import { callInput, modelOutputPath, sessionToolCall } from "./past-tool-calls.ts";
 import {
   createDetachedPrograms,
   type DetachedPrograms,
@@ -154,6 +155,7 @@ import {
   type SubAgentSupervisor,
   type SubAgentTaskExecutionPort,
   type SessionContextMessage,
+  type SessionToolCall,
   freezeSessionViewDocument,
 } from "@noesis/runtime";
 import {
@@ -902,9 +904,7 @@ function replayHistoryKind(message: MessageRecord): "turn" | "steer" {
   return message.role === "user" && message.metadata["deliveryMode"] === "steer" ? "steer" : "turn";
 }
 function replayHistoryTurnKey(message: MessageRecord): string | undefined {
-  const inherited = inheritedReplayKind(message);
-  if (inherited === "steer") return undefined;
-  if (inherited === "turn") return metadataString(message, "historyTurnKey");
+  if (inheritedReplayKind(message) !== undefined) return metadataString(message, "historyTurnKey");
   const turnId = metadataString(message, "turnId");
   return turnId === undefined ? undefined : `${message.sessionId}:${turnId}`;
 }
@@ -1038,12 +1038,34 @@ function orderedHistoryMessages(
       }),
   );
 }
-/** The arguments of a recorded call. The Broker stores them beside facts of its own. */
-function callInput(request: unknown): JsonValue {
-  const recorded = JsonValueSchema.safeParse(request);
-  if (!recorded.success) return null;
-  const { data } = recorded;
-  return isJsonObject(data) && data["catalogId"] !== undefined ? (data["input"] ?? null) : data;
+/**
+ * The calls that the model made after each message and before the next one, by message ID. A fork finds
+ * the calls of its inherited turns in the session where they were made.
+ */
+async function toolCallsByMessage(
+  workspace: NoesisWorkspaceStore,
+  messages: readonly ContextHistoryMessage[],
+): Promise<ReadonlyMap<string, readonly SessionToolCall[]>> {
+  const turns = new Map<string, MessageRecord[]>();
+  for (const { message } of messages) {
+    const key = replayHistoryTurnKey(message);
+    if (key !== undefined) turns.set(key, [...(turns.get(key) ?? []), message]);
+  }
+  const sessionIds = new Set([...turns.keys()].map((key) => key.slice(0, key.lastIndexOf(":"))));
+  const byMessage = new Map<string, SessionToolCall[]>();
+  for (const sessionId of sessionIds)
+    for (const record of await workspace.operational.toolCalls.listDirectForSession(sessionId)) {
+      const turn = turns.get(`${sessionId}:${record.turnId ?? ""}`);
+      const position = record.timelineSequence;
+      const before =
+        turn?.findLast((message) => {
+          const at = message.timelineSequence ?? message.metadata["historyTimelineSequence"];
+          return position !== undefined && typeof at === "number" && at < position;
+        }) ?? turn?.[0];
+      const call = before && (await sessionToolCall(record, workspace.paths.artifacts));
+      if (before && call) byMessage.set(before.messageId, [...(byMessage.get(before.messageId) ?? []), call]);
+    }
+  return byMessage;
 }
 function rolePrompt(name: RoleName): string {
   if (name === "reflector")
@@ -4592,7 +4614,7 @@ export async function createApplicationRuntimeComposition(
       }),
       saveModelOutput: async (text: string) => {
         const artifact = await workspace.artifacts.writeArtifact({
-          path: `model-output/${plan.sessionId}/${plan.turnId}/${sha256(text)}.json`,
+          path: modelOutputPath(plan.sessionId, plan.turnId, text),
           mediaType: "application/json",
           bytes: encoder.encode(text),
           actor: Object.freeze({ actorId: "noesis-model-output", kind: "noesis" }),
@@ -5995,6 +6017,7 @@ export async function createApplicationRuntimeComposition(
     for (const [index, message] of inheritedHistory.entries()) {
       const historyKind = replayHistoryKind(message);
       const historyTurnKey = replayHistoryTurnKey(message);
+      const historyTimelineSequence = message.timelineSequence ?? message.metadata["historyTimelineSequence"];
       if (historyKind === "turn" && historyTurnKey === undefined)
         throw new Error(`Replay-eligible message ${message.messageId} has no conversation turn identity`);
       const messageId = `${fork.trailId}:inherited:${sha256(canonicalJson({ sourceSessionId: trailId, sourceMessageId: message.messageId })).slice(0, 32)}`;
@@ -6017,6 +6040,7 @@ export async function createApplicationRuntimeComposition(
               message.metadata["attachments"] ? { attachments: message.metadata["attachments"] } : undefined,
             )
             .addOptional(message.metadata["origin"] ? { origin: message.metadata["origin"] } : undefined)
+            .addOptional(historyTimelineSequence === undefined ? undefined : { historyTimelineSequence })
             .add({
               inheritedFromSessionId: trailId,
               inheritedFromMessageId: message.messageId,
@@ -6087,8 +6111,11 @@ export async function createApplicationRuntimeComposition(
   const effectiveHistoryBudget = (trail: TrailState, input: string): number =>
     resolveHistoryTokenBudget(effectiveContextBudget(trail), Object.freeze([BASE_SYSTEM_PROMPT, input]));
   // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
-  const contextMessages = (messages: readonly ContextHistoryMessage[]): readonly SessionContextMessage[] =>
-    Object.freeze(
+  const contextMessages = async (
+    messages: readonly ContextHistoryMessage[],
+  ): Promise<readonly SessionContextMessage[]> => {
+    const toolCalls = await toolCallsByMessage(workspace, messages);
+    return Object.freeze(
       messages.map(({ message, turnStatus }) =>
         Object.freeze(
           createConditionalObject({
@@ -6105,10 +6132,16 @@ export async function createApplicationRuntimeComposition(
             ),
           } as const)
             .addOptional(!(turnStatus === undefined) ? { turnStatus } : undefined)
+            .addOptional(
+              toolCalls.has(message.messageId)
+                ? { toolCalls: toolCalls.get(message.messageId) ?? [] }
+                : undefined,
+            )
             .finish(),
         ),
       ),
     );
+  };
   const compactSession = async (
     trail: TrailState,
     mode: "manual" | "automatic",
@@ -6965,7 +6998,7 @@ export async function createApplicationRuntimeComposition(
         contextNotebookTokenBudget(historyTokenBudget),
       );
       const resolvedContext = resolvedSessionContext(
-        contextMessages(allContextMessages),
+        await contextMessages(allContextMessages),
         activeCheckpoint,
         historyTokenBudget,
         notebook,
@@ -6999,6 +7032,7 @@ export async function createApplicationRuntimeComposition(
             } as const)
               .addOptional(!(turnStatus === undefined) ? { turnStatus } : undefined)
               .addOptional(attachments.length > 0 ? { attachments } : undefined)
+              .add({ toolCalls: resolvedContext.toolCalls.get(message.messageId) ?? [] } as const)
               .finish(),
           );
         }),
@@ -7022,7 +7056,14 @@ export async function createApplicationRuntimeComposition(
           thinkingLevel,
           priorHistory: priorConversation,
         } as const)
-          .addOptional(activeCheckpoint ? { contextCheckpointId: activeCheckpoint.checkpointId } : undefined)
+          .addOptional(
+            activeCheckpoint
+              ? {
+                  contextCheckpointId: activeCheckpoint.checkpointId,
+                  notebookToolCalls: resolvedContext.notebookToolCalls,
+                }
+              : undefined,
+          )
           .addOptional(madeBefore === undefined ? undefined : { capabilitiesMadeBefore: madeBefore })
           .add({
             contextTokenBudget: historyTokenBudget,
@@ -7968,11 +8009,15 @@ export async function createApplicationRuntimeComposition(
       contextNotebookTokenBudget(historyTokenBudget),
     );
     const resolved = resolvedSessionContext(
-      contextMessages(history),
+      await contextMessages(history),
       checkpoint,
       historyTokenBudget,
       notebook,
     );
+    const pastToolCalls = await resolvePastToolCalls(workspace, [
+      ...resolved.notebookToolCalls,
+      ...[...resolved.toolCalls.values()].flat(),
+    ]);
     const component = (label: string, content: string) => ({
       label,
       tokens: content ? estimateContextTokens(content) : 0,
@@ -8008,6 +8053,12 @@ export async function createApplicationRuntimeComposition(
         component(
           "Retained conversation",
           resolved.messages.map(renderFrozenConversationHistoryContent).join("\n\n"),
+        ),
+        component(
+          "Earlier tool calls",
+          pastToolCalls
+            .map(({ name, input, result }) => `${name} ${JSON.stringify(input)}\n${result}`)
+            .join("\n\n"),
         ),
       ],
       note: "Startup / resumed-session preview, not a sent request. Tool definitions match the fixed foreground tool set. Capability selection resolves at admission. Skill bodies load only on demand. Archived history and the lazy codemode document are not injected. All token counts are estimates.",

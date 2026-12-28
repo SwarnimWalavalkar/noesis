@@ -506,6 +506,26 @@ export interface FrozenCapabilitySelection {
   /** The instruction effect first, then at most one Program. */
   readonly effects: readonly FrozenCapabilityEffect[];
 }
+/** A tool call of an earlier turn, as the model of a later turn gets it. */
+export interface PastToolCall {
+  readonly toolCallId: string;
+  /** The Broker's name of the tool, or `execute`. */
+  readonly name: string;
+  readonly input: JsonObject;
+  /** What the model read then, or one line that says how the call ended. */
+  readonly result: string;
+  readonly isError: boolean;
+}
+/** Which call a later turn gets again, and how much of it. SQLite keeps the call itself. */
+export interface FrozenPastToolCall {
+  readonly toolCallId: string;
+  readonly result: "full" | "status";
+  readonly contentDigest: string;
+  readonly estimatedTokens: number;
+}
+export function pastToolCallDigest(call: PastToolCall): string {
+  return sha256(canonicalJson(call));
+}
 export interface FrozenConversationHistoryEntry {
   readonly attachmentText?: string | undefined;
   readonly imageDigests?:
@@ -524,6 +544,8 @@ export interface FrozenConversationHistoryEntry {
   readonly contentDigest: string;
   /** Terminal state of the source turn. Older plans omit this field. */
   readonly turnStatus?: "completed" | "failed" | "aborted";
+  /** The calls that the model made after this message and before the next one. */
+  readonly toolCalls?: readonly FrozenPastToolCall[];
 }
 export function renderFrozenConversationHistoryContent(entry: {
   readonly attachmentText?: string | undefined;
@@ -552,6 +574,8 @@ export interface FrozenContextCheckpoint {
   readonly notes?: readonly FrozenContextCheckpointNote[];
   /** Number of earlier checkpoint notes omitted from the bounded working set. */
   readonly omittedNoteCount?: number;
+  /** Calls of the turns that the notes cover, without their results. */
+  readonly toolCalls?: readonly FrozenPastToolCall[];
 }
 export interface FrozenContextCheckpointNote {
   readonly checkpointId: string;
@@ -715,6 +739,14 @@ const FrozenCapabilitySelectionSchema = z.strictObject({
     ),
   folder: FrozenCapabilityFolderSchema.exactOptional(),
 });
+const FrozenPastToolCallsSchema = z.array(
+  z.strictObject({
+    toolCallId: z.string().min(1),
+    result: z.enum(["full", "status"]),
+    contentDigest: z.string().regex(/^[a-f0-9]{64}$/u),
+    estimatedTokens: z.number().int().nonnegative(),
+  }),
+);
 const FrozenConversationHistoryEntrySchema = z
   .strictObject({
     attachments: ComposerAttachmentsSchema.optional(),
@@ -735,6 +767,7 @@ const FrozenConversationHistoryEntrySchema = z
     createdAt: z.string().min(1),
     contentDigest: z.string().regex(/^[a-f0-9]{64}$/u),
     turnStatus: z.enum(["completed", "failed", "aborted"]).optional(),
+    toolCalls: FrozenPastToolCallsSchema.exactOptional(),
   })
   .refine(
     (entry) =>
@@ -774,6 +807,7 @@ const FrozenContextCheckpointSchema = z.strictObject({
     .min(1)
     .optional(),
   omittedNoteCount: z.number().int().nonnegative().optional(),
+  toolCalls: FrozenPastToolCallsSchema.exactOptional(),
 });
 const FrozenContextDocumentSchema = z.strictObject({
   documentId: z.string().min(1),
@@ -1016,8 +1050,12 @@ export function validateFrozenTurnPlan(value: unknown): FrozenTurnPlan {
       throw new Error(`Frozen turn plan ${plan.planId} has an unsupported context document type`);
   }
   if (plan.contextTokenBudget !== undefined) {
+    const pastToolCalls = [plan.contextCheckpoint, ...(plan.conversationHistory ?? [])].flatMap(
+      (entry) => entry?.toolCalls ?? [],
+    );
     const estimatedContextTokens =
       (plan.contextCheckpoint === undefined ? 0 : estimateInputTokens(plan.contextCheckpoint.summary)) +
+      pastToolCalls.reduce((total, call) => total + call.estimatedTokens, 0) +
       (plan.conversationHistory ?? []).reduce(
         (total, entry) => total + estimateInputTokens(renderFrozenConversationHistoryContent(entry)),
         0,
@@ -1060,6 +1098,7 @@ export interface AgentRuntimeRequest {
     readonly role: "user" | "assistant";
     readonly content: string;
     readonly createdAt?: string;
+    readonly toolCalls?: readonly PastToolCall[];
   }[];
   readonly activeCapabilities: readonly {
     readonly name: string;
