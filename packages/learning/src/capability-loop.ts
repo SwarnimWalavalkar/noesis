@@ -726,7 +726,7 @@ function foregroundCapabilitySurfaceMessage(
   const contract = Object.freeze({
     authority: "Derived from the exact Capability revisions selected for the settled foreground turn.",
     instruction:
-      "A relevant Capability starts as name-and-description metadata only: its instructions form one learned-capability skill. One completed skills.load exposes a full frozen body. An always Capability's instructions are in the system prompt. Immutable bytes in the turn plan or reflector context do not mean the foreground model read them.",
+      "A relevant Capability starts as name-and-description metadata only: its instructions form one learned-capability skill. One completed skills.load exposes a full frozen body, or of a long one its start or the section it named. An always Capability's instructions are in the system prompt. Immutable bytes in the turn plan or reflector context do not mean the foreground model read them.",
   });
   const capabilities: unknown[] = [];
   const encode = (projected: readonly unknown[]): string =>
