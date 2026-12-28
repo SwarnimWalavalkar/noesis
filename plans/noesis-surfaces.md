@@ -57,10 +57,11 @@ The core learns nothing about any platform. Everything it keeps about surfaces i
 
 ```
 surface_messages(message_id, surface, session_id, turn_id, conversation, reply_to,
-                 text, request_id, status, platform_id, error, created_at, settled_at)
+                 text, request_id, status, owner, error, created_at, settled_at)
+surface_message_parts(message_id, surface, conversation, platform_id)
 ```
 
-A surface follows its queue with `followSurface(surface)` and reports each message with `settleSurfaceMessage(messageId, { status, conversation, platformId })`. `conversation` is text of the surface's own choosing (a chat, a thread, a topic). Three things put messages in the queue:
+A surface follows its queue with `followSurface(surface)` and reports each message with `settleSurfaceMessage(messageId, { status, conversation, platformIds })`. `platformIds` names every part that was shown, because a surface may split a long text, and `surface_message_parts` keeps them. `conversation` is text of the surface's own choosing (a chat, a thread, a topic). Three things put messages in the queue:
 
 - **The reply to a message that came from the surface.** When such a turn ends, the server queues its final answer for the conversation the message came from, or one line that says the turn failed. Nothing in between is sent. The surface does not follow the session for this, so a reply cannot be missed because a turn was fast or the surface ended. While the turn runs, the surface shows that the agent is working by asking the server whether the session is busy.
 - **`surfaces.send({ surface, text })`**, the tool with which the agent reaches the user by its own choice. It returns once the surface says the message arrived, or after a few seconds with `queued` when the surface is not connected. Its effect is `network` on `surface:<name>`, so the reviewer sees it like any other action that leaves the computer. The message has the identity of its tool call, so a turn that goes on after a restart does not send it twice.
@@ -80,7 +81,7 @@ receiveFromSurface(surface, { conversation, messageId, sender, text, replyTo? })
 
 The server decides which session the message is for, from what it recorded and in this order:
 
-1. the session that sent the message this one replies to (`replyTo` is a `platform_id` in the queue);
+1. the session that sent the message this one replies to (`replyTo` is the `platform_id` of any of its parts);
 2. the session that last sent or received something in this conversation;
 3. a new session in the home's own workspace.
 

@@ -7,7 +7,6 @@ function decodeMessage(row: DatabaseRow): SurfaceMessageRecord {
   const turnId = optionalString(row, "turn_id");
   const conversation = optionalString(row, "conversation");
   const requestId = optionalString(row, "request_id");
-  const platformId = optionalString(row, "platform_id");
   const error = optionalString(row, "error");
   const settledAt = optionalString(row, "settled_at");
   return Object.freeze(
@@ -22,7 +21,6 @@ function decodeMessage(row: DatabaseRow): SurfaceMessageRecord {
       .addOptional(turnId === undefined ? undefined : { turnId })
       .addOptional(conversation === undefined ? undefined : { conversation })
       .addOptional(requestId === undefined ? undefined : { requestId })
-      .addOptional(platformId === undefined ? undefined : { platformId })
       .addOptional(error === undefined ? undefined : { error })
       .addOptional(settledAt === undefined ? undefined : { settledAt })
       .finish(),
@@ -37,6 +35,7 @@ function decodeItem(row: DatabaseRow): SurfaceItemRecord {
       sessionId: requiredString(row, "session_id"),
       surface: requiredString(row, "surface"),
       conversation: requiredString(row, "surface_conversation"),
+      sender: requiredString(row, "surface_sender"),
       waits: requiredString(row, "status") === "pending",
     })
       .addOptional(turnId === undefined ? undefined : { turnId })
@@ -90,31 +89,47 @@ export function createSurfaceStore(database: WorkspaceDatabase): OperationalRepo
           get(message.messageId) ??
           (message.requestId === undefined ? undefined : byRequest(message.requestId));
         if (earlier !== undefined) return { message: earlier, created: false };
-        // Where its session was last shown on this surface, or where the owner last wrote to it.
+        const current = owner(message.surface);
+        const error =
+          current === undefined
+            ? "This surface has no owner."
+            : message.owner !== undefined && message.owner !== current
+              ? "The owner of this surface changed, and this was for the owner before."
+              : undefined;
+        // Where this owner last saw its session on this surface, or last wrote to it.
         const place =
           message.conversation ??
-          textOf(
-            db
-              .prepare(`SELECT conversation, at FROM (
-                  SELECT conversation, created_at AS at FROM surface_messages
-                    WHERE surface = ?1 AND session_id = ?2 AND conversation IS NOT NULL AND status != 'failed'
-                  UNION ALL
-                  SELECT surface_conversation AS conversation, created_at AS at FROM user_intents
-                    WHERE surface = ?1 AND session_id = ?2
-                ) ORDER BY at DESC LIMIT 1`)
-              .get(message.surface, message.sessionId),
-            "conversation",
-          );
-        db.prepare(`INSERT INTO surface_messages(message_id, surface, session_id, turn_id, conversation, text,
-            request_id, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)`).run(
+          (current === undefined
+            ? undefined
+            : textOf(
+                db
+                  .prepare(`SELECT conversation, at FROM (
+                      SELECT conversation, created_at AS at FROM surface_messages
+                        WHERE surface = ?1 AND session_id = ?2 AND owner = ?3
+                          AND conversation IS NOT NULL AND status != 'failed'
+                      UNION ALL
+                      SELECT surface_conversation AS conversation, created_at AS at FROM user_intents
+                        WHERE surface = ?1 AND session_id = ?2 AND surface_sender = ?3
+                    ) ORDER BY at DESC LIMIT 1`)
+                  .get(message.surface, message.sessionId, current),
+                "conversation",
+              ));
+        db.prepare(`INSERT INTO surface_messages(message_id, surface, owner, session_id, turn_id,
+            conversation, text, request_id, status, error, created_at, settled_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
           message.messageId,
           message.surface,
+          current ?? null,
           message.sessionId,
           message.turnId ?? null,
           place ?? null,
           message.text,
-          message.requestId ?? null,
+          // It asks nobody, so it does not stand for the request.
+          error === undefined ? (message.requestId ?? null) : null,
+          error === undefined ? "pending" : "failed",
+          error ?? null,
           message.createdAt,
+          error === undefined ? null : message.createdAt,
         );
         const created = get(message.messageId);
         if (!created) throw new Error(`Surface message ${message.messageId} disappeared after it was queued`);
@@ -129,15 +144,20 @@ export function createSurfaceStore(database: WorkspaceDatabase): OperationalRepo
         .map(decodeMessage),
     settle: async ({ messageId, result, at }) =>
       database.transaction(() => {
-        if (result.status === "delivered")
-          db.prepare(`UPDATE surface_messages SET status = 'delivered', conversation = ?, platform_id = ?,
-              settled_at = ? WHERE message_id = ? AND status = 'pending'`).run(
-            result.conversation,
-            result.platformId,
-            at,
-            messageId,
-          );
-        else
+        if (result.status === "delivered") {
+          const { changes } = db
+            .prepare(`UPDATE surface_messages SET status = 'delivered', conversation = ?, settled_at = ?
+              WHERE message_id = ? AND status = 'pending'`)
+            .run(result.conversation, at, messageId);
+          // Saying it again changes nothing, so the parts are those of the first time.
+          if (Number(changes) === 1)
+            for (const platformId of new Set(result.platformIds))
+              db.prepare(`INSERT INTO surface_message_parts(message_id, surface, conversation, platform_id)
+                SELECT message_id, surface, conversation, ? FROM surface_messages WHERE message_id = ?`).run(
+                platformId,
+                messageId,
+              );
+        } else
           db.prepare(`UPDATE surface_messages SET status = 'failed', error = ?, settled_at = ?
             WHERE message_id = ? AND status = 'pending'`).run(result.error, at, messageId);
         return get(messageId);
@@ -151,25 +171,31 @@ export function createSurfaceStore(database: WorkspaceDatabase): OperationalRepo
       );
     },
     sessionFor: async ({ surface, conversation, replyTo }) => {
+      const current = owner(surface);
+      // Whatever an owner before sent or wrote says nothing about where the owner of now is.
+      if (current === undefined) return undefined;
       const answered =
         replyTo === undefined
           ? undefined
           : db
-              .prepare(`SELECT session_id FROM surface_messages JOIN sessions USING (session_id)
-                WHERE surface = ? AND conversation = ? AND platform_id = ? AND ${OPEN_SESSION}
+              .prepare(`SELECT surface_messages.session_id FROM surface_message_parts AS parts
+                  JOIN surface_messages USING (message_id) JOIN sessions USING (session_id)
+                WHERE parts.surface = ? AND parts.conversation = ? AND parts.platform_id = ?
+                  AND surface_messages.owner = ? AND ${OPEN_SESSION}
                 ORDER BY surface_messages.created_at DESC LIMIT 1`)
-              .get(surface, conversation, replyTo);
+              .get(surface, conversation, replyTo, current);
       const last =
         answered ??
         db
           .prepare(`SELECT session_id FROM (
               SELECT session_id, created_at AS at FROM surface_messages
-                WHERE surface = ?1 AND conversation = ?2 AND status != 'failed'
+                WHERE surface = ?1 AND conversation = ?2 AND owner = ?3 AND status != 'failed'
               UNION ALL
               SELECT session_id, created_at AS at FROM user_intents
-                WHERE surface = ?1 AND surface_conversation = ?2 AND status != 'withdrawn'
+                WHERE surface = ?1 AND surface_conversation = ?2 AND surface_sender = ?3
+                  AND status != 'withdrawn'
             ) JOIN sessions USING (session_id) WHERE ${OPEN_SESSION} ORDER BY at DESC LIMIT 1`)
-          .get(surface, conversation);
+          .get(surface, conversation, current);
       return textOf(last, "session_id");
     },
     item: async (intentId) => {
@@ -183,10 +209,28 @@ export function createSurfaceStore(database: WorkspaceDatabase): OperationalRepo
         .prepare(`SELECT user_intents.* FROM user_intents
             JOIN foreground_turns ON foreground_turns.turn_id = user_intents.target_turn_id
             JOIN sessions ON sessions.session_id = user_intents.session_id
-          WHERE user_intents.surface IS NOT NULL AND foreground_turns.status != 'running' AND ${OPEN_SESSION}
+          WHERE user_intents.surface IS NOT NULL AND user_intents.delivery_mode = 'turn'
+            AND foreground_turns.status != 'running' AND ${OPEN_SESSION}
             AND NOT EXISTS (SELECT 1 FROM surface_messages
               WHERE message_id = ? || user_intents.target_turn_id)`)
         .all(surfaceReplyId(""))
         .map(decodeItem),
+    waitingItems: async () =>
+      db
+        .prepare(`SELECT user_intents.*, EXISTS (SELECT 1 FROM user_intents AS other
+              WHERE other.session_id = user_intents.session_id AND other.status = 'pending'
+                AND other.source = 'client' AND other.surface IS NULL) AS behind_others
+            FROM user_intents JOIN sessions ON sessions.session_id = user_intents.session_id
+          WHERE user_intents.surface IS NOT NULL AND user_intents.status = 'pending'
+            AND user_intents.delivery_mode = 'turn' AND ${OPEN_SESSION}
+          ORDER BY user_intents.queue_sequence`)
+        .all()
+        .map((row) =>
+          Object.freeze({
+            ...decodeItem(row),
+            text: requiredString(row, "text"),
+            behindOthers: Number(row["behind_others"]) === 1,
+          }),
+        ),
   } satisfies OperationalRepositories["surfaces"]);
 }

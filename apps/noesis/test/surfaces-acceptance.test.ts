@@ -11,11 +11,17 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).toReversed()) await cleanup();
 });
 
-/** Says each time it starts what it was given, ends the first time, and then stays. */
-const PROGRAM = `import { appendFileSync, existsSync, writeFileSync } from "node:fs";
+/**
+ * Says each time it starts what it was given, ends the first time, and then stays. Like a launcher, it
+ * starts a program of its own that does not end with it.
+ */
+const PROGRAM = `import { spawn } from "node:child_process";
+import { appendFileSync, existsSync, writeFileSync } from "node:fs";
 const [out] = process.argv.slice(2);
 const { NOESIS_SOCKET: socket, NOESIS_SURFACE: name, NOESIS_SURFACE_SETTINGS: settings, CHAT_TOKEN: token } = process.env;
-appendFileSync(out + "/starts", JSON.stringify({ pid: process.pid, socket, name, settings, token }) + "\\n");
+const noesis = Object.keys(process.env).filter((key) => key.startsWith("NOESIS_")).sort();
+const worker = spawn(process.execPath, ["-e", "setTimeout(() => undefined, 120_000)"], { stdio: "ignore" }).pid;
+appendFileSync(out + "/starts", JSON.stringify({ pid: process.pid, worker, socket, name, settings, token, noesis }) + "\\n");
 if (!existsSync(out + "/ended")) {
   writeFileSync(out + "/ended", "");
   process.exit(1);
@@ -62,7 +68,9 @@ test("a surface brings the owner's messages in and takes answers, messages, and 
     }),
   );
   await writeFile(join(folder, "surface.mjs"), PROGRAM);
-  const starts = async (): Promise<readonly { readonly pid: number; readonly token: string }[]> =>
+  const starts = async (): Promise<
+    readonly { readonly pid: number; readonly worker: number; readonly token: string }[]
+  > =>
     (await readFile(join(out, "starts"), "utf8").catch(() => ""))
       .split("\n")
       .filter(Boolean)
@@ -88,6 +96,8 @@ test("a surface brings the owner's messages in and takes answers, messages, and 
   expect((await port.listSurfaces())[0]?.problem).toContain("noesis secrets set chat-token");
   expect(await starts()).toEqual([]);
   // The program gets the secret, its name, the socket, and the settings. It ends, and is started again.
+  // Nothing else of the server's own environment reaches it.
+  vi.stubEnv("NOESIS_ONLY_FOR_THE_SERVER", "1");
   vi.stubEnv("NOESIS_SECRET_CHAT_TOKEN", "hunter2");
   await vi.waitFor(async () => expect(await starts()).toHaveLength(2), { timeout: 10_000 });
   expect((await starts())[0]).toMatchObject({
@@ -95,6 +105,7 @@ test("a surface brings the owner's messages in and takes answers, messages, and 
     name: "chat",
     token: "hunter2",
     settings: JSON.stringify({ room: "lobby" }),
+    noesis: ["NOESIS_SOCKET", "NOESIS_SURFACE", "NOESIS_SURFACE_SETTINGS"],
   });
   await expect(readFile(join(directory, "logs", "surface-chat.log"), "utf8")).resolves.toContain(
     "ended with the exit code 1",
@@ -139,7 +150,7 @@ test("a surface brings the owner's messages in and takes answers, messages, and 
   await port.settleSurfaceMessage(answer.messageId, {
     status: "delivered",
     conversation: "c1",
-    platformId: "p1",
+    platformIds: ["p1", "p1b"],
   });
 
   // What the agent sends while the surface is away waits, and goes out when the surface returns.
@@ -163,18 +174,18 @@ test("a surface brings the owner's messages in and takes answers, messages, and 
   await port.settleSurfaceMessage(sent.messageId, {
     status: "delivered",
     conversation: "c1",
-    platformId: "p2",
+    platformIds: ["p2"],
   });
 
-  // What the owner writes next goes to the session that spoke last there, and an answer to a certain
-  // message to the session that sent it.
+  // What the owner writes next goes to the session that spoke last there, and an answer to any part
+  // of a certain message to the session that sent it.
   await expect(
     port.receiveFromSurface("chat", { ...hello, messageId: "m2", text: "Why is it red?" }),
   ).resolves.toEqual({ status: "accepted", sessionId: terminal.trailId });
   expect(await next(2)).toMatchObject({ sessionId: terminal.trailId, conversation: "c1" });
   code.set("Deploy it.", `/* ${flag} */ return 1 + 1;`);
   await expect(
-    port.receiveFromSurface("chat", { ...hello, messageId: "m3", text: "Deploy it.", replyTo: "p1" }),
+    port.receiveFromSurface("chat", { ...hello, messageId: "m3", text: "Deploy it.", replyTo: "p1b" }),
   ).resolves.toEqual(first);
 
   // The action that waits is shown in full where the message came from, and the surface answers it.
@@ -191,9 +202,63 @@ test("a surface brings the owner's messages in and takes answers, messages, and 
   // Each of the three messages started one turn, and the repeated one none.
   expect(seen).toEqual(["Hello", "Tell me there.", "Why is it red?", "Deploy it."]);
 
-  // The program ends with the server.
-  const pid = (await starts()).at(-1)?.pid ?? 0;
+  // A surface.json with a mistake is shown with it, and its program never starts.
+  await mkdir(join(directory, "integrations", "torn"));
+  await writeFile(
+    join(directory, "integrations", "torn", "integration.json"),
+    JSON.stringify({ name: "torn", description: "Has a mistake." }),
+  );
+  await writeFile(join(directory, "integrations", "torn", "surface.json"), "{");
+  await vi.waitFor(async () =>
+    expect((await port.listSurfaces()).find(({ name }) => name === "torn")).toMatchObject({
+      state: "stopped",
+      problem: expect.stringContaining("surface.json"),
+    }),
+  );
+
+  // The owner changes while a turn that the owner before started waits. Its answer is not sent, and no
+  // place of the owner before is used again: not for what a session sends, and not for a new message.
+  code.set("Deploy again.", `/* ${flag} */ return 2 + 2;`);
+  const again = await port.receiveFromSurface("chat", { ...hello, messageId: "m4", text: "Deploy again." });
+  if (again.status !== "accepted") throw new Error("Expected the message to be taken");
+  const waiting = await next(5);
+  if (waiting.requestId === undefined) throw new Error("Expected a request to answer");
+  await port.setSurfaceOwner("chat", "u2");
+  await port.answerRequest(waiting.requestId, { kind: "action", result: { action: "approve" } });
+  await vi.waitFor(async () =>
+    expect((await host.readSession(again.sessionId)).interaction.phase).toBe("idle"),
+  );
+  const telling = ask(
+    terminal.trailId,
+    "Tell me again.",
+    `return await tools.surfaces.send({ surface: "chat", text: "The build is green." });`,
+  );
+  const told = await next(6);
+  expect(told).toMatchObject({ sessionId: terminal.trailId, text: "The build is green." });
+  expect(told.conversation).toBeUndefined();
+  await port.settleSurfaceMessage(told.messageId, {
+    status: "delivered",
+    conversation: "c2",
+    platformIds: ["p9"],
+  });
+  await expect(telling).resolves.toContain('"status":"delivered"');
+  const stranger = await port.receiveFromSurface("chat", {
+    conversation: "c1",
+    messageId: "m5",
+    sender: "u2",
+    text: "Who is there?",
+    replyTo: "p1b",
+  });
+  if (stranger.status !== "accepted") throw new Error("Expected the message to be taken");
+  expect([first.sessionId, terminal.trailId]).not.toContain(stranger.sessionId);
+  expect(await next(7)).toMatchObject({ sessionId: stranger.sessionId, text: "I looked at it." });
+  expect(messages()).toHaveLength(7);
+
+  // The program ends with the server, and so does what it started. Nothing of an earlier start is left.
+  const { pid = 0, worker = 0 } = (await starts()).at(-1) ?? {};
   expect(isAlive(pid)).toBe(true);
+  expect(isAlive(worker)).toBe(true);
   await host.shutdown();
   expect(isAlive(pid)).toBe(false);
+  await vi.waitFor(async () => expect((await starts()).filter((start) => isAlive(start.worker))).toEqual([]));
 }, 60_000);

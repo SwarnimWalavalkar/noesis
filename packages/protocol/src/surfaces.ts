@@ -30,7 +30,7 @@ export interface SurfaceInbound {
   /** The stable id of the account that wrote it. Only the owner's messages are taken. */
   readonly sender: string;
   readonly text: string;
-  /** The `platformId` of the message this one answers, when the platform says so. */
+  /** One of the `platformIds` of the message this one answers, when the platform says so. */
   readonly replyTo?: string;
 }
 
@@ -61,8 +61,15 @@ export type SurfaceFrame =
   | { readonly type: "message"; readonly message: SurfaceOutbound };
 
 export type SurfaceSettlement =
-  /** `platformId` names the shown message there, so that an answer to it finds its session. */
-  | { readonly status: "delivered"; readonly conversation: string; readonly platformId: string }
+  /**
+   * `platformIds` names every part that was shown there, at least one, because a long text is shown as
+   * several messages. An answer to any of them finds its session.
+   */
+  | {
+      readonly status: "delivered";
+      readonly conversation: string;
+      readonly platformIds: readonly string[];
+    }
   /** The platform refused it for good. It is not sent again. */
   | { readonly status: "failed"; readonly error: string };
 

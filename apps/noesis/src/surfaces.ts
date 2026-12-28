@@ -20,7 +20,8 @@ import {
   type SurfaceMessageRecord,
   surfaceReplyId,
 } from "@noesis/workspace";
-import { createIntegrations, type IntegrationSurface } from "./integrations.ts";
+import { childEnvironment } from "@noesis/tools";
+import { createIntegrations, type IntegrationSurface, type SurfaceDefinition } from "./integrations.ts";
 import { createLiveConfig } from "./live-config.ts";
 import { createSecrets } from "./secrets.ts";
 
@@ -41,6 +42,8 @@ const RESTART_MS = 1_000;
 const LONGEST_PAUSE_MS = 5 * 60_000;
 /** A program that ran this long counts as working, so its next pause is short again. */
 const STEADY_MS = 60_000;
+/** Whether a program can be given a process group of its own, which a signal then reaches whole. */
+const OWN_GROUP = process.platform !== "win32";
 /** How long a program may take to end when it is told to, before it is killed. */
 const STOP_WAIT_MS = 3_000;
 /** How long `surfaces.send` waits for the surface to say what became of the message. */
@@ -158,18 +161,30 @@ export function createSurfaces(options: SurfacesOptions) {
   const note = async (name: string, line: string): Promise<void> => {
     await appendFile(surfaceLogPath(home, name), `${timestamp()} [noesis] ${line}\n`).catch(() => undefined);
   };
+  /**
+   * Signals the program and what it started. It runs in a process group of its own where there are
+   * such groups, so a command that only launches the real program does not leave that one behind.
+   */
+  const signalAll = (child: ChildProcess, signal: "SIGTERM" | "SIGKILL"): void => {
+    try {
+      if (OWN_GROUP && child.pid !== undefined) process.kill(-child.pid, signal);
+      else child.kill(signal);
+    } catch {
+      // The group is gone already.
+    }
+  };
   const end = async (name: string, entry: Supervised): Promise<void> => {
     const { child } = entry;
     // Its end is then no reason to start it again.
     delete entry.child;
     if (!child || child.exitCode !== null || child.signalCode !== null) return;
     const exited = once(child, "exit");
-    child.kill("SIGTERM");
+    signalAll(child, "SIGTERM");
     const killing = new AbortController();
     await Promise.race([
       exited,
       delay(STOP_WAIT_MS, undefined, { signal: killing.signal }).then(
-        () => child.kill("SIGKILL"),
+        () => signalAll(child, "SIGKILL"),
         () => undefined,
       ),
     ]);
@@ -179,10 +194,10 @@ export function createSurfaces(options: SurfacesOptions) {
   };
   /** The values of the secrets that a surface names, or why it cannot start. */
   const readSecrets = async (
-    surface: IntegrationSurface,
+    definition: SurfaceDefinition,
   ): Promise<{ readonly values: Readonly<Record<string, string>>; readonly problem?: string }> => {
     const values: Record<string, string> = {};
-    for (const [variable, name] of Object.entries(surface.secrets)) {
+    for (const [variable, name] of Object.entries(definition.secrets)) {
       try {
         // A key that could not be read is not asked for again on every check.
         const value = await secrets.read(name, true);
@@ -200,6 +215,7 @@ export function createSurfaces(options: SurfacesOptions) {
   };
   const begin = async (
     surface: IntegrationSurface,
+    definition: SurfaceDefinition,
     entry: Supervised,
     secretValues: Readonly<Record<string, string>>,
     socket: string,
@@ -209,18 +225,15 @@ export function createSurfaces(options: SurfacesOptions) {
     const log = await open(logPath, "a", 0o600);
     try {
       await chmod(logPath, 0o600);
-      await note(surface.name, `Starting ${[surface.command, ...surface.args].join(" ")}`);
+      await note(surface.name, `Starting ${[definition.command, ...definition.args].join(" ")}`);
       const startedAt = Date.now();
-      const child = spawn(surface.command, surface.args, {
+      const child = spawn(definition.command, definition.args, {
         cwd: surface.directory,
+        detached: OWN_GROUP,
         stdio: ["ignore", log.fd, log.fd],
         env: {
-          // The other secrets of the home are not for this program.
-          ...Object.fromEntries(
-            Object.entries(process.env).filter(
-              ([name]) => !name.startsWith("NOESIS_SECRET_") && name !== "NOESIS_SERVER_TOKEN",
-            ),
-          ),
+          // Nothing of Noesis's own, such as the key of its secrets, is for this program.
+          ...childEnvironment(),
           ...secretValues,
           [SURFACE_ENVIRONMENT.socket]: socket,
           [SURFACE_ENVIRONMENT.name]: surface.name,
@@ -234,6 +247,8 @@ export function createSurfaces(options: SurfacesOptions) {
       const ended = (how: string, code?: number): void => {
         if (entry.child !== child) return;
         delete entry.child;
+        // What it started must not go on beside the program that is started next.
+        signalAll(child, "SIGTERM");
         void note(surface.name, `Its program ${how}`);
         if (code === SURFACE_UNUSABLE_EXIT_CODE) {
           entry.state = "stopped";
@@ -262,6 +277,7 @@ export function createSurfaces(options: SurfacesOptions) {
   const reconcile = async (): Promise<void> => {
     const socket = options.socket();
     const wanted = stopped || socket === undefined ? [] : await integrations.surfaces();
+
     for (const [name, entry] of supervised)
       if (!wanted.some((surface) => surface.name === name)) {
         await end(name, entry);
@@ -269,7 +285,12 @@ export function createSurfaces(options: SurfacesOptions) {
       }
     if (socket === undefined) return;
     for (const surface of wanted) {
-      const { values, problem } = await readSecrets(surface);
+      const { definition } = surface;
+      const broken = "problem" in definition;
+      // A `surface.json` with a mistake is shown with it and never started.
+      const { values, problem } = broken
+        ? { values: {}, problem: `Its surface.json has a mistake: ${definition.problem}` }
+        : await readSecrets(definition);
       const fingerprint = digestOf([
         digestOf(await folderState(surface.directory)),
         JSON.stringify(surface.settings),
@@ -279,14 +300,14 @@ export function createSurfaces(options: SurfacesOptions) {
       ]);
       const running = supervised.get(surface.name);
       if (running?.fingerprint === fingerprint) {
-        if (running.state === "waiting" && Date.now() >= (running.retryAt ?? 0))
-          await begin(surface, running, values, socket);
+        if (!broken && running.state === "waiting" && Date.now() >= (running.retryAt ?? 0))
+          await begin(surface, definition, running, values, socket);
         continue;
       }
       if (running) await end(surface.name, running);
       const entry: Supervised = { fingerprint, state: "stopped", problem: problem ?? null, failures: 0 };
       supervised.set(surface.name, entry);
-      if (problem === undefined) await begin(surface, entry, values, socket);
+      if (!broken && problem === undefined) await begin(surface, definition, entry, values, socket);
     }
   };
   let checking: Promise<void> = Promise.resolve();
@@ -322,8 +343,8 @@ export function createSurfaces(options: SurfacesOptions) {
     message: Parameters<SurfacesOptions["records"]["enqueue"]>[0],
   ): Promise<SurfaceMessageRecord> => {
     const queued = await records.enqueue(message);
-    // Without an owner nothing is sent. What waits then fails when one is set.
-    if (queued.created && (await records.owner(message.surface)) !== undefined)
+    // What was for no owner, or for the owner before, is stored as failed and never sent.
+    if (queued.created && queued.message.status === "pending")
       tell(message.surface, { type: "message", message: outbound(queued.message) });
     return queued.message;
   };
@@ -381,8 +402,8 @@ export function createSurfaces(options: SurfacesOptions) {
     const limit = AbortSignal.any([signal, AbortSignal.timeout(SEND_WAIT_MS)]);
     limit.addEventListener("abort", done, { once: true });
     try {
-      // It may have been settled before this began to wait.
-      if ((await records.get(messageId))?.status === "pending") await waiting.promise;
+      // It may have been settled before this began to wait, and the wait may be over before it began.
+      if (!limit.aborted && (await records.get(messageId))?.status === "pending") await waiting.promise;
     } finally {
       limit.removeEventListener("abort", done);
       all.delete(done);
@@ -393,17 +414,21 @@ export function createSurfaces(options: SurfacesOptions) {
   const list = async (): Promise<readonly SurfaceSummary[]> => {
     const serves = options.socket() !== undefined;
     return await Promise.all(
-      (await integrations.surfaces()).map(async ({ name, description }): Promise<SurfaceSummary> => {
+      (await integrations.surfaces()).map(async ({ name, definition }): Promise<SurfaceSummary> => {
         const running = supervised.get(name);
         return {
           name,
-          description,
-          state: running?.state ?? (serves ? "waiting" : "stopped"),
+          description: "problem" in definition ? "" : definition.description,
+          state: "problem" in definition ? "stopped" : (running?.state ?? (serves ? "waiting" : "stopped")),
           connected: (followers.get(name)?.size ?? 0) > 0,
           owner: (await records.owner(name)) ?? null,
           problem:
             running?.problem ??
-            (serves ? null : "Surfaces run with the Noesis server, and this Noesis runs without one."),
+            ("problem" in definition
+              ? `Its surface.json has a mistake: ${definition.problem}`
+              : serves
+                ? null
+                : "Surfaces run with the Noesis server, and this Noesis runs without one."),
         };
       }),
     );
@@ -451,7 +476,7 @@ export function createSurfaces(options: SurfacesOptions) {
         intentId,
         sessionId,
         text: message.text,
-        surface: { name: surface, conversation },
+        surface: { name: surface, conversation, sender: message.sender },
         createdAt: timestamp(),
       });
       await options.submit(sessionId, intentId, message.text);
@@ -483,6 +508,8 @@ export function createSurfaces(options: SurfacesOptions) {
       sessionId: item.sessionId,
       turnId: item.turnId,
       conversation: item.conversation,
+      // For the account that wrote. When the owner changed since, it fails instead of being sent.
+      owner: item.sender,
       text: said?.trim()
         ? said
         : status === "completed"
@@ -494,14 +521,37 @@ export function createSurfaces(options: SurfacesOptions) {
     });
   };
 
+  /**
+   * Hands a message that still waited when Noesis ended to its session again. Messages that were queued
+   * in a terminal for that session would start with it, and those may wait on purpose, so then the owner
+   * is only told, once.
+   */
+  const resume = async (item: Awaited<ReturnType<typeof records.waitingItems>>[number]): Promise<void> => {
+    if ((await records.owner(item.surface)) !== item.sender) return;
+    if (!item.behindOthers) return await options.submit(item.sessionId, item.intentId, item.text);
+    await enqueue({
+      messageId: `waits:${item.intentId}`,
+      surface: item.surface,
+      sessionId: item.sessionId,
+      conversation: item.conversation,
+      owner: item.sender,
+      text: "Noesis was started again. Your message waits behind messages that were queued for this session in the terminal, and starts when those are started there.",
+      createdAt: timestamp(),
+    });
+  };
+
   // ── Actions that wait ─────────────────────────────────────────────────────────────────────────
 
   /** Chooses one place for an action that waits for a person, and queues the message that asks there. */
-  const place = async (request: Extract<ClientRequest, { readonly kind: "action" }>): Promise<void> => {
+  const place = async (
+    request: Extract<ClientRequest, { readonly kind: "action" }>,
+    /** A Program that goes on without its turn asks. That is unattended work, whoever started the turn. */
+    detached: boolean,
+  ): Promise<void> => {
     const { sessionId, turnId, requestId } = request;
     if (sessionId === undefined) return;
     const start =
-      turnId === undefined
+      turnId === undefined || detached
         ? { attended: false, intentId: undefined }
         : await options.startOf(sessionId, turnId);
     const item = start.intentId === undefined ? undefined : await records.item(start.intentId);
@@ -516,7 +566,7 @@ export function createSurfaces(options: SurfacesOptions) {
       surface,
       sessionId,
       ...(turnId !== undefined && { turnId }),
-      ...(item && { conversation: item.conversation }),
+      ...(item && { conversation: item.conversation, owner: item.sender }),
       ...approvalMessage(request.action, requestId, await options.sessionTitle(sessionId)),
       createdAt: timestamp(),
     });
@@ -586,6 +636,9 @@ export function createSurfaces(options: SurfacesOptions) {
       // A request of the process before is gone with it, and no turn answers twice.
       await records.closeRequests({ error: "Noesis was started again.", at: timestamp() });
       for (const item of await records.unanswered()) await answer(item).catch(() => undefined);
+      // After a start nothing that a client queued starts by itself. What the owner wrote on a surface
+      // is not left like that, because nobody may open a terminal for it.
+      for (const item of await records.waitingItems()) await resume(item).catch(() => undefined);
       timer = setInterval(() => void check(), options.checkMs ?? CHECK_MS);
       timer.unref();
       void check();

@@ -17,7 +17,7 @@ Send with `surfaces.send({ surface: "telegram", text })` when the user is not at
 
 Do not send what can wait until they look at the session, and do not send the same thing to the terminal and to Telegram. What the user said about when to use Telegram comes before these rules. For an answer to a message that came from Telegram, just answer. Do not call `surfaces.send` for it, or it arrives twice.
 
-A message from another session opens a conversation of its own, and what the user answers there comes back to that session. When `surfaces.send` returns `queued`, the surface is not connected now and the message goes out when it returns. Say so if it matters, and do not send it again.
+When the user has turned topics on for the bot, a message from another session opens a topic of its own, and what the user answers there comes back to that session. Without topics every session writes into the one chat. The user then answers a certain session by replying to one of its messages, and a message that replies to nothing goes to the session that spoke last there. So say which task a message is about. When `surfaces.send` returns `queued`, the surface is not connected now and the message goes out when it returns. Say so if it matters, and do not send it again.
 
 An action that waits for approval is shown there with buttons by Noesis itself. Never ask for a password, a token, or another secret in the chat, and never ask the user to send one there.
 

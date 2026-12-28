@@ -2213,8 +2213,9 @@ function createOperationalRepositories(
       db.prepare(`INSERT INTO user_intents(
           intent_id, session_id, source, text, attachments_json, content_digest, delivery_mode, status, queue_sequence,
           queued_behind_turn_id, target_turn_id, created_at, updated_at,
-          promoted_at, delivered_at, unresolved_at, withdrawn_at, attempt_count, surface, surface_conversation
-        ) VALUES (?, ?, ?, ?, ?, ?, 'turn', 'pending', ?, ?, NULL, ?, ?, NULL, NULL, NULL, NULL, 0, ?, ?)`).run(
+          promoted_at, delivered_at, unresolved_at, withdrawn_at, attempt_count, surface, surface_conversation,
+          surface_sender
+        ) VALUES (?, ?, ?, ?, ?, ?, 'turn', 'pending', ?, ?, NULL, ?, ?, NULL, NULL, NULL, NULL, 0, ?, ?, ?)`).run(
         intentId,
         sessionId,
         request.source ?? "client",
@@ -2227,6 +2228,7 @@ function createOperationalRepositories(
         createdAt,
         request.surface?.name ?? null,
         request.surface?.conversation ?? null,
+        request.surface?.sender ?? null,
       );
       // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
       recordActivity(systemActor, "user_intent.enqueued", "user_intent", intentId, [

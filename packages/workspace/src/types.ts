@@ -280,7 +280,6 @@ export interface SurfaceMessageRecord {
   readonly text: string;
   readonly requestId?: string;
   readonly status: "pending" | "delivered" | "failed";
-  readonly platformId?: string;
   readonly error?: string;
   readonly createdAt: string;
   readonly settledAt?: string;
@@ -292,6 +291,8 @@ export interface SurfaceItemRecord {
   readonly sessionId: string;
   readonly surface: string;
   readonly conversation: string;
+  /** The account that wrote it, which was the owner then. */
+  readonly sender: string;
   /** False once it was handed to a turn or taken back. */
   readonly waits: boolean;
   /** The turn that it started, once it did. */
@@ -719,7 +720,12 @@ export interface OperationalRepositories {
       readonly attachments?: readonly ComposerAttachment[];
       readonly queuedBehindTurnId?: string;
       /** Where the owner of a surface wrote it. The answer of its turn goes there. */
-      readonly surface?: { readonly name: string; readonly conversation: string };
+      readonly surface?: {
+        readonly name: string;
+        readonly conversation: string;
+        /** The account that wrote it. */
+        readonly sender: string;
+      };
       readonly createdAt: string;
     }) => Promise<UserIntentRecord>;
     /**
@@ -1201,7 +1207,8 @@ export interface OperationalRepositories {
     readonly owner: (surface: string) => Promise<string | undefined>;
     /**
      * Says which account is the user, or with null that none is. Every message that still waits there
-     * fails, because it was for the owner before. False when nothing changed.
+     * fails, because it was for the owner before, and no place that the owner before established is
+     * used again. False when nothing changed.
      */
     readonly setOwner: (change: {
       readonly surface: string;
@@ -1209,8 +1216,10 @@ export interface OperationalRepositories {
       readonly at: string;
     }) => Promise<boolean>;
     /**
-     * Queues a message. One with the id or the request of an earlier one is not queued again, and
-     * `created` is false then. Without a conversation it goes where its session was last shown there.
+     * Queues a message for the owner of now. One with the id or the request of an earlier one is not
+     * queued again, and `created` is false then. Without a conversation it goes where this owner last
+     * saw or wrote to its session there. `owner` is the account whose message it answers: when that is
+     * not the owner any more, or when there is no owner, it is stored as failed and never sent.
      */
     readonly enqueue: (message: {
       readonly messageId: string;
@@ -1218,6 +1227,7 @@ export interface OperationalRepositories {
       readonly sessionId: string;
       readonly turnId?: string;
       readonly conversation?: string;
+      readonly owner?: string;
       readonly text: string;
       readonly requestId?: string;
       readonly createdAt: string;
@@ -1229,7 +1239,12 @@ export interface OperationalRepositories {
     readonly settle: (settlement: {
       readonly messageId: string;
       readonly result:
-        | { readonly status: "delivered"; readonly conversation: string; readonly platformId: string }
+        | {
+            readonly status: "delivered";
+            readonly conversation: string;
+            /** Every part it was shown as, at least one. */
+            readonly platformIds: readonly string[];
+          }
         | { readonly status: "failed"; readonly error: string };
       readonly at: string;
     }) => Promise<SurfaceMessageRecord | undefined>;
@@ -1240,8 +1255,9 @@ export interface OperationalRepositories {
       readonly at: string;
     }) => Promise<void>;
     /**
-     * The session that a message from a surface is for: the one that sent the message it answers, else
-     * the one that last sent or received something in its conversation. A deleted session is none.
+     * The session that a message from the owner of a surface is for: the one that sent the message it
+     * answers, else the one that last sent or received something in its conversation. A deleted
+     * session is none, and so is what an owner before sent or wrote.
      */
     readonly sessionFor: (place: {
       readonly surface: string;
@@ -1250,8 +1266,15 @@ export interface OperationalRepositories {
     }) => Promise<string | undefined>;
     /** Where an inbox item came from, when it came from a surface. */
     readonly item: (intentId: string) => Promise<SurfaceItemRecord | undefined>;
-    /** The items from surfaces whose turn has ended and whose answer was not queued. */
+    /** The items from surfaces that started a turn which has ended, and whose answer was not queued. */
     readonly unanswered: () => Promise<readonly SurfaceItemRecord[]>;
+    /**
+     * The items from surfaces that no turn has taken yet, oldest first. `behindOthers` says that a
+     * message from a terminal waits in the same session.
+     */
+    readonly waitingItems: () => Promise<
+      readonly (SurfaceItemRecord & { readonly text: string; readonly behindOthers: boolean })[]
+    >;
   };
   readonly outcomes: {
     readonly get: (outcomeId: string) => Promise<OutcomeRecord | undefined>;

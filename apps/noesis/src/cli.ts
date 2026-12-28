@@ -66,6 +66,7 @@ import { createServerTokens } from "./server-tokens.ts";
 import { prepareNoesisBuiltInSkills } from "./noesis-skill.ts";
 import { readReflectionStatus } from "./reflection.ts";
 import { createSkillSettings } from "./skill-settings.ts";
+import { homeOptionFor } from "./unattended.ts";
 import { createIntegrations, type Integrations } from "./integrations.ts";
 import { createSecrets, isOverridden, SECRETS_FILE, SecretNameSchema, secretVariable } from "./secrets.ts";
 import { checkForUpdate, NOESIS_VERSION, updateNoesis } from "./update.ts";
@@ -305,7 +306,7 @@ async function runIntegrations(input: CliInput): Promise<void> {
         ...(surface === null
           ? []
           : [
-              `  Surface: the server runs ${surface.runs}. \`noesis surfaces\` shows it, and \`noesis surfaces owner ${name} ID\` says which account there is you.`,
+              `  Surface: the server runs ${surface.runs}. \`noesis surfaces${homeOptionFor(input.home)}\` shows it, and \`noesis surfaces owner ${name} ID${homeOptionFor(input.home)}\` says which account there is you.`,
             ]),
         ...(settings.length === 0
           ? []
@@ -619,7 +620,13 @@ async function runSurfaces(input: CliInput, notes: ClientNotes): Promise<void> {
     console.log(
       surfaces.length === 0
         ? "There are no surfaces. An integration that brings one adds it when it is installed."
-        : surfaces.map((surface) => describeSurface(surface).join("\n")).join("\n\n"),
+        : surfaces
+            .map((surface) =>
+              describeSurface(surface, input.server === undefined ? homeOptionFor(input.home) : "").join(
+                "\n",
+              ),
+            )
+            .join("\n\n"),
     );
   } finally {
     await close();

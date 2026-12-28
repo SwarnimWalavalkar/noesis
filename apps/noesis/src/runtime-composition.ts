@@ -1763,6 +1763,8 @@ export async function createApplicationRuntimeComposition(
       for (const resume of resumes) resume();
     };
   };
+  /** The origins of Programs that go on without their turn. What they ask comes from unattended work. */
+  const detachedOrigins = new WeakSet<RequestOrigin>();
   const reviewActions = createActionReviews({
     home: options.config.home,
     enabled: () => liveConfig.review.enabled,
@@ -1775,7 +1777,7 @@ export async function createApplicationRuntimeComposition(
         (pending) => pending.kind === "action" && pending.action === request,
       );
       if (waiting?.kind !== "action") return await answer;
-      await surfaces?.requestWaits(waiting).catch(() => undefined);
+      await surfaces?.requestWaits(waiting, detachedOrigins.has(origin)).catch(() => undefined);
       try {
         return await answer;
       } finally {
@@ -1832,6 +1834,7 @@ export async function createApplicationRuntimeComposition(
     const { project } = plan;
     if (!project) throw new Error(`Frozen turn plan ${plan.planId} names no project`);
     const origin = await workOrigin(plan);
+    if (detached) detachedOrigins.add(origin);
     const { startedBy, behind, reader } = await originOf(origin);
     // Only its trigger starts a pass. A turn that the user or another agent starts in its session is an
     // ordinary one, except that in a dry run nothing happens that the user did not ask for there.

@@ -10,7 +10,7 @@ import {
   surfaceError,
   type Json,
   type PlatformHandlers,
-  type SurfaceButton,
+  type PostOptions,
   type SurfacePlatform,
 } from "@noesis/surface-kit";
 
@@ -75,6 +75,28 @@ function placeOf(conversation: string): TelegramPlace {
   return topic === undefined ? { chat_id: chat } : { chat_id: chat, message_thread_id: topic };
 }
 
+/**
+ * The plain text of Telegram's rich text: a string, a list of rich texts, or an object that holds
+ * its text in `text`. A custom emoji and a formula hold theirs in a field of their own.
+ */
+function plainText(rich: Json | undefined): string {
+  if (Array.isArray(rich)) return rich.map(plainText).join("");
+  return (
+    asText(rich) ??
+    asText(field(rich, "alternative_text")) ??
+    asText(field(rich, "expression")) ??
+    (field(rich, "text") === undefined ? "" : plainText(field(rich, "text")))
+  );
+}
+
+/** The passage that a message quotes. A quote from a rich message has it in `rich_texts` and leaves `text` empty. */
+function quoted(quote: Json | undefined): string | undefined {
+  const text = asText(field(quote, "text")) ?? "";
+  if (text !== "") return text;
+  const parts = asList(field(quote, "rich_texts")).map(plainText);
+  return parts.length === 0 ? undefined : parts.join("\n");
+}
+
 /** A name for a new topic: the first line of the message without Markdown marks around it. */
 function topicName(text: string): string {
   const line = text.split("\n").find((candidate) => candidate.trim() !== "") ?? "";
@@ -125,7 +147,7 @@ export async function createTelegram(options: TelegramOptions): Promise<SurfaceP
   const me = await call("getMe", {}).catch((cause: unknown) => {
     throw isBadToken(cause) ? surfaceError(TOKEN_REFUSED, "unusable") : cause;
   });
-  const hasTopics = field(me, "has_topics_enabled") === true;
+  let hasTopics = field(me, "has_topics_enabled") === true;
 
   const onMessage = async (message: Json, handlers: PlatformHandlers): Promise<void> => {
     const conversation = conversationOf(message);
@@ -149,7 +171,7 @@ export async function createTelegram(options: TelegramOptions): Promise<SurfaceP
       messageId: String(messageId),
       sender: String(sender),
       text: forwarded ? "" : words,
-      others: forwarded ? words : asText(field(field(message, "quote"), "text")),
+      others: forwarded ? words : quoted(field(message, "quote")),
       replyTo: replyTo === undefined ? undefined : String(replyTo),
       leftOut: !attached
         ? undefined
@@ -218,32 +240,33 @@ export async function createTelegram(options: TelegramOptions): Promise<SurfaceP
     }
   };
 
-  const post = async (
-    conversation: string,
-    text: string,
-    buttons?: readonly SurfaceButton[],
-  ): Promise<string> => {
+  const post = async (conversation: string, text: string, options: PostOptions = {}): Promise<string> => {
     const place = placeOf(conversation);
-    const keyboard = buttons && {
+    const keyboard = options.buttons && {
       inline_keyboard: [
-        buttons.map((button) => ({
+        options.buttons.map((button) => ({
           text: button.label,
           callback_data: button.token,
           style: button.kind === "approve" ? "success" : "danger",
         })),
       ],
     };
+    // Without a parse mode Telegram shows every character as it is.
+    const plain = async (): Promise<Json> =>
+      await call("sendMessage", { ...place, text, reply_markup: keyboard });
     // Rich Markdown takes HTML too, so text of a model can draw a button. Such a button carries no
     // token that the kit made, and a click on it does nothing.
-    const sent = await call("sendRichMessage", {
-      ...place,
-      rich_message: { markdown: text },
-      reply_markup: keyboard,
-    }).catch(async (cause: unknown) => {
-      if (refusalCode(cause) !== 400) throw cause;
-      // Telegram does not say why it refused, so the same text goes once more as plain text.
-      return await call("sendMessage", { ...place, text, reply_markup: keyboard });
-    });
+    const sent = options.literal
+      ? await plain()
+      : await call("sendRichMessage", {
+          ...place,
+          rich_message: { markdown: text },
+          reply_markup: keyboard,
+        }).catch(async (cause: unknown) => {
+          if (refusalCode(cause) !== 400) throw cause;
+          // Telegram does not say why it refused, so the same text goes once more as plain text.
+          return await plain();
+        });
     const platformId = asNumber(field(sent, "message_id"));
     if (platformId === undefined)
       throw surfaceError("Telegram did not say which message it posted.", "permanent");
@@ -255,6 +278,9 @@ export async function createTelegram(options: TelegramOptions): Promise<SurfaceP
     const place = placeOf(owner);
     if (place.message_thread_id !== undefined)
       throw surfaceError(`"${owner}" is not a Telegram account.`, "permanent");
+    // The owner may have turned topics on since the last look, so a "no" is asked again each time.
+    if (!hasTopics)
+      hasTopics = field(await call("getMe", {}).catch(() => undefined), "has_topics_enabled") === true;
     if (!hasTopics) return owner;
     try {
       const topic = await call("createForumTopic", { ...place, name: topicName(text) });

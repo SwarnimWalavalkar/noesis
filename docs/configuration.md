@@ -645,11 +645,11 @@ A surface takes messages from one account only, its owner, and sends only to tha
 noesis surfaces owner NAME ID
 ```
 
-`noesis surfaces owner NAME --clear` takes it back. A message from any other account is refused and nothing of it is stored. Only this command sets the owner. Noesis cannot change it itself, and asks you first before it runs the command for you. When you change the owner, messages that still waited for the old one are not sent.
+`noesis surfaces owner NAME --clear` takes it back. A message from any other account is refused and nothing of it is stored. Only this command sets the owner. Noesis cannot change it itself, and asks you first before it runs the command for you. When you change the owner, messages that still waited for the old one are not sent. The answer to something the old owner asked is not sent either, and Noesis never writes again to a conversation that it only knows from the old owner.
 
 ### What happens to a message
 
-What you write on a surface starts a turn, as if you had typed it in the terminal. The final answer of that turn is shown on the surface, and nothing in between. A conversation there, such as a thread, belongs to one session. Where a surface has no threads, a reply to a certain message goes to the session that sent that message, and anything else goes to the session that spoke there last. You can open each of these sessions in the terminal with `noesis --resume`.
+What you write on a surface starts a turn, as if you had typed it in the terminal. The final answer of that turn is shown on the surface, and nothing in between. A message that Noesis took but had not started when it stopped starts by itself when Noesis runs again. Only when messages from a terminal wait in the same session does it wait with them, and the surface tells you so. A conversation there, such as a thread, belongs to one session. Where a surface has no threads, a reply to a certain message goes to the session that sent that message, and anything else goes to the session that spoke there last. You can open each of these sessions in the terminal with `noesis --resume`.
 
 Noesis can also write to you first, for example when a [trigger](#run-work-on-a-schedule) found something that cannot wait. It chooses the surface from what you told it and from what each surface says it suits. Tell it in plain words what you want where, as in "only use the chat for things that cannot wait". A message that cannot go out because the surface is not connected waits and goes out when it is. A message may arrive twice after a failure, and none is lost.
 
@@ -682,7 +682,7 @@ A surface is one more file at the top of an [integration](#make-one):
 }
 ```
 
-`description` tells the agent what this place suits. `command` and `args` start the program, in the folder of the integration. `secrets` gives the program [named secrets](#where-credentials-are-kept) as environment variables, and it does not start while one is missing. The program also gets `NOESIS_SOCKET` with the path of the server's socket, `NOESIS_SURFACE` with its name, and `NOESIS_SURFACE_SETTINGS` with the settings of its integration as JSON. It is started again when its files, its settings, its secrets, or its owner change.
+`description` tells the agent what this place suits. `command` and `args` start the program, in the folder of the integration. `secrets` gives the program [named secrets](#where-credentials-are-kept) as environment variables, and it does not start while one is missing. The program also gets `NOESIS_SOCKET` with the path of the server's socket, `NOESIS_SURFACE` with its name, and `NOESIS_SURFACE_SETTINGS` with the settings of its integration as JSON. It gets no other variable whose name starts with `NOESIS_`, so the other secrets of Noesis do not reach it. A `surface.json` with a mistake is not started. `noesis surfaces` shows it as stopped and says what the mistake is. It is started again when its files, its settings, its secrets, or its owner change.
 
 The program is an ordinary client of the server. It hands in what its owner wrote, follows the queue of messages for it, and reports each one as shown or as refused. A program that cannot work as it is installed, for example because it was built for another version of Noesis, ends with the exit code 78. It is then left alone until something about it changes, and `noesis surfaces` says so.
 

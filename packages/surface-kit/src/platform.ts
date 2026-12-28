@@ -41,6 +41,17 @@ export interface PlatformHandlers {
   readonly click: (click: PlatformClick) => Promise<string>;
 }
 
+/** How one message is posted. */
+export interface PostOptions {
+  /** The two choices to show under the text. */
+  readonly buttons?: readonly SurfaceButton[] | undefined;
+  /**
+   * The text is shown exactly as it is, and nothing in it is read as Markdown or any other markup.
+   * The kit asks for this whenever a message is about an action that waits for approval.
+   */
+  readonly literal?: boolean | undefined;
+}
+
 /**
  * What the kit needs from one chat platform. A call that fails throws a `surfaceError` that is `permanent` when
  * trying again cannot help and `temporary` when it can. The kit tries anything else again too.
@@ -48,19 +59,21 @@ export interface PlatformHandlers {
 export interface SurfacePlatform {
   /** The most characters one posted message may have. The kit splits longer text. */
   readonly maxLength: number;
+  /** The same for literal text, when making text literal can make it longer. By default `maxLength`. */
+  readonly maxLiteralLength?: number;
   /**
    * Receives until the signal says stop, and resolves then. It hands over one message or click at a
    * time and waits for the handler. It leaves out what is not a direct chat with one person.
    */
   readonly receive: (handlers: PlatformHandlers, signal: AbortSignal) => Promise<void>;
-  /** Posts text, which is Markdown, and resolves to the platform's id of the new message. */
-  readonly post: (conversation: string, text: string, buttons?: readonly SurfaceButton[]) => Promise<string>;
+  /** Posts text, which is Markdown unless `literal` is set, and resolves to the platform's id of the new message. */
+  readonly post: (conversation: string, text: string, options?: PostOptions) => Promise<string>;
   /**
    * Chooses where a message that has no conversation yet goes: a new thread or topic with the owner
    * where the platform has them, else the direct chat. `text` is the message, to name a thread from.
    */
   readonly open: (owner: string, text: string) => Promise<string>;
-  /** Takes the buttons of a posted message away and leaves the note in their place. */
+  /** Takes the buttons of a posted message away and leaves the note in their place. The text stays as it was shown. */
   readonly clearButtons: (conversation: string, platformId: string, note: string) => Promise<void>;
   /** Shows for a few seconds that the agent is working. The kit repeats it. */
   readonly showWorking: (conversation: string) => Promise<void>;

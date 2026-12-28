@@ -34,6 +34,7 @@ async function startTelegram() {
   let waiting: (() => void) | undefined;
   let nextId = 500;
   let refuseRich = false;
+  let down = false;
   const server: Server = createServer((request, response) => {
     let text = "";
     request.setEncoding("utf8");
@@ -59,6 +60,7 @@ async function startTelegram() {
       }
       calls.push({ method, body });
       if (method === "getMe") answer({ id: 1, is_bot: true, has_topics_enabled: false });
+      else if (method === "sendRichMessage" && down) answer("Bad Gateway", 502);
       else if (method === "sendRichMessage" && refuseRich) answer("Bad Request: cannot parse", 400);
       else if (method === "sendRichMessage" || method === "sendMessage") answer({ message_id: nextId++ });
       else answer(true);
@@ -79,6 +81,7 @@ async function startTelegram() {
     calls,
     named: (method: string) => calls.filter((call) => call.method === method),
     refuseRichMessages: () => (refuseRich = true),
+    setDown: (value: boolean) => (down = value),
     says: (from: number, text: string, messageId: number) =>
       push({
         message: { message_id: messageId, from: { id: from }, chat: { id: from, type: "private" }, text },
@@ -208,13 +211,27 @@ describe("the Telegram surface", () => {
     expect(telegram.named("sendRichMessage")).toEqual([]);
   });
 
+  it("stops trying to post a message once the owner is no longer the one it was for", async () => {
+    const { telegram, noesis } = await start(String(OWNER));
+    telegram.setDown(true);
+    noesis.send({ type: "message", message: outbound("m1", "For the first owner only.") });
+    await vi.waitFor(() => expect(telegram.named("sendRichMessage")).not.toHaveLength(0));
+    noesis.send({ type: "owner", owner: String(STRANGER) });
+    // Telegram stays down, so only the change of the owner can end the tries.
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    const tries = telegram.named("sendRichMessage").length;
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(telegram.named("sendRichMessage")).toHaveLength(tries);
+    expect(noesis.settled).toEqual([]);
+  });
+
   it("posts a message that waits, also as plain text when the rich one is refused", async () => {
     const { telegram, noesis } = await start(String(OWNER));
     noesis.send({ type: "message", message: outbound("m1", "The import is **done**.") });
     await vi.waitFor(() => expect(noesis.settled).toHaveLength(1));
     expect(noesis.settled[0]).toEqual({
       messageId: "m1",
-      settlement: { status: "delivered", conversation: String(OWNER), platformId: "500" },
+      settlement: { status: "delivered", conversation: String(OWNER), platformIds: ["500"] },
     });
     expect(telegram.named("sendRichMessage")[0]?.body).toEqual({
       chat_id: OWNER,
@@ -228,17 +245,23 @@ describe("the Telegram surface", () => {
     expect(noesis.settled[1]?.settlement).toEqual({
       status: "delivered",
       conversation: String(OWNER),
-      platformId: "501",
+      platformIds: ["501"],
     });
   });
 
   it("lets only the owner approve an action with a button, and then takes the buttons away", async () => {
     const { telegram, noesis } = await start(String(OWNER));
-    noesis.send({ type: "message", message: outbound("m1", "Run `rm -r build`?", "request-1") });
+    noesis.send({
+      type: "message",
+      message: outbound("m1", "Run `rm -r build`? **<b>safe</b>**", "request-1"),
+    });
     await vi.waitFor(() => expect(noesis.settled).toHaveLength(1));
-    const buttons = asList(
-      asList(field(field(telegram.named("sendRichMessage")[0]?.body, "reply_markup"), "inline_keyboard"))[0],
-    );
+    // What asks for approval goes out as plain text, so Telegram reads no markup in it.
+    expect(telegram.named("sendRichMessage")).toEqual([]);
+    const asking = telegram.named("sendMessage")[0]?.body;
+    expect(field(asking, "text")).toBe("Run `rm -r build`? **<b>safe</b>**");
+    expect(field(asking, "parse_mode")).toBeUndefined();
+    const buttons = asList(asList(field(field(asking, "reply_markup"), "inline_keyboard"))[0]);
     expect(buttons.map((button) => asText(field(button, "text")))).toEqual(["Approve", "Deny"]);
     const approve = asText(field(buttons[0], "callback_data")) ?? "";
     expect(approve).not.toBe("");

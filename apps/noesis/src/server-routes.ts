@@ -131,7 +131,11 @@ const surfaceInbound = z.strictObject({
   replyTo: surfaceText.exactOptional(),
 });
 const surfaceSettlement = z.discriminatedUnion("status", [
-  z.strictObject({ status: z.literal("delivered"), conversation: surfaceText, platformId: surfaceText }),
+  z.strictObject({
+    status: z.literal("delivered"),
+    conversation: surfaceText,
+    platformIds: z.array(surfaceText).min(1).max(100).readonly(),
+  }),
   z.strictObject({ status: z.literal("failed"), error: z.string().min(1).max(2_000) }),
 ]);
 const mcpMutation = z.discriminatedUnion("type", [

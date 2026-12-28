@@ -105,10 +105,12 @@ export interface IntegrationContents extends Integration {
   readonly surface: { readonly runs: string; readonly description: string } | null;
 }
 /** The surface of a global integration that is on. */
-export interface IntegrationSurface extends SurfaceDefinition {
+export interface IntegrationSurface {
   readonly name: string;
   readonly directory: string;
   readonly settings: Readonly<Record<string, IntegrationSettingValue | null>>;
+  /** What `surface.json` says, or the mistake in it. One with a mistake is shown and never started. */
+  readonly definition: SurfaceDefinition | { readonly problem: string };
 }
 export interface IntegrationOffer {
   readonly name: string;
@@ -362,23 +364,23 @@ export function createIntegrations(input: {
         (typeof surface === "string" ? surface : null),
     };
   };
-  /** The surfaces that should run: those of the global integrations that are on and can be read. */
+  /** The surfaces there are: those of the global integrations that are on and can be read. */
   const surfaces = async (): Promise<readonly IntegrationSurface[]> => {
     const found = await Promise.all(
       (await readAll())
         .filter(({ scope, enabled, isReadable }) => scope === "global" && enabled && isReadable)
         .map(async ({ name, directory, settings }): Promise<readonly IntegrationSurface[]> => {
-          const surface = await readSurface(directory).catch(() => undefined);
-          return surface
-            ? [
+          const read = await readSurface(directory).catch(errorMessage);
+          return read === undefined
+            ? []
+            : [
                 {
-                  ...surface,
                   name,
                   directory,
                   settings: Object.fromEntries(settings.map(({ key, value }) => [key, value])),
+                  definition: typeof read === "string" ? { problem: read } : read,
                 },
-              ]
-            : [];
+              ];
         }),
     );
     return found.flat();
