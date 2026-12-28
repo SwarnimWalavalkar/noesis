@@ -197,18 +197,20 @@ export async function serveSurface(service: SurfaceService): Promise<void> {
       const limit = literal ? (platform.maxLiteralLength ?? platform.maxLength) : platform.maxLength;
       const parts = splitText(message.text, limit);
       if (parts.length === 0) throw surfaceError("The message has no text.", "permanent");
-      const conversation =
+      let conversation =
         message.conversation ??
         (await forOwner("Opening a conversation", async () => await platform.open(to, message.text)));
       const platformIds: string[] = [];
       for (const [index, part] of parts.entries()) {
         const under = index === parts.length - 1 ? buttons : undefined;
-        platformIds.push(
-          await forOwner(
-            "Posting a message",
-            async () => await platform.post(conversation, part, { buttons: under, literal }),
-          ),
+        const into = conversation;
+        const platformId = await forOwner(
+          "Posting a message",
+          async () => await platform.post(into, part, { buttons: under, literal }),
         );
+        platformIds.push(platformId);
+        // The first part may start a conversation, and then the rest and the report belong to it.
+        if (index === 0) conversation = platform.conversationOf?.(into, platformId) ?? into;
       }
       const last = platformIds.at(-1);
       if (requestId !== undefined && last !== undefined) {

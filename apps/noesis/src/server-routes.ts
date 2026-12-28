@@ -134,7 +134,7 @@ const surfaceSettlement = z.discriminatedUnion("status", [
   z.strictObject({
     status: z.literal("delivered"),
     conversation: surfaceText,
-    platformIds: z.array(surfaceText).min(1).max(100).readonly(),
+    platformIds: z.array(surfaceText).min(1).max(1000).readonly(),
   }),
   z.strictObject({ status: z.literal("failed"), error: z.string().min(1).max(2_000) }),
 ]);

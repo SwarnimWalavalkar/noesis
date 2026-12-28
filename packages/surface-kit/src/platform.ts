@@ -73,6 +73,12 @@ export interface SurfacePlatform {
    * where the platform has them, else the direct chat. `text` is the message, to name a thread from.
    */
   readonly open: (owner: string, text: string) => Promise<string>;
+  /**
+   * The conversation that a message is in once it is posted, for a platform where a posted message
+   * starts one, such as a thread under it. It gets where the message was posted and the id that
+   * `post` gave. Without it a message stays in the conversation it was posted to.
+   */
+  readonly conversationOf?: (conversation: string, platformId: string) => string;
   /** Takes the buttons of a posted message away and leaves the note in their place. The text stays as it was shown. */
   readonly clearButtons: (conversation: string, platformId: string, note: string) => Promise<void>;
   /** Shows for a few seconds that the agent is working. The kit repeats it. */
