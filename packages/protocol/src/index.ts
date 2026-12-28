@@ -13,5 +13,6 @@ export * from "./reminders.ts";
 export * from "./requests.ts";
 export * from "./sessions.ts";
 export * from "./sign-in.ts";
+export * from "./surfaces.ts";
 export * from "./triggers.ts";
 export * from "./wire.ts";

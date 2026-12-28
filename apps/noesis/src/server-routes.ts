@@ -121,6 +121,19 @@ const integrationChange = z.discriminatedUnion("type", [
   }),
   z.strictObject({ type: z.literal("remove"), directory: id }),
 ]);
+/** Text of a surface's own choosing that names a conversation, a message, or an account there. */
+const surfaceText = id.max(500);
+const surfaceInbound = z.strictObject({
+  conversation: surfaceText,
+  messageId: surfaceText,
+  sender: surfaceText,
+  text: z.string().min(1).max(100_000),
+  replyTo: surfaceText.exactOptional(),
+});
+const surfaceSettlement = z.discriminatedUnion("status", [
+  z.strictObject({ status: z.literal("delivered"), conversation: surfaceText, platformId: surfaceText }),
+  z.strictObject({ status: z.literal("failed"), error: z.string().min(1).max(2_000) }),
+]);
 const mcpMutation = z.discriminatedUnion("type", [
   z.strictObject({ type: z.enum(["add-local", "edit-local"]), ...mcpServer, command: texts }),
   z.strictObject({
@@ -285,5 +298,10 @@ export function createServerRoutes(port: NoesisClientPort) {
     mutateMcp: request(port.mutateMcp, z.tuple([id, mcpMutation])),
     listIntegrations: request(port.listIntegrations, oneId),
     changeIntegration: request(port.changeIntegration, z.tuple([id, integrationChange])),
+    listSurfaces: request(port.listSurfaces, none),
+    setSurfaceOwner: request(port.setSurfaceOwner, z.tuple([id.max(64), surfaceText.nullable()])),
+    receiveFromSurface: request(port.receiveFromSurface, z.tuple([id.max(64), surfaceInbound])),
+    followSurface: stream((send, surface) => port.followSurface(surface, send), z.tuple([id.max(64)])),
+    settleSurfaceMessage: request(port.settleSurfaceMessage, z.tuple([id, surfaceSettlement])),
   } satisfies Record<ClientPortRequest | ClientPortStream, ServerRoute>;
 }

@@ -1,5 +1,6 @@
 export { restoreWorkspaceBackup } from "./backup.ts";
 export { createWorkspaceStore, type WorkspaceStoreOptions } from "./store.ts";
+export { surfaceReplyId } from "./surfaces.ts";
 export { PER_TURN_REFLECTION_KEY, REFLECTION_TRIGGER, turnStartedBy } from "./types.ts";
 export type {
   ActionReviewRecord,
@@ -37,6 +38,8 @@ export type {
   SubAgentRecord,
   SubAgentTaskRecord,
   SubAgentTimelineRecord,
+  SurfaceItemRecord,
+  SurfaceMessageRecord,
   ToolCallRecord,
   ReceivedDeliveryRecord,
   TriggerHistoryRecord,

@@ -49,7 +49,8 @@ Noesis stores local state under `~/.noesis/` by default. Set model options and t
     "maxConcurrent": 10
   },
   "server": {},
-  "webhooks": {}
+  "webhooks": {},
+  "surfaces": {}
 }
 ```
 
@@ -59,7 +60,7 @@ Noesis stores local state under `~/.noesis/` by default. Set model options and t
 
 `reflection.mode` selects how Noesis learns from past turns. `scheduled`, the default, reads all turns since the last time once a day. See [Reflection](#reflection). `per-turn` is the older way: one small model call for each turn, when you send your next message or after the session has been idle for `idleMinutes`. The two never run together. The other settings here count only for `per-turn`: `provider` and `model` select a smaller model, and reasoning defaults to `low`. A scheduled pass uses the model in `agent`. Changes apply when Noesis next starts. Reflections that still waited when it starts in `scheduled` mode do not run. The next pass reads their turns instead, and leaves out the ones that `per-turn` already learned from.
 
-`review` configures the model that checks the agent's actions. See [Review the agent's actions](#review-the-agents-actions). `unattended.maxConcurrent` is how many [runs that nobody started by hand](#run-work-on-a-schedule) work at the same time. `server.listen` is the address on which the server answers [your other devices](#use-it-from-your-other-devices). `webhooks.listen` is the one on which it takes [webhooks](#run-work-when-a-webhook-arrives).
+`review` configures the model that checks the agent's actions. See [Review the agent's actions](#review-the-agents-actions). `unattended.maxConcurrent` is how many [runs that nobody started by hand](#run-work-on-a-schedule) work at the same time. `server.listen` is the address on which the server answers [your other devices](#use-it-from-your-other-devices). `webhooks.listen` is the one on which it takes [webhooks](#run-work-when-a-webhook-arrives). `surfaces.notify` names the [surface](#surfaces) that is asked about actions of work that nobody started by hand.
 
 Earlier versions also accepted `learning`, `autonomy`, and `experiments` sections. Noesis never applied them. Files that still contain them load normally, and the next configuration change removes them.
 
@@ -550,7 +551,7 @@ Connected MCP tools join the same catalog as built-in tools. The model can call 
 
 ## Integrations
 
-An integration groups what Noesis needs to use a service: skills that say how, MCP servers that connect it, and Programs for work without a model. They are installed, turned off, and removed together. It adds nothing of its own. Each part works like any other skill, [MCP server](#connect-mcp-servers), or [Program](codemode.md), and you can have all of them without an integration.
+An integration groups what Noesis needs to use a service: skills that say how, MCP servers that connect it, Programs for work without a model, and a [surface](#surfaces) that reaches you there. They are installed, turned off, and removed together. It adds nothing of its own. Each part works like any other skill, [MCP server](#connect-mcp-servers), or [Program](codemode.md), and you can have all of them without an integration.
 
 Ask for one, as in "set up Notion", or install it yourself:
 
@@ -587,6 +588,7 @@ integration.json             its name, what it is for, and its settings
 skills/NAME/SKILL.md         its skills (optional)
 mcp.json                     its MCP servers, in the format above (optional)
 programs/NAME/program.json   its Programs (optional)
+surface.json                 its surface, only in a global one (optional)
 ```
 
 ```json
@@ -624,6 +626,65 @@ A text in the integration's `mcp.json` can take the value of a setting with `${s
 ### Turn off a single skill
 
 `noesis skills disable NAME` turns off one skill, whether or not an integration brought it, and `noesis skills enable NAME` turns it on again. `skills` in `config.json` keeps this by the path of the skill's folder. A change you make to `skills` or `integrations` by hand counts from the next turn on, without a restart.
+
+## Surfaces
+
+A surface lets Noesis reach you outside the terminal, for example in a chat, and takes what you write there. It is a program that an integration brings. The server starts it when the integration is installed or turned on, starts it again when it ends, and stops it when the integration is turned off or removed. Installing the integration is your consent to run that program, so install only what you trust. A surface runs only while the server does, and only a global integration can bring one.
+
+```sh
+noesis surfaces
+```
+
+This lists each surface with whether its program runs, whether it is connected, who its owner is, and what is wrong if something is. A surface that needs a secret, such as the token of a bot, says which one is missing. Set it with `noesis secrets set NAME`, and the surface starts by itself. What its program prints is in `~/.noesis/logs/surface-NAME.log`.
+
+### Say which account is you
+
+A surface takes messages from one account only, its owner, and sends only to that account. Nobody is the owner until you say so. Write to the surface first. It answers with your ID there. Then run this on the computer that runs Noesis:
+
+```sh
+noesis surfaces owner NAME ID
+```
+
+`noesis surfaces owner NAME --clear` takes it back. A message from any other account is refused and nothing of it is stored. Only this command sets the owner. Noesis cannot change it itself, and asks you first before it runs the command for you. When you change the owner, messages that still waited for the old one are not sent.
+
+### What happens to a message
+
+What you write on a surface starts a turn, as if you had typed it in the terminal. The final answer of that turn is shown on the surface, and nothing in between. A conversation there, such as a thread, belongs to one session. Where a surface has no threads, a reply to a certain message goes to the session that sent that message, and anything else goes to the session that spoke there last. You can open each of these sessions in the terminal with `noesis --resume`.
+
+Noesis can also write to you first, for example when a [trigger](#run-work-on-a-schedule) found something that cannot wait. It chooses the surface from what you told it and from what each surface says it suits. Tell it in plain words what you want where, as in "only use the chat for things that cannot wait". A message that cannot go out because the surface is not connected waits and goes out when it is. A message may arrive twice after a failure, and none is lost.
+
+### Approve actions from a surface
+
+When a turn that you started on a surface wants to do something that [needs your approval](#review-the-agents-actions), the surface shows what will run, exactly and in full, with a choice to approve or deny it. An action that is too long to show in full has no choice there, and you decide it in the terminal.
+
+For work that nobody started by hand, nothing is sent anywhere until you name a surface in `config.json`:
+
+```json
+{
+  "surfaces": { "notify": "telegram" }
+}
+```
+
+Only you set this, in the file. It counts from the next action on, without a restart. Without it the notice stays in the terminal, as before.
+
+A surface never asks you for a secret, a sign-in, or a form. Those need a terminal.
+
+### Make one
+
+A surface is one more file at the top of an [integration](#make-one):
+
+```json
+{
+  "description": "Direct messages with the user in our chat. Good for short notes and for approvals.",
+  "command": "node",
+  "args": ["surface.mjs"],
+  "secrets": { "CHAT_BOT_TOKEN": "chat-bot-token" }
+}
+```
+
+`description` tells the agent what this place suits. `command` and `args` start the program, in the folder of the integration. `secrets` gives the program [named secrets](#where-credentials-are-kept) as environment variables, and it does not start while one is missing. The program also gets `NOESIS_SOCKET` with the path of the server's socket, `NOESIS_SURFACE` with its name, and `NOESIS_SURFACE_SETTINGS` with the settings of its integration as JSON. It is started again when its files, its settings, its secrets, or its owner change.
+
+The program is an ordinary client of the server. It hands in what its owner wrote, follows the queue of messages for it, and reports each one as shown or as refused. A program that cannot work as it is installed, for example because it was built for another version of Noesis, ends with the exit code 78. It is then left alone until something about it changes, and `noesis surfaces` says so.
 
 ## Built-in skills
 

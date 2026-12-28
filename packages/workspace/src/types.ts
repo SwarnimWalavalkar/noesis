@@ -270,6 +270,34 @@ export interface UserIntentRecord {
   readonly attemptCount: number;
 }
 
+/** One message for the owner of a surface. See the migration for what each status means. */
+export interface SurfaceMessageRecord {
+  readonly messageId: string;
+  readonly surface: string;
+  readonly sessionId: string;
+  readonly turnId?: string;
+  readonly conversation?: string;
+  readonly text: string;
+  readonly requestId?: string;
+  readonly status: "pending" | "delivered" | "failed";
+  readonly platformId?: string;
+  readonly error?: string;
+  readonly createdAt: string;
+  readonly settledAt?: string;
+}
+
+/** The surface and the conversation that an inbox item came from. */
+export interface SurfaceItemRecord {
+  readonly intentId: string;
+  readonly sessionId: string;
+  readonly surface: string;
+  readonly conversation: string;
+  /** False once it was handed to a turn or taken back. */
+  readonly waits: boolean;
+  /** The turn that it started, once it did. */
+  readonly turnId?: string;
+}
+
 export interface ToolCallRecord {
   readonly toolCallId: string;
   readonly sessionId: string;
@@ -690,6 +718,8 @@ export interface OperationalRepositories {
       readonly text: string;
       readonly attachments?: readonly ComposerAttachment[];
       readonly queuedBehindTurnId?: string;
+      /** Where the owner of a surface wrote it. The answer of its turn goes there. */
+      readonly surface?: { readonly name: string; readonly conversation: string };
       readonly createdAt: string;
     }) => Promise<UserIntentRecord>;
     /**
@@ -1165,6 +1195,63 @@ export interface OperationalRepositories {
       readonly value: JsonValue;
       readonly receivedAt: string;
     }) => Promise<"accepted" | "repeated" | "over" | "full" | "unknown">;
+  };
+  /** The owners of the surfaces and the one queue of messages for them. */
+  readonly surfaces: {
+    readonly owner: (surface: string) => Promise<string | undefined>;
+    /**
+     * Says which account is the user, or with null that none is. Every message that still waits there
+     * fails, because it was for the owner before. False when nothing changed.
+     */
+    readonly setOwner: (change: {
+      readonly surface: string;
+      readonly owner: string | null;
+      readonly at: string;
+    }) => Promise<boolean>;
+    /**
+     * Queues a message. One with the id or the request of an earlier one is not queued again, and
+     * `created` is false then. Without a conversation it goes where its session was last shown there.
+     */
+    readonly enqueue: (message: {
+      readonly messageId: string;
+      readonly surface: string;
+      readonly sessionId: string;
+      readonly turnId?: string;
+      readonly conversation?: string;
+      readonly text: string;
+      readonly requestId?: string;
+      readonly createdAt: string;
+    }) => Promise<{ readonly message: SurfaceMessageRecord; readonly created: boolean }>;
+    readonly get: (messageId: string) => Promise<SurfaceMessageRecord | undefined>;
+    /** Those that wait, oldest first. */
+    readonly waiting: (surface: string) => Promise<readonly SurfaceMessageRecord[]>;
+    /** Records what became of a message that waits. Any other message stays as it is. */
+    readonly settle: (settlement: {
+      readonly messageId: string;
+      readonly result:
+        | { readonly status: "delivered"; readonly conversation: string; readonly platformId: string }
+        | { readonly status: "failed"; readonly error: string };
+      readonly at: string;
+    }) => Promise<SurfaceMessageRecord | undefined>;
+    /** Fails the messages that wait and ask about this request, or about any request without one. */
+    readonly closeRequests: (request: {
+      readonly requestId?: string;
+      readonly error: string;
+      readonly at: string;
+    }) => Promise<void>;
+    /**
+     * The session that a message from a surface is for: the one that sent the message it answers, else
+     * the one that last sent or received something in its conversation. A deleted session is none.
+     */
+    readonly sessionFor: (place: {
+      readonly surface: string;
+      readonly conversation: string;
+      readonly replyTo?: string;
+    }) => Promise<string | undefined>;
+    /** Where an inbox item came from, when it came from a surface. */
+    readonly item: (intentId: string) => Promise<SurfaceItemRecord | undefined>;
+    /** The items from surfaces whose turn has ended and whose answer was not queued. */
+    readonly unanswered: () => Promise<readonly SurfaceItemRecord[]>;
   };
   readonly outcomes: {
     readonly get: (outcomeId: string) => Promise<OutcomeRecord | undefined>;

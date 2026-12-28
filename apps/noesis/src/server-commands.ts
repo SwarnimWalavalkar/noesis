@@ -2,7 +2,7 @@ import { open, stat } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import type { NoesisConnection } from "@noesis/client";
 import { createConditionalObject } from "@noesis/domain";
-import type { ServerListeners, ServerState, ServerStatus } from "@noesis/protocol";
+import type { ServerListeners, ServerState, ServerStatus, SurfaceSummary } from "@noesis/protocol";
 import { durationInWords, localTime } from "@noesis/tui";
 import type { CliInput } from "./cli-args.ts";
 import {
@@ -348,6 +348,26 @@ export interface ServerCommandTools {
 }
 
 /** Runs `noesis server start`, `stop`, `restart`, `status`, `logs`, `install`, `uninstall`, and `invite`. */
+/** One surface as `noesis surfaces` prints it. */
+export function describeSurface(surface: SurfaceSummary): readonly string[] {
+  const state =
+    surface.state === "running"
+      ? surface.connected
+        ? "running and connected"
+        : "running, not connected yet"
+      : surface.state === "waiting"
+        ? "waiting to start"
+        : "stopped";
+  return [
+    `${surface.name}  ${state}`,
+    `  ${surface.description}`,
+    surface.owner === null
+      ? `  No owner. Write to it to learn your ID, then run \`noesis surfaces owner ${surface.name} ID\`.`
+      : `  Owner: ${surface.owner}`,
+    ...(surface.problem === null ? [] : [`  ${surface.problem}`]),
+  ];
+}
+
 export async function runServerCommand(input: CliInput, tools: ServerCommandTools): Promise<void> {
   const { home, subcommand, json } = input;
   if (subcommand === "status") {

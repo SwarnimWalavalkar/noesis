@@ -45,6 +45,7 @@ import {
 import { z } from "zod";
 import { createWorkspaceAuthorityBoundary } from "./authority-state.ts";
 import { createDetachedRunStore } from "./detached-runs.ts";
+import { createSurfaceStore } from "./surfaces.ts";
 import { closeRun, createRunJournalStore } from "./run-journals.ts";
 import { createReflectionStateStore, createTurnReadStore } from "./reflection-state.ts";
 import { createTriggerStateStore } from "./trigger-state.ts";
@@ -1995,6 +1996,8 @@ function createOperationalRepositories(
       recordActivity(systemActor, "session.purged", "session", sessionId);
       return "purged";
     }
+    // Nothing is shown anywhere for a session that is gone, and no answer finds it any more.
+    db.prepare("DELETE FROM surface_messages WHERE session_id = ?").run(sessionId);
     db.prepare("UPDATE sessions SET metadata_json = ?, updated_at = ? WHERE session_id = ?").run(
       JSON.stringify({ ...session.metadata, deletedAt }),
       deletedAt,
@@ -2210,8 +2213,8 @@ function createOperationalRepositories(
       db.prepare(`INSERT INTO user_intents(
           intent_id, session_id, source, text, attachments_json, content_digest, delivery_mode, status, queue_sequence,
           queued_behind_turn_id, target_turn_id, created_at, updated_at,
-          promoted_at, delivered_at, unresolved_at, withdrawn_at, attempt_count
-        ) VALUES (?, ?, ?, ?, ?, ?, 'turn', 'pending', ?, ?, NULL, ?, ?, NULL, NULL, NULL, NULL, 0)`).run(
+          promoted_at, delivered_at, unresolved_at, withdrawn_at, attempt_count, surface, surface_conversation
+        ) VALUES (?, ?, ?, ?, ?, ?, 'turn', 'pending', ?, ?, NULL, ?, ?, NULL, NULL, NULL, NULL, 0, ?, ?)`).run(
         intentId,
         sessionId,
         request.source ?? "client",
@@ -2222,6 +2225,8 @@ function createOperationalRepositories(
         request.queuedBehindTurnId ?? null,
         createdAt,
         createdAt,
+        request.surface?.name ?? null,
+        request.surface?.conversation ?? null,
       );
       // SAFETY: The surrounding typed boundary establishes this representation before it is consumed.
       recordActivity(systemActor, "user_intent.enqueued", "user_intent", intentId, [
@@ -4113,6 +4118,7 @@ function createOperationalRepositories(
     }),
     runJournals: createRunJournalStore(database),
     detachedRuns: createDetachedRunStore(database),
+    surfaces: createSurfaceStore(database),
     sessions: Object.freeze({
       get: async (sessionId: string) =>
         decodeOptional(

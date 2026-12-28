@@ -8,10 +8,13 @@ import {
   controlledToolCallResponse,
   createControlledPiModels,
 } from "../../../../packages/runtime-pi/test/support/controlled-pi-models.ts";
-import { createApplicationHost } from "../../src/host.ts";
+import { type ApplicationHostOptions, createApplicationHost } from "../../src/host.ts";
 
-/** A home whose model runs the given code once for each message, and otherwise says what it saw. */
-export async function controlledHome(cleanups: (() => Promise<void>)[]) {
+/**
+ * A home whose model runs the given code once for each message, and otherwise says what it saw.
+ * `review` answers the action reviewer, which lets every action through without it.
+ */
+export async function controlledHome(cleanups: (() => Promise<void>)[], review?: (action: string) => string) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "noesis-durable-")));
   cleanups.push(async () => await rm(root, { recursive: true, force: true }));
   const directory = join(root, "home");
@@ -26,8 +29,11 @@ export async function controlledHome(cleanups: (() => Promise<void>)[]) {
   const results: string[] = [];
   /** What the model was asked. A turn that runs code asks it twice. */
   const seen: string[] = [];
+  /** The system prompt of each of those requests. */
+  const systemPrompts: string[] = [];
   const { models } = createControlledPiModels({
     route,
+    ...(review && { review: ({ lastUserText }) => review(lastUserText) }),
     respond: ({ context, lastUserText, systemPrompt }) => {
       if (systemPrompt.includes("role:")) return '{"title":"A session"}';
       const last = context.messages.at(-1);
@@ -37,17 +43,21 @@ export async function controlledHome(cleanups: (() => Promise<void>)[]) {
         return "Done.";
       }
       seen.push(lastUserText);
+      systemPrompts.push(systemPrompt);
       const source = code.get(lastUserText.split("\n")[0] ?? "");
       return source === undefined
         ? "I looked at it."
         : controlledToolCallResponse("execute", { source }, `call-${String(seen.length)}`);
     },
   });
-  const start = async (now = () => new Date()) => {
+  const start = async (
+    now = () => new Date(),
+    hostOptions: Pick<ApplicationHostOptions, "server" | "surfaces"> = {},
+  ) => {
     const config = await resolveNoesisConfig({ home: directory, env: {}, cli: route });
     const host = await createApplicationHost(
       { ...config, reflection: { ...config.reflection, mode: "scheduled" } },
-      { services: { ...services, models }, triggers: { checkMs: 5, now } },
+      { ...hostOptions, services: { ...services, models }, triggers: { checkMs: 5, now } },
     );
     cleanups.push(host.shutdown);
     const ask = async (sessionId: string, text: string, source: string): Promise<string> => {
@@ -62,6 +72,6 @@ export async function controlledHome(cleanups: (() => Promise<void>)[]) {
     };
     return { host, ask };
   };
-  return { directory, root, seen, start };
+  return { directory, root, seen, systemPrompts, code, start };
 }
 export type ControlledHost = Awaited<ReturnType<Awaited<ReturnType<typeof controlledHome>>["start"]>>["host"];

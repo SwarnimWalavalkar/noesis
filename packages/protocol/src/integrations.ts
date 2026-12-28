@@ -45,7 +45,7 @@ export interface IntegrationServer {
   readonly lastError: string | null;
 }
 
-/** A folder that groups skills, MCP servers, and Programs. */
+/** A folder that groups skills, MCP servers, Programs, and a surface. */
 export interface IntegrationSummary {
   readonly name: string;
   readonly description: string;
@@ -56,6 +56,8 @@ export interface IntegrationSummary {
   readonly skills: readonly string[];
   readonly programs: readonly string[];
   readonly servers: readonly IntegrationServer[];
+  /** The program that the server runs for it to reach the user somewhere else, if it brings one. */
+  readonly surface?: { readonly runs: string; readonly description: string };
   readonly settings: readonly IntegrationSetting[];
   readonly problem: string | null;
 }

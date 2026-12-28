@@ -32,10 +32,11 @@
       "@noesis/protocol": ["packages/protocol/src/index.ts"],
       "@noesis/runtime": ["packages/runtime/src/index.ts"],
       "@noesis/runtime-pi": ["packages/runtime-pi/src/index.ts"],
+      "@noesis/surface-kit": ["packages/surface-kit/src/index.ts"],
       "@noesis/tui": ["packages/tui/src/index.ts"],
       "@noesis/tools": ["packages/tools/src/index.ts"],
       "@noesis/workspace": ["packages/workspace/src/index.ts"]
     }
   },
-  "include": ["apps/**/*.ts", "packages/**/*.ts", "vitest*.config.ts"]
+  "include": ["apps/**/*.ts", "packages/**/*.ts", "surfaces/**/*.ts", "vitest*.config.ts"]
 }

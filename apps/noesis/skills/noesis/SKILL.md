@@ -1,6 +1,6 @@
 ---
 name: noesis
-description: Inspect and change Noesis itself. Use for its configuration (models, reasoning, subagent routes, context budget, compaction), the current session (model, reasoning, title, context use, compaction history), provider sign-in, MCP servers, integrations such as GitHub, Slack, Notion, or Readwise, triggers (anything to do on a schedule, every day, once at a later time such as a reminder, going on with this conversation after a time or when an event arrives, while the user is away, or when a webhook from GitHub, Slack, or another service arrives), looking back over what happened since the last run or since a time, such as for a journal or a weekly review, reflection passes over past turns, and deliberate refinement of lasting Capabilities, learned behavior, feedback, scope, activation, or restoration.
+description: Inspect and change Noesis itself. Use for its configuration (models, reasoning, subagent routes, context budget, compaction), the current session (model, reasoning, title, context use, compaction history), provider sign-in, MCP servers, integrations such as GitHub, Slack, Notion, or Readwise, surfaces (reaching the user outside the terminal, such as in a chat, with `surfaces.send`), triggers (anything to do on a schedule, every day, once at a later time such as a reminder, going on with this conversation after a time or when an event arrives, while the user is away, or when a webhook from GitHub, Slack, or another service arrives), looking back over what happened since the last run or since a time, such as for a journal or a weekly review, reflection passes over past turns, and deliberate refinement of lasting Capabilities, learned behavior, feedback, scope, activation, or restoration.
 ---
 
 # Working on Noesis itself
@@ -371,9 +371,9 @@ Your last message is the report. The user gets a notice of it, and `/learning` s
 
 ## Set up an integration
 
-An integration is a folder that groups what a service needs: skills, MCP servers, and Programs. They are installed, turned off, and removed together, and each works like any other skill, server, or Program. When the user wants Noesis to work with a service, look at `integrations.list` first. `available` there lists the ones that come with Noesis.
+An integration is a folder that groups what a service needs: skills, MCP servers, Programs, and a surface. They are installed, turned off, and removed together, and each works like any other skill, server, or Program. When the user wants Noesis to work with a service, look at `integrations.list` first. `available` there lists the ones that come with Noesis.
 
-1. `tools.integrations.install({ source })` with such a name, a folder, a Git URL, or `npm:PACKAGE`. It connects the servers at once and says what came along. Look at the servers of a source that did not come with Noesis before you install it, because their commands run on this computer.
+1. `tools.integrations.install({ source })` with such a name, a folder, a Git URL, or `npm:PACKAGE`. It connects the servers at once and says what came along. When it brings a surface, the server starts that program too and keeps it running. Look at the servers and the surface of a source that did not come with Noesis before you install it, because their commands run on this computer.
 2. Read `skills/NAME/SKILL.md` in the `directory` it gives. It says how to sign in, which usually is `mcp.authenticate({ scope: "global", name })`. `skills.load` knows it from the next turn on.
 3. When it has `settings`, ask only for what matters now, and set it with `tools.integrations.configure({ name, settings: { KEY: value } })`. `null` goes back to the default. The values come with the integration's skills, and you follow them.
 4. Use a read of the service to check that it works, and tell the user what it can do now.
@@ -390,9 +390,22 @@ integration.json               {"name", "description", "settings"?: {"KEY": {"ty
 skills/NAME/SKILL.md           how to sign in, how to use the service well, and example triggers
 mcp.json                       {"servers": {"NAME": {...}}}, each as in mcp.configure
 programs/NAME/program.json     a Program, with index.mjs in script mode
+surface.json                   {"description", "command", "args"?, "secrets"?: {"ENV_NAME": "secret-name"}}, only in a global one
 ```
 
 The folder has the name that `integration.json` says. A setting has the type `string`, `number`, `boolean`, or `string[]`. A Program reads them with `tools.integrations.settings({ name })` and names `integrations.settings` in its `requiredTools`. A text in `mcp.json` takes the value of a setting with `${settings.KEY}`. While that setting has no value, `problem` names it and no server of the integration is connected. Never put a secret into a setting or into `mcp.json`, which names environment references. A local server without `cwd` runs in the folder. A Git repository with these files at its top can be installed by its URL. A server of the same name that the user configured is used instead of one here. `mcp.set_enabled` and `mcp.remove` do not work on a server of an integration.
+
+## Reach the user outside the terminal
+
+A surface is a program that an installed global integration brings with a `surface.json` at its top. The server runs it, and it reaches the user somewhere else, such as in a chat. `tools.surfaces.list({})` gives each one with a description of what it suits, whether its program runs and is connected, and whether it has an owner.
+
+- `tools.surfaces.send({ surface, text })` sends the user a message there by your own choice. Use it when a turn that nobody watches found something they should know now, or when they asked to be told somewhere. It returns `delivered`, or `queued` when the surface is not connected, and then the message goes out by itself. Do not send it again.
+- You choose the surface. Read its description and the skill of its integration, which says how to write for it, and follow what the user said about where they want what. A destination is always named. Never guess one from where a message last came from.
+- The final answer of a turn that a message from a surface started is shown there by itself. Do not also send it. Nothing in between is shown, so put what matters into that answer.
+- An action that waits for approval goes to the surface the message came from. For work that nobody started by hand it goes to the surface that `surfaces.notify` in `config.json` names, and only the user sets that.
+- The owner is the one account on a surface that is the user. Only the user sets it, in a terminal, with `noesis surfaces owner NAME ID`. You cannot set it, and nothing can be sent to a surface without one. Tell the user that command when they ask why nothing arrives. The surface answers a message with the sender's ID until then.
+- Never ask for a secret, a sign-in, or a form on a surface. `secrets.request` needs a terminal, and says what to tell the user when there is none.
+- A surface that is `stopped` has a `problem` that says why, most often a secret that is not set. The user sets it with `noesis secrets set NAME`. Its output is in `<home>/logs/surface-NAME.log`.
 
 ## Manage MCP servers
 

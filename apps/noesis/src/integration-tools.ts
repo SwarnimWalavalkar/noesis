@@ -28,6 +28,7 @@ const ContentsSchema = z.strictObject({
   skills: z.array(z.string()),
   programs: z.array(z.string()),
   servers: z.array(z.strictObject({ name: z.string(), runs: z.string(), replaced: z.boolean() })),
+  surface: z.strictObject({ runs: z.string(), description: z.string() }).nullable(),
   settings: z.array(SettingSchema),
   problem: z.string().nullable(),
 });
@@ -76,7 +77,7 @@ export function createIntegrationTools(
       name: "integrations.list",
       label: "List integrations",
       description:
-        "List the installed integrations, global and of this project, with whether each is on, its skills, Programs, MCP servers, settings, and any problem. available are those that come with Noesis and can be installed by name. A server marked replaced is not used, because the user configured one of the same name. The integrations of a project that is not trusted are listed but not used.",
+        "List the installed integrations, global and of this project, with whether each is on, its skills, Programs, MCP servers, surface, settings, and any problem. surface is the program that the server runs for a global integration to reach the user somewhere else, such as a chat; surfaces.list says whether it runs. available are those that come with Noesis and can be installed by name. A server marked replaced is not used, because the user configured one of the same name. The integrations of a project that is not trusted are listed but not used.",
       inputSchema: z.strictObject({}),
       outputSchema: z.strictObject({
         installed: z.array(ContentsSchema),
@@ -92,7 +93,7 @@ export function createIntegrationTools(
       name: "integrations.install",
       label: "Install integration",
       description:
-        "Install a global integration from the name of one that comes with Noesis (see integrations.list), a folder, a Git URL, or npm:<package>. It has integration.json at its top and may bring skills, MCP servers, and Programs. This copies it into the home and connects its servers at once, which runs the commands they name. Gives what came along. update: true puts it in the place of the installed one of the same name and keeps its settings and sign-ins. Use mcp.status with scope global to see whether a server is ready, and mcp.authenticate to sign in. skills.load knows its skills from the next turn on; read skills/<name>/SKILL.md in its directory to use one in this turn.",
+        "Install a global integration from the name of one that comes with Noesis (see integrations.list), a folder, a Git URL, or npm:<package>. It has integration.json at its top and may bring skills, MCP servers, Programs, and a surface. This copies it into the home and connects its servers at once, which runs the commands they name. When it brings a surface, the server also starts that program and keeps it running. Gives what came along. update: true puts it in the place of the installed one of the same name and keeps its settings and sign-ins. Use mcp.status with scope global to see whether a server is ready, and mcp.authenticate to sign in. skills.load knows its skills from the next turn on; read skills/<name>/SKILL.md in its directory to use one in this turn.",
       inputSchema: z.strictObject({
         source: z.string().trim().min(1).max(2000),
         update: z.boolean().optional(),
@@ -196,6 +197,7 @@ export function createIntegrationsView(input: {
           }),
           settings: integration.settings,
           problem: integration.problem,
+          ...(integration.surface && { surface: integration.surface }),
         };
       }),
       available,

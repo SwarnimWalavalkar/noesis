@@ -11,26 +11,34 @@ import {
   readMcpConfig,
   type ScopedMcpServer,
 } from "@noesis/mcp";
-import type { IntegrationSetting, IntegrationSettingType, IntegrationSettingValue } from "@noesis/protocol";
+import {
+  type IntegrationSetting,
+  type IntegrationSettingType,
+  type IntegrationSettingValue,
+  SURFACE_ENVIRONMENT,
+} from "@noesis/protocol";
 import { type PiExtraSkills, withPackageSource } from "@noesis/runtime-pi";
 import { z } from "zod";
 import { createLiveConfig } from "./live-config.ts";
 import { forgetServerCredentials } from "./mcp-integration.ts";
+import { SecretNameSchema } from "./secrets.ts";
 
 /*
- * An integration is a folder that groups skills, MCP servers, and Programs, so that they are installed,
- * turned off, and removed together. Each part keeps its own format, its own loader, and its own rules:
+ * An integration is a folder that groups skills, MCP servers, Programs, and a surface, so that they are
+ * installed, turned off, and removed together. Each part keeps its own format, its own loader, and its own rules:
  *
  *   integration.json   its name, what it is for, and the settings it offers
  *   skills/            its skills
  *   mcp.json           its MCP servers
  *   programs/          its Programs
+ *   surface.json       its surface: a program that the server runs to reach the user somewhere else
  *
  * What the user chose, which is whether it is on and the values of its settings, is in config.json.
  */
 
 const MANIFEST_FILE = "integration.json";
 const SERVERS_FILE = "mcp.json";
+const SURFACE_FILE = "surface.json";
 /** A text in `mcp.json` may take the value of a setting with this. */
 const SETTING_REFERENCE = /\$\{settings\.([A-Za-z][A-Za-z0-9_]*)\}/gu;
 /** The folders of global integrations are here in the home, and those of a project in its `.noesis`. */
@@ -55,6 +63,23 @@ const ManifestSchema = z.strictObject({
   description: z.string().trim().min(1),
   settings: z.record(z.string().regex(/^[A-Za-z][A-Za-z0-9_]{0,63}$/u), SettingSchema).default({}),
 });
+const SurfaceSchema = z.strictObject({
+  /** One line for the agent about what this place suits. */
+  description: z.string().trim().min(1).max(1_000),
+  command: z.string().trim().min(1),
+  args: z.array(z.string()).default([]),
+  /** Environment variables of the program, each with the name of the secret of the home that it gets. */
+  secrets: z
+    .record(
+      z
+        .string()
+        .regex(/^[A-Za-z_][A-Za-z0-9_]*$/u, "must be the name of an environment variable")
+        .refine((name) => !Object.values<string>(SURFACE_ENVIRONMENT).includes(name), "is set by Noesis"),
+      SecretNameSchema,
+    )
+    .default({}),
+});
+export type SurfaceDefinition = z.output<typeof SurfaceSchema>;
 const ServerNamesSchema = z.object({ servers: z.record(z.string(), z.unknown()) });
 type Manifest = z.output<typeof ManifestSchema>;
 
@@ -76,25 +101,42 @@ export interface IntegrationContents extends Integration {
   readonly programs: readonly string[];
   /** `replaced` when the user configured a server of the same name, which is used instead. */
   readonly servers: readonly { readonly name: string; readonly runs: string; readonly replaced: boolean }[];
+  /** The program that the server runs for it while it is on. Only a global one brings one. */
+  readonly surface: { readonly runs: string; readonly description: string } | null;
+}
+/** The surface of a global integration that is on. */
+export interface IntegrationSurface extends SurfaceDefinition {
+  readonly name: string;
+  readonly directory: string;
+  readonly settings: Readonly<Record<string, IntegrationSettingValue | null>>;
 }
 export interface IntegrationOffer {
   readonly name: string;
   readonly description: string;
 }
 
-async function readManifest(directory: string): Promise<Manifest> {
-  const path = join(directory, MANIFEST_FILE);
+async function readJsonFile<Schema extends z.ZodType>(
+  path: string,
+  schema: Schema,
+): Promise<z.output<Schema>> {
   let value: unknown;
   try {
     value = JSON.parse(await readFile(path, "utf8"));
   } catch (error) {
     throw new Error(`${path} cannot be read: ${errorMessage(error)}`, { cause: error });
   }
-  const parsed = ManifestSchema.safeParse(value);
+  const parsed = schema.safeParse(value);
   if (parsed.success) return parsed.data;
   const [issue] = parsed.error.issues;
   throw new Error(`${path}: ${issue ? `${issue.path.join(".")} ${issue.message}`.trim() : "is not valid"}`);
 }
+const readManifest = async (directory: string): Promise<Manifest> =>
+  await readJsonFile(join(directory, MANIFEST_FILE), ManifestSchema);
+/** The surface of a folder, if it has one. Throws for a file with a mistake. */
+const readSurface = async (directory: string): Promise<SurfaceDefinition | undefined> =>
+  existsSync(join(directory, SURFACE_FILE))
+    ? await readJsonFile(join(directory, SURFACE_FILE), SurfaceSchema)
+    : undefined;
 
 const errorMessage = (cause: unknown): string => (cause instanceof Error ? cause.message : String(cause));
 
@@ -294,8 +336,17 @@ export function createIntegrations(input: {
   ): Promise<IntegrationContents> => {
     const { directory } = integration;
     const sourcePath = join(directory, SERVERS_FILE);
+    // One in a project folder never starts a program, so its file is not even read.
+    const surface =
+      integration.scope === "global" && integration.isReadable
+        ? await readSurface(directory).catch(errorMessage)
+        : undefined;
     return {
       ...integration,
+      surface:
+        typeof surface === "object"
+          ? { runs: [surface.command, ...surface.args].join(" "), description: surface.description }
+          : null,
       skills: await subdirectories(join(directory, "skills")),
       programs: await subdirectories(join(directory, "programs")),
       servers: merged.servers
@@ -305,8 +356,32 @@ export function createIntegrations(input: {
           runs: config.type === "remote" ? config.url : [config.command, ...(config.args ?? [])].join(" "),
           replaced: Object.hasOwn(replacements, name),
         })),
-      problem: integration.problem ?? merged.problems.get(directory) ?? null,
+      problem:
+        integration.problem ??
+        merged.problems.get(directory) ??
+        (typeof surface === "string" ? surface : null),
     };
+  };
+  /** The surfaces that should run: those of the global integrations that are on and can be read. */
+  const surfaces = async (): Promise<readonly IntegrationSurface[]> => {
+    const found = await Promise.all(
+      (await readAll())
+        .filter(({ scope, enabled, isReadable }) => scope === "global" && enabled && isReadable)
+        .map(async ({ name, directory, settings }): Promise<readonly IntegrationSurface[]> => {
+          const surface = await readSurface(directory).catch(() => undefined);
+          return surface
+            ? [
+                {
+                  ...surface,
+                  name,
+                  directory,
+                  settings: Object.fromEntries(settings.map(({ key, value }) => [key, value])),
+                },
+              ]
+            : [];
+        }),
+    );
+    return found.flat();
   };
   const contents = async (): Promise<readonly IntegrationContents[]> => {
     const all = await readAll();
@@ -367,6 +442,7 @@ export function createIntegrations(input: {
     active,
     servers,
     contents,
+    surfaces,
     available,
     find,
     /** The skills of those that are on, each with the user's settings, for the model that reads them. */

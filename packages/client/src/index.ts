@@ -24,6 +24,7 @@ import {
   type ServerStopping,
   type SessionFrame,
   type SubAgentFrame,
+  type SurfaceFrame,
   type UnattendedState,
   type WireReply,
 } from "@noesis/protocol";
@@ -557,6 +558,12 @@ export async function connectToServer(address: ServerAddress): Promise<NoesisCon
     mutateMcp: request("mutateMcp"),
     listIntegrations: request("listIntegrations"),
     changeIntegration: request("changeIntegration"),
+    listSurfaces: request("listSurfaces"),
+    setSurfaceOwner: request("setSurfaceOwner"),
+    receiveFromSurface: request("receiveFromSurface"),
+    // Each new connection gets the owner and the messages that wait again, so nothing is resumed.
+    followSurface: (surface, listener) => followWhole<SurfaceFrame>("followSurface", [surface], listener),
+    settleSurfaceMessage: request("settleSurfaceMessage"),
   };
   return Object.freeze({
     port: Object.freeze(port),

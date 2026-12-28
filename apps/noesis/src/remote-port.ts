@@ -5,7 +5,8 @@ import type { ClientRequest, NoesisClientPort } from "@noesis/protocol";
 /**
  * The port as clients on other devices get it. The token already lets them run anything a turn can
  * run. What is refused only makes sense on the machine that runs the server: choosing programs and
- * files from its disk without a turn that shows it, and sign-ins whose browser has to be there.
+ * files from its disk without a turn that shows it, sign-ins whose browser has to be there, and saying
+ * whose messages on a surface are the user's.
  */
 export function remotePort(port: NoesisClientPort): NoesisClientPort {
   /** A page to open ends in a browser on the server's computer, so no client elsewhere can take it. */
@@ -37,6 +38,9 @@ export function remotePort(port: NoesisClientPort): NoesisClientPort {
         : await port.answerRequest(requestId, answer, clientId),
     trustProject: async () => {
       throw new Error("A directory can be trusted only on the computer that runs Noesis.");
+    },
+    setSurfaceOwner: async () => {
+      throw new Error("The owner of a surface can be set only on the computer that runs Noesis.");
     },
     interact: async (trailId, command, options) => {
       if ("attachments" in command && command.attachments?.some((attachment) => "sourcePath" in attachment))

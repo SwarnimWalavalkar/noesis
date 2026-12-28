@@ -52,6 +52,12 @@ export type ServerConfig = Readonly<z.infer<typeof ServerConfigSchema>>;
 /** `listen` is the `HOST:PORT` on which every server of this home takes webhooks, and nothing else. */
 export const WebhooksConfigSchema = z.strictObject({ listen: z.string().min(1).optional() });
 export type WebhooksConfig = Readonly<z.infer<typeof WebhooksConfigSchema>>;
+/**
+ * `notify` names the surface that gets the actions of unattended work that wait for approval. Without
+ * it nothing is forwarded, also with one surface installed.
+ */
+export const SurfacesConfigSchema = z.strictObject({ notify: z.string().min(1).optional() });
+export type SurfacesConfig = Readonly<z.infer<typeof SurfacesConfigSchema>>;
 /** By the path of a skill's folder. */
 export const SkillsConfigSchema = z.record(z.string().min(1), z.strictObject({ enabled: z.boolean() }));
 export type SkillsConfig = Readonly<z.infer<typeof SkillsConfigSchema>>;
@@ -83,6 +89,7 @@ export const NoesisConfigSchema = z.strictObject({
   unattended: UnattendedConfigSchema.optional(),
   server: ServerConfigSchema.optional(),
   webhooks: WebhooksConfigSchema.optional(),
+  surfaces: SurfacesConfigSchema.optional(),
   skills: SkillsConfigSchema.optional(),
   integrations: IntegrationsConfigSchema.optional(),
 });
@@ -683,6 +690,8 @@ export async function updateNoesisConfig(home: string, patch: unknown): Promise<
         .addOptional(unattended ? { unattended } : undefined)
         .addOptional(server ? { server } : undefined)
         .addOptional(webhooks ? { webhooks } : undefined)
+        // Only the user changes it, in the file, so an update keeps it as it is.
+        .addOptional(current.surfaces ? { surfaces: current.surfaces } : undefined)
         .addOptional(Object.keys(skills).length > 0 ? { skills } : undefined)
         .addOptional(Object.keys(integrations).length > 0 ? { integrations } : undefined)
         .finish(),
