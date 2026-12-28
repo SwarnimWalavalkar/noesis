@@ -1,6 +1,7 @@
 import {
   type AgentThinkingLevel,
   type AgentUsage,
+  type FrozenPastToolCall,
   estimateInputTokens,
   MAX_FROZEN_CONVERSATION_HISTORY_ENTRY_CHARACTERS,
   MAX_FROZEN_CONVERSATION_HISTORY_MESSAGES,
@@ -18,6 +19,11 @@ const SUMMARY_INPUT_RESERVE_TOKENS = 4096;
 /** What the check before a model request adds for each message. */
 const MESSAGE_FRAMING_TOKENS = 8;
 export const CONTEXT_NOTEBOOK_ENVELOPE_RESERVE_TOKENS = 256;
+/** A call in both forms that a later turn can get: with its result, or with one line instead. */
+export interface SessionToolCall {
+  readonly full: FrozenPastToolCall;
+  readonly status: FrozenPastToolCall;
+}
 export interface SessionContextMessage {
   /** File references for continuity notes; binary image content is not summarized as text. */
   readonly attachmentText?: string;
@@ -28,6 +34,8 @@ export interface SessionContextMessage {
   readonly sensitivity: Sensitivity;
   readonly startsTurn: boolean;
   readonly turnStatus?: "completed" | "failed" | "aborted";
+  /** The calls that the model made after this message and before the next one. */
+  readonly toolCalls?: readonly SessionToolCall[];
 }
 export interface ModelContextLimits {
   readonly contextWindow: number;
@@ -81,6 +89,66 @@ export function contextNotebookTokenBudget(historyTokenBudget: number): number {
 }
 function estimateContextMessageTokens(message: SessionContextMessage): number {
   return MESSAGE_FRAMING_TOKENS + estimateContextTokens(renderContextMessageContent(message));
+}
+/** What a message takes when the results of its calls are gone. */
+function estimateWithoutResults(message: SessionContextMessage): number {
+  return (message.toolCalls ?? []).reduce(
+    (total, { status }) => total + status.estimatedTokens,
+    estimateContextMessageTokens(message),
+  );
+}
+function estimateResults(message: SessionContextMessage): number {
+  return (message.toolCalls ?? []).reduce(
+    (total, { full, status }) => total + full.estimatedTokens - status.estimatedTokens,
+    0,
+  );
+}
+/**
+ * The first message whose calls still have their results. A checkpoint takes the results of every call
+ * before it. After that, a message that does not fit takes the results of all messages before it, and not
+ * only of the oldest, so that the start of the conversation stays the same for many turns and the
+ * provider's prompt cache holds.
+ */
+function firstMessageWithResults(
+  messages: readonly SessionContextMessage[],
+  checkpoint: ContextCheckpointRecord | undefined,
+  tokenBudget: number,
+): number {
+  let first = 0;
+  let tokens = 0;
+  let results = 0;
+  for (const [index, message] of messages.entries()) {
+    tokens += estimateWithoutResults(message);
+    if (checkpoint && message.createdAt <= checkpoint.createdAt) {
+      first = index + 1;
+      continue;
+    }
+    results += estimateResults(message);
+    if (tokens + results <= tokenBudget) continue;
+    first = index;
+    results = estimateResults(message);
+    if (tokens + results <= tokenBudget) continue;
+    first = index + 1;
+    results = 0;
+  }
+  return first;
+}
+/**
+ * The calls of the turns that the notes cover: the newest that fit, in their order. One call gets at most
+ * a quarter of the room, so that a large file somebody wrote does not displace what shows how tools work.
+ */
+function callsBeforeCheckpoint(
+  messages: readonly SessionContextMessage[],
+  tokenBudget: number,
+): readonly FrozenPastToolCall[] {
+  const kept: FrozenPastToolCall[] = [];
+  let room = tokenBudget;
+  for (const { status } of messages.flatMap((message) => message.toolCalls ?? []).toReversed()) {
+    if (status.estimatedTokens > Math.min(room, tokenBudget / 4)) continue;
+    room -= status.estimatedTokens;
+    kept.push(status);
+  }
+  return Object.freeze(kept.reverse());
 }
 function renderContextMessageContent(message: SessionContextMessage): string {
   return renderFrozenConversationHistoryContent(message);
@@ -166,15 +234,30 @@ export function resolvedSessionContext(
 ): {
   readonly checkpoint?: ContextCheckpointRecord;
   readonly messages: readonly SessionContextMessage[];
+  /** The calls that go with each message, by its ID. */
+  readonly toolCalls: ReadonlyMap<string, readonly FrozenPastToolCall[]>;
+  /** The calls of the turns that the notebook covers. */
+  readonly notebookToolCalls: readonly FrozenPastToolCall[];
   readonly estimatedTokens: number;
   readonly exceedsBudget: boolean;
 } {
   if (checkpoint && notebook?.activeCheckpoint.checkpointId !== checkpoint.checkpointId)
     throw new Error("A context checkpoint requires its matching assembled notebook");
   const tail = messagesAfterCheckpoint(messages, checkpoint);
-  const estimatedTokens =
-    (notebook ? estimateContextTokens(notebook.content) : 0) +
-    tail.reduce((total, message) => total + estimateContextMessageTokens(message), 0);
+  const notebookToolCalls = callsBeforeCheckpoint(
+    messages.slice(0, messages.length - tail.length),
+    contextNotebookTokenBudget(tokenBudget),
+  );
+  const notebookTokens = notebookToolCalls.reduce(
+    (total, call) => total + call.estimatedTokens,
+    notebook ? estimateContextTokens(notebook.content) : 0,
+  );
+  const firstWithResults = firstMessageWithResults(tail, checkpoint, tokenBudget - notebookTokens);
+  const estimatedTokens = tail.reduce(
+    (total, message, index) =>
+      total + estimateWithoutResults(message) + (index < firstWithResults ? 0 : estimateResults(message)),
+    notebookTokens,
+  );
   const totalCharacters = tail.reduce(
     (total, message) => total + renderContextMessageContent(message).length,
     0,
@@ -192,6 +275,13 @@ export function resolvedSessionContext(
       .addOptional(checkpoint ? { checkpoint } : undefined)
       .add({
         messages: tail,
+        toolCalls: new Map(
+          tail.map((message, index) => [
+            message.messageId,
+            (message.toolCalls ?? []).map((call) => (index < firstWithResults ? call.status : call.full)),
+          ]),
+        ),
+        notebookToolCalls,
         estimatedTokens,
         exceedsBudget: estimatedTokens > tokenBudget || exceedsFrozenBounds,
       } as const)
@@ -209,7 +299,11 @@ export function prepareCompactionWindow(
   const groups = turnGroups(current.messages);
   if (groups.length === 0) return undefined;
   const summaryTokenLimit = contextNotebookTokenBudget(tokenBudget);
-  const rawTailBudget = Math.max(0, tokenBudget - summaryTokenLimit);
+  // The calls of the covered turns stay beside the notes, under a limit of the same size.
+  const callTokenLimit = current.messages.some((message) => message.toolCalls?.length)
+    ? summaryTokenLimit
+    : 0;
+  const rawTailBudget = Math.max(0, tokenBudget - summaryTokenLimit - callTokenLimit);
   let retainedStart = groups.length;
   let retainedTokens = 0;
   let retainedMessageCount = 0;
@@ -217,7 +311,7 @@ export function prepareCompactionWindow(
   for (let index = groups.length - 1; index >= 0; index -= 1) {
     const group = groups[index];
     if (!group) continue;
-    const groupTokens = group.reduce((total, message) => total + estimateContextMessageTokens(message), 0);
+    const groupTokens = group.reduce((total, message) => total + estimateWithoutResults(message), 0);
     const groupCharacters = group.reduce(
       (total, message) => total + renderContextMessageContent(message).length,
       0,

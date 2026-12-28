@@ -827,6 +827,8 @@ export interface OperationalRepositories {
     readonly put: (record: ToolCallRecord) => Promise<DatabaseRowRef>;
     readonly listForSession: (sessionId: string) => Promise<readonly ToolCallRecord[]>;
     readonly listForTurn: (sessionId: string, turnId: string) => Promise<readonly ToolCallRecord[]>;
+    /** The calls that the model itself made in the session's turns, without what they called in turn. */
+    readonly listDirectForSession: (sessionId: string) => Promise<readonly ToolCallRecord[]>;
     readonly listForExecution: (executionId: string) => Promise<readonly ToolCallRecord[]>;
     readonly interruptRunningForTurn: (turnId: string, interruptedAt: string) => Promise<number>;
   };

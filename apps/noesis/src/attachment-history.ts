@@ -1,10 +1,30 @@
-import type { AgentRuntimeRequest, FrozenTurnPlan } from "@noesis/agent-types";
+import type {
+  AgentRuntimeRequest,
+  FrozenPastToolCall,
+  FrozenTurnPlan,
+  PastToolCall,
+} from "@noesis/agent-types";
 import { renderFrozenConversationHistoryContent } from "@noesis/agent-types";
 import { createConditionalObject } from "@noesis/domain";
 import { projectComposerAttachmentImages } from "@noesis/runtime";
 import type { NoesisWorkspaceStore } from "@noesis/workspace";
+import { pastToolCall } from "./past-tool-calls.ts";
 
-/** Resolve only retained image bytes, once per request. Frozen plans retain artifact references. */
+/** Reads the calls that a plan names. The runtime checks them against the plan's digests. */
+export async function resolvePastToolCalls(
+  workspace: NoesisWorkspaceStore,
+  references: readonly FrozenPastToolCall[] = [],
+): Promise<readonly PastToolCall[]> {
+  const calls = await Promise.all(
+    references.map(async ({ toolCallId, result }) => {
+      const record = await workspace.operational.toolCalls.get(toolCallId);
+      return record && (await pastToolCall(record, result, workspace.paths.artifacts));
+    }),
+  );
+  return calls.filter((call) => call !== undefined);
+}
+
+/** Resolve retained image bytes and tool calls, once per request. Frozen plans retain references. */
 export async function resolveAttachmentHistory(
   workspace: NoesisWorkspaceStore,
   plan: FrozenTurnPlan,
@@ -16,6 +36,7 @@ export async function resolveAttachmentHistory(
       role: "assistant",
       content: plan.contextCheckpoint.summary,
       createdAt: plan.contextCheckpoint.createdAt,
+      toolCalls: await resolvePastToolCalls(workspace, plan.contextCheckpoint.toolCalls),
     });
   for (const entry of plan.conversationHistory ?? []) {
     const attachments = entry.attachments ?? [];
@@ -25,6 +46,7 @@ export async function resolveAttachmentHistory(
         role: entry.role,
         content: renderFrozenConversationHistoryContent(entry),
         createdAt: entry.createdAt,
+        toolCalls: await resolvePastToolCalls(workspace, entry.toolCalls),
       })
         .addOptional(
           attachments.length > 0

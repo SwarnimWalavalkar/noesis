@@ -101,6 +101,31 @@ describe("session compaction", () => {
     expect(window?.sourceMessages[0]?.startsTurn).toBe(true);
   });
 
+  test("takes the results of all earlier calls at once when they no longer fit, and keeps the calls", () => {
+    const call = (id: string) => {
+      const reference = { toolCallId: id, contentDigest: "a".repeat(64) };
+      return {
+        full: { ...reference, result: "full" as const, estimatedTokens: 400 },
+        status: { ...reference, result: "status" as const, estimatedTokens: 10 },
+      };
+    };
+    const turns = (count: number) =>
+      Array.from({ length: count }, (_, index) => ({
+        ...message(String(index), "ask", true),
+        toolCalls: [call(String(index))],
+      }));
+    const forms = (count: number) => {
+      const context = resolvedSessionContext(turns(count), undefined, 1_000);
+      expect(context.exceedsBudget).toBe(false);
+      return [...context.toolCalls.values()].flat().map(({ result }) => result);
+    };
+
+    expect(forms(2)).toEqual(["full", "full"]);
+    expect(forms(3)).toEqual(["status", "status", "full"]);
+    expect(forms(4)).toEqual(["status", "status", "full", "full"]);
+    expect(prepareCompactionWindow(turns(4), undefined, 1_000)).toBeUndefined();
+  });
+
   test("includes leading steering messages in the oldest complete turn", () => {
     const messages = Object.freeze([
       message("0", "leading steer", false, "user"),

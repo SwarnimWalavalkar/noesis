@@ -8,7 +8,13 @@ import {
   sha256,
 } from "@noesis/domain";
 import { AgentHarness, TODO_CONTEXT, type AgentLane, type Skill } from "@earendil-works/pi-agent-core";
-import type { AssistantMessage, Models, UserMessage } from "@earendil-works/pi-ai";
+import type {
+  AssistantMessage,
+  Models,
+  ToolCall,
+  ToolResultMessage,
+  UserMessage,
+} from "@earendil-works/pi-ai";
 import {
   type AgentAssistantMessageBoundary,
   type AgentContextUsage,
@@ -20,8 +26,11 @@ import {
   type AgentRuntimeResult,
   type AgentSteerResult,
   capabilityFolderIndex,
+  type FrozenPastToolCall,
   type FrozenTurnPlan,
   type NoesisAgentRuntime,
+  type PastToolCall,
+  pastToolCallDigest,
   renderFrozenConversationHistoryContent,
   validateFrozenTurnPlan,
 } from "@noesis/agent-types";
@@ -71,7 +80,7 @@ export * from "./auth-recovery.ts";
 export * from "./context-budget.ts";
 export * from "./execute-tool.ts";
 export * from "./broker-tools.ts";
-export { MODEL_OUTPUT_BYTES } from "./model-output.ts";
+export { MODEL_OUTPUT_BYTES, presentModelOutput } from "./model-output.ts";
 export { foregroundToolContext } from "./context-inspection.ts";
 export * from "./model-catalog.ts";
 export * from "./model-selection.ts";
@@ -226,6 +235,22 @@ function mergeSkillResources(
   }
   return Object.freeze([...merged.values()].sort((left, right) => left.name.localeCompare(right.name)));
 }
+/** Accepts the calls that the plan names, as SQLite still has them. */
+function plannedToolCalls(
+  planId: string,
+  planned: readonly FrozenPastToolCall[] = [],
+  given: readonly PastToolCall[] = [],
+): readonly PastToolCall[] {
+  if (
+    planned.length !== given.length ||
+    planned.some(({ contentDigest }, index) => {
+      const call = given[index];
+      return !call || pastToolCallDigest(call) !== contentDigest;
+    })
+  )
+    throw new Error(`Runtime history tool calls do not match frozen turn plan ${planId}`);
+  return given;
+}
 function historyForRequest(
   request: AgentRuntimeRequest,
   plan: FrozenTurnPlan | undefined,
@@ -286,6 +311,11 @@ function historyForRequest(
     if ([...omissionCounts.values()].some((count) => count !== 0))
       throw new Error(`Runtime history omissions do not match frozen turn plan ${plan.planId}`);
     const plannedEntry = plan.conversationHistory?.[index - (plan.contextCheckpoint ? 1 : 0)];
+    const toolCalls = plannedToolCalls(
+      plan.planId,
+      plan.contextCheckpoint && index === 0 ? plan.contextCheckpoint.toolCalls : plannedEntry?.toolCalls,
+      request.history?.[index]?.toolCalls,
+    );
     if (
       images.length !== expected.length ||
       images.some((image, imageIndex) => {
@@ -302,7 +332,7 @@ function historyForRequest(
     )
       throw new Error(`Runtime history images do not match frozen turn plan ${plan.planId}`);
     // Frozen content already includes authoritative attachment text. Never forward a caller override.
-    return Object.freeze({ ...entry, images });
+    return Object.freeze({ ...entry, images, toolCalls });
   });
 }
 export interface AssistantDeltaAggregator {
@@ -330,6 +360,8 @@ export function createAssistantDeltaAggregator(): AssistantDeltaAggregator {
     text: () => aggregate,
   };
 }
+const EARLIER_WORK_NOTICE =
+  "[Message from Noesis, not from the user: this session goes on. First come notes on its earlier part and the tool calls made there.]";
 const emptyUsage = Object.freeze({
   input: 0,
   output: 0,
@@ -359,18 +391,57 @@ function priorAssistantMessage(
   content: string,
   timestamp: number,
   model: NonNullable<ReturnType<Models["getModel"]>>,
+  toolCall?: ToolCall,
 ): AssistantMessage {
   const message: AssistantMessage = {
     role: "assistant",
-    content: [{ type: "text", text: content }],
+    content: [
+      ...(content.length > 0 ? [{ type: "text" as const, text: content }] : []),
+      ...(toolCall ? [toolCall] : []),
+    ],
     api: model.api,
     provider: model.provider,
     model: model.id,
     usage: emptyUsage,
-    stopReason: "stop",
+    stopReason: toolCall ? "toolUse" : "stop",
     timestamp,
   };
   return Object.freeze(message);
+}
+/**
+ * The assistant's text and the calls after it, as the messages that Pi would have made. The calls come one
+ * by one, because Noesis runs them one by one. Their IDs are made here, so that every provider takes them.
+ */
+function priorAssistantMessages(
+  content: string,
+  toolCalls: readonly PastToolCall[],
+  timestamp: number,
+  model: NonNullable<ReturnType<Models["getModel"]>>,
+  toolNames: ReadonlyMap<string, string>,
+): readonly (AssistantMessage | ToolResultMessage)[] {
+  const calls = toolCalls.flatMap(({ toolCallId, name, input, result, isError }) => {
+    const toolName = toolNames.get(name);
+    if (toolName === undefined) return [];
+    const id = `call_${sha256(toolCallId).slice(0, 24)}`;
+    return [
+      {
+        call: { type: "toolCall", id, name: toolName, arguments: { ...input } } satisfies ToolCall,
+        answer: {
+          role: "toolResult",
+          toolCallId: id,
+          toolName,
+          content: [{ type: "text", text: result }],
+          isError,
+          timestamp,
+        } satisfies ToolResultMessage,
+      },
+    ];
+  });
+  if (calls.length === 0) return content.length > 0 ? [priorAssistantMessage(content, timestamp, model)] : [];
+  return calls.flatMap(({ call, answer }, index) => [
+    priorAssistantMessage(index === 0 ? content : "", timestamp, model, call),
+    answer,
+  ]);
 }
 // BOUNDARY: Pi owns this callback payload and does not publish a concrete update contract; this
 // adapter recognizes its optional activity envelope and preserves every other payload unchanged.
@@ -825,20 +896,41 @@ export function createPiAgentRuntime(
                 return undefined;
               }
             });
+      // A provider refuses calls in the history when the request offers no tools.
+      const pastToolNames = new Map(
+        executeTool
+          ? [
+              ["execute", "execute"] as const,
+              ...[...canonicalDirectToolNames].map(([alias, name]) => [name, alias] as const),
+            ]
+          : [],
+      );
       const historyBaseTimestamp = Date.now() - history.length;
       for (const [index, message] of history.entries()) {
-        if (message.role === "assistant" && message.content.length === 0) continue;
         const timestamp = historyTimestamp(message.createdAt, historyBaseTimestamp + index);
-        await lane.appendMessage(
-          message.role === "user"
-            ? priorUserMessage(
-                [message.content, message.attachmentText].filter(Boolean).join("\n\n"),
-                timestamp,
-                message.images,
-              )
-            : priorAssistantMessage(message.content, timestamp, model),
-          TODO_CONTEXT,
-        );
+        const fromUser = message.role === "user";
+        // Gemini refuses a conversation that starts with a call, as it does after a compaction.
+        const startsWithCalls = index === 0 && !fromUser && (message.toolCalls?.length ?? 0) > 0;
+        const earlier = [
+          ...(startsWithCalls ? [priorUserMessage(EARLIER_WORK_NOTICE, timestamp)] : []),
+          ...(fromUser
+            ? [
+                priorUserMessage(
+                  [message.content, message.attachmentText].filter(Boolean).join("\n\n"),
+                  timestamp,
+                  message.images,
+                ),
+              ]
+            : []),
+          ...priorAssistantMessages(
+            fromUser ? "" : message.content,
+            message.toolCalls ?? [],
+            timestamp,
+            model,
+            pastToolNames,
+          ),
+        ];
+        for (const entry of earlier) await lane.appendMessage(entry, TODO_CONTEXT);
       }
       let abortPromise: Promise<void> | undefined;
       const requestHarnessAbort = (): Promise<void> => {

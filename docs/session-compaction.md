@@ -35,6 +35,12 @@ When older notes no longer fit, the notebook reports how many earlier note windo
 
 The exact notes and recent messages selected for a turn are recorded with content digests. You can inspect what was supplied, including after resuming a session. Notes are labelled as reference material. An old request inside a note does not become a new instruction to act.
 
+## Earlier tool calls
+
+Tool calls stay in the conversation with their results, so Noesis can go on with a tool without working out again how to use it. When the results no longer fit, Noesis drops the results of all earlier calls together and keeps the calls. For each one it keeps the code or arguments it wrote and one line that says how the call ended. If it needs a result again, it can make the call again.
+
+After a compaction, the calls of older turns stay beside the notebook in the same short form. The newest calls that fit are kept, up to 8,000 estimated tokens. Everything remains in the original transcript.
+
 ## Why this can help
 
 | Design choice                                                      | Benefit during a long session                                                      |

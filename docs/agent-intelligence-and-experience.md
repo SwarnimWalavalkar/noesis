@@ -30,7 +30,7 @@ An `always` Capability puts its instructions in the system prompt of every eligi
 Noesis preserves instruction levels:
 
 - System instructions contain trusted product behavior and active Capability instructions. They also contain host envelopes that clearly mark lower-trust data such as project strategies.
-- Prior user and assistant messages keep their original roles.
+- Prior user and assistant messages keep their original roles. Prior tool calls come back as tool calls with their results, at the place where the model made them.
 - Visible messages from failed and aborted turns remain available with an explicit unfinished-turn label. Their unresolved delivery records are safety evidence, not queued prompts.
 - The current request remains a user message.
 - A turn that goes on after a restart has the same messages as one that never stopped. Only when more than an hour passed does the model get one sentence that says so, because files and facts may have changed.
@@ -65,6 +65,10 @@ The default context budget is 160,000 tokens. Set `context.tokenBudget` in `conf
 Noesis reserves the selected model's maximum output allowance first. It then reserves room for the system prompt, current input, Capabilities, and tools. History receives the remaining tokens. The final budget stays below the model's context window.
 
 Provider-reported usage is authoritative after a successful response. Before a response, Noesis estimates one token per four UTF-8 bytes. This estimate works across providers and does not depend on one tokenizer.
+
+A later turn gets the tool calls of earlier turns with the results that the model read then, so that it does not have to find out again how a tool works. When the results no longer fit the history budget, the results of all earlier calls leave together. What stays of each call is what the model wrote and one line that says how the call ended, such as `completed, 48 KB` or `failed: channel not found`, so that it does not repeat an action. A model that needs a result again calls the tool again. Taking all of them at once keeps the start of the conversation unchanged for many turns, which prompt caches need. This needs no model call and no checkpoint. Only when the messages and the calls alone exceed the budget does Noesis compact the session.
+
+A checkpoint also takes the results of every call before it. The calls of the turns that its notes cover stay beside the notebook, the newest first, within an allocation of the same size as the notebook's. One call gets at most a quarter of it. The frozen turn plan names each call with a digest of what the model gets, and SQLite keeps the call itself. Calls inside `execute` are not listed, because the code shows them.
 
 If tool results make an active turn exceed its budget, only the next model request can replace older results with bounded references. Each reference has a digest, byte count, and preview. The durable transcript keeps the complete result.
 
