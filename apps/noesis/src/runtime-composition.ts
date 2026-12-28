@@ -166,6 +166,7 @@ import {
   decodeSubAgentOutput,
   DEFAULT_SUBAGENT_TOOL_NAMES,
   renderPiSubAgentSystemPrompt,
+  MODEL_OUTPUT_BYTES,
   type PiCodeExecutionAdapter,
   type PiCodeExecutionEvent,
   type PiSubAgentTaskRunner,
@@ -281,12 +282,15 @@ import {
   createIntegrationTools,
 } from "./integration-tools.ts";
 import type { Integrations } from "./integrations.ts";
+import { openSkill } from "./skill-sections.ts";
 import { createSkillSettings, createSkillSettingTools } from "./skill-settings.ts";
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf8", { fatal: true });
 const SHUTDOWN_GRACE_MS = 250;
 /** How often one turn may go on after Noesis stopped. A turn that itself ends the process must not do it forever. */
 const MAX_RESUMES = 3;
+const SKILL_PART_NOTE =
+  "This is only the start, because all of it is longer than one result shows. Load each section the task needs with tools.skills.load({ name, section }).";
 const DRAIN_CHECK_MS = 50;
 const LATE_REFLECTION_REFRESH_MS = 5000;
 const BASE_SYSTEM_PROMPT = [
@@ -3106,7 +3110,8 @@ export async function createApplicationRuntimeComposition(
     const skillLoadTool = defineTool({
       name: "skills.load",
       label: "Load skill",
-      description: "Load the full frozen instructions for one skill from this turn's skill snapshot.",
+      description:
+        "Load the frozen instructions for one skill from this turn's skill snapshot. A skill that is longer than one result shows comes back as its start, with the titles of its other parts in sections. Load one of them with section.",
       identityMaterial: toJsonValue(
         (resources?.skills ?? []).map((skill) => ({
           name: skill.name,
@@ -3114,13 +3119,19 @@ export async function createApplicationRuntimeComposition(
           revisionId: skill.capabilityRevision?.revisionId ?? null,
         })),
       ),
-      inputSchema: z.strictObject({ name: z.string().trim().min(1).max(256) }),
+      inputSchema: z.strictObject({
+        name: z.string().trim().min(1).max(256),
+        section: z.string().trim().min(1).optional(),
+      }),
       outputSchema: z.union([
         z.null(),
         z.strictObject({
           name: z.string(),
           description: z.string(),
           content: z.string(),
+          /** Only when content is not all of it: the titles to load next, and how. */
+          sections: z.array(z.string()).exactOptional(),
+          note: z.string().exactOptional(),
           filePath: z.string(),
           contentDigest: z.string(),
           revision: z.union([EvidenceRevisionRefSchema, FileRevisionRefSchema]).nullable(),
@@ -3140,14 +3151,15 @@ export async function createApplicationRuntimeComposition(
         resource: `skill:${name}`,
         estimatedCost: 0,
       }),
-      execute: async ({ name }) => {
+      execute: async ({ name, section }) => {
         const skill = resources?.skills.find((candidate) => candidate.name === name);
         if (!skill) return null;
+        // A section that does not exist fails here, before anything counts as loaded.
+        const part = openSkill(skill.content, section);
         const loaded = await loadSkillFolder(name);
-        return {
+        const about = {
           name: skill.name,
           description: skill.description,
-          content: skill.content,
           filePath: skill.filePath,
           contentDigest: skill.contentDigest,
           revision: skill.admittedRevision ?? skill.capabilityRevision ?? null,
@@ -3160,6 +3172,11 @@ export async function createApplicationRuntimeComposition(
             }),
           ),
         };
+        const shown = part(
+          MODEL_OUTPUT_BYTES -
+            Buffer.byteLength(JSON.stringify({ value: about, note: SKILL_PART_NOTE }), "utf8"),
+        );
+        return toJsonValue({ ...about, ...shown, ...(shown.sections && { note: SKILL_PART_NOTE }) });
       },
     });
     const contextHandleSchema = z.strictObject({

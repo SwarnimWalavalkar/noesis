@@ -367,6 +367,12 @@ function editDistance(left: string, right: string): number {
   }
   return previous.at(-1) ?? 0;
 }
+/** What to do about a name that is not in the frozen catalog. */
+export function unknownToolMessage(name: string, descriptors: readonly FrozenToolDescriptor[]): string {
+  const suggestions = nearestToolNames(name, descriptors);
+  const recovery = suggestions.length > 0 ? ` Did you mean ${suggestions.join(", ")}?` : "";
+  return `Unknown tool: ${displayToolName(name)}.${recovery} Discover the frozen catalog with noesis.search(query), then inspect an exact contract with noesis.describe(name).`;
+}
 function nearestToolNames(
   requestedName: string,
   descriptors: readonly FrozenToolDescriptor[],
@@ -519,12 +525,7 @@ export function createToolBroker(options: CreateToolBrokerOptions): ToolBroker {
   const invoke: ToolBroker["invoke"] = async (name, rawInput, invocationContext) => {
     const entry = byName.get(name);
     if (!entry) {
-      const suggestions = nearestToolNames(name, descriptors);
-      const recovery = suggestions.length > 0 ? ` Did you mean ${suggestions.join(", ")}?` : "";
-      return failure(
-        "not_found",
-        `Unknown tool: ${displayToolName(name)}.${recovery} Discover the frozen catalog with noesis.search(query), then inspect an exact contract with noesis.describe(name).`,
-      );
+      return failure("not_found", unknownToolMessage(name, descriptors));
     }
     if (invocationContext.signal.aborted) return failure("cancelled", "Execution was cancelled");
     let parsedInput: unknown;

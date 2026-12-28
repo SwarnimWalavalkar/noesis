@@ -25,7 +25,7 @@ return { readme, status };
 
 - `tools.<family>.<operation>(input)` invokes a canonical Broker tool; `Object.keys` lists its frozen namespaces and operations.
 - `noesis.search(query, limit?)` finds relevant tools in the frozen catalog.
-- `noesis.describe(name)` returns one tool's exact input and output schemas.
+- `noesis.describe(name)` returns one tool's exact input and output schemas. An unknown name fails and says which names are near.
 - `noesis.invoke(name, input?)` invokes a tool by its exact string name.
 - `context` is a lazy immutable view of the complete pre-turn session. Use `context.length`, `context.slice(start, end)`, and `await view.text()`.
 - `await tools.history.open_session({ sessionId, includePrivate? })` returns another session as the same kind of view as `context`, frozen at the call. Secret rows, and private rows without an authorized `includePrivate`, appear as `omitted` lines. Rejects a deleted session.

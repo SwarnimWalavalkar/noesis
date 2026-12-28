@@ -1,7 +1,7 @@
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createPiSkillLibrary, resolvePiSkillInvocation } from "@noesis/runtime-pi";
+import { createPiSkillLibrary, MODEL_OUTPUT_BYTES, resolvePiSkillInvocation } from "@noesis/runtime-pi";
 import { afterEach, describe, expect, test } from "vitest";
 import {
   EXECUTE_BUILT_IN_SKILL,
@@ -9,6 +9,7 @@ import {
   NOESIS_BUILT_IN_SKILLS,
   prepareNoesisBuiltInSkills,
 } from "../src/noesis-skill.ts";
+import { openSkill } from "../src/skill-sections.ts";
 
 const roots: string[] = [];
 
@@ -64,6 +65,54 @@ describe("built-in Noesis skill", () => {
     expect(resolvePiSkillInvocation("/execute inspect this session", snapshot.skills)).toMatchObject({
       name: "execute",
     });
+  });
+
+  test("gives a skill of any length in parts that one result shows, without losing any of it", async () => {
+    const room = MODEL_OUTPUT_BYTES - 2048;
+    const readSkillPart = (text: string, section?: string) => openSkill(text, section)(room);
+    const filler = "Some guidance.\n".repeat(1500);
+    const long = [
+      "---\nname: long\n# not a heading\n---\n# Long skill\n\nIntro.\n```inline```\n",
+      `## First\n\n\`\`\`sh\n# a comment\n## another\n\`\`\`\n${filler}`,
+      `## Second\n\n${filler}### Deep one\n\n${filler}### Deep two\n\nEnd.\n`,
+    ].join("");
+    const whole = (text: string, section?: string): string => {
+      const part = readSkillPart(text, section);
+      expect(Buffer.byteLength(JSON.stringify(part))).toBeLessThanOrEqual(room);
+      return part.content + (part.sections ?? []).map((title) => whole(text, title)).join("");
+    };
+    expect(readSkillPart(long).sections).toEqual(["First", "Second"]);
+    expect(readSkillPart(long, "## second").sections).toEqual(["Deep one", "Deep two"]);
+    for (const text of [
+      long,
+      ...(await Promise.all(NOESIS_BUILT_IN_SKILLS.map(({ filePath }) => readFile(filePath, "utf8")))),
+    ])
+      expect(whole(text)).toBe(text);
+
+    expect(readSkillPart("# Short\n\n## One\n")).toEqual({ content: "# Short\n\n## One\n" });
+    expect(() => readSkillPart(long, "Third")).toThrow("Its sections: Long skill; First; Second");
+
+    // Every title that is listed can be asked for as it is.
+    const marked = `# T\n## # Marked\n\n${filler}## ${"long ".repeat(400)}\n\n${filler}`;
+    expect(whole(marked)).toBe(marked);
+    // Two sections of one name can each be asked for.
+    const twice = `# T\n## Setup\n\nA ${filler}## Setup ##\n\nB ${filler}`;
+    expect(readSkillPart(twice).sections).toEqual(["Setup", "Setup (2)"]);
+    expect(whole(twice)).toBe(twice);
+
+    // Where headings do not help, all of it comes back, as a skill without this did.
+    const flat = "no headings ".repeat(5000);
+    const manyHeadings = Array.from({ length: 5000 }, (_, index) => `## Entry ${String(index)}\n`).join("");
+    const longStart = `${filler}${filler}## One\n\n## Two\n`;
+    const titleOnly = `# Title\n\n${filler}${filler}`;
+    const oneSection = `# Title\n\n## Only\n\n${filler}${filler}`;
+    for (const text of ["", flat, titleOnly, oneSection, manyHeadings, longStart])
+      expect(readSkillPart(text)).toEqual({ content: text });
+    // A line that anybody may have written does not hold up the server.
+    const started = performance.now();
+    const spaces = `# a${" ".repeat(400_000)}b\n`;
+    expect(readSkillPart(spaces)).toEqual({ content: spaces });
+    expect(performance.now() - started).toBeLessThan(1000);
   });
 
   test("backs up edits when bundled contents change and preserves reconciled edits on restart", async () => {

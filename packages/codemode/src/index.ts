@@ -10,9 +10,9 @@ import {
 } from "@noesis/domain";
 import {
   childEnvironment,
-  type FrozenToolDescriptor,
   type ToolBroker,
   type ToolInvocationResult,
+  unknownToolMessage,
 } from "@noesis/tools";
 import { z } from "zod";
 const DEFAULT_MAX_OUTPUT_BYTES = 256 * 1024;
@@ -329,8 +329,9 @@ function sdkActionInput(
   return message.input;
 }
 /** Leads with compact input and output types so the model can read field names before the full JSON Schemas. */
-function describeForModel(descriptor: FrozenToolDescriptor | undefined) {
-  if (!descriptor) return null;
+function describeForModel(broker: ToolBroker, toolName: string) {
+  const descriptor = broker.describe(toolName);
+  if (!descriptor) throw new Error(unknownToolMessage(toolName, broker.list()));
   const { name, description, ...contract } = descriptor;
   return Object.freeze({
     name,
@@ -641,7 +642,7 @@ export function createCodeModeRuntime(options: CreateCodeModeRuntimeOptions): Co
               message.kind === "search"
                 ? options.broker.search(message.query, message.limit)
                 : message.kind === "describe"
-                  ? describeForModel(options.broker.describe(message.name))
+                  ? describeForModel(options.broker, message.name)
                   : invocationValue(
                       recordCompleted(
                         await options.broker.invoke(

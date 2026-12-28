@@ -258,6 +258,11 @@ function waitTime(until) {
   if (Number.isNaN(time.getTime())) throw new TypeError("noesis.wait: until is not a valid time");
   return time.toISOString();
 }
+/** A wrong shape would otherwise be searched for as "[object Object]". */
+function textArgument(value, call) {
+  if (typeof value !== "string") throw new TypeError(`noesis.${call} takes text as its first argument`);
+  return value;
+}
 const noesis = Object.freeze({
   wait: (options) => {
     const { until, signal, value, again, ...rest } = options ?? {};
@@ -279,13 +284,13 @@ const noesis = Object.freeze({
     delegate(
       "search",
       createConditionalObject({
-        query: String(query),
+        query: textArgument(query, "search(query, limit?)"),
       })
         .addOptional(!(limit === undefined) ? { limit } : undefined)
         .finish(),
     ),
-  describe: (name) => delegate("describe", { name: String(name) }),
-  invoke: (name, input = {}) => invokeTool(String(name), input),
+  describe: (name) => delegate("describe", { name: textArgument(name, "describe(name)") }),
+  invoke: (name, input = {}) => invokeTool(textArgument(name, "invoke(name, input?)"), input),
 });
 function normalizeSliceIndex(value, length, fallback) {
   if (value === undefined) return fallback;

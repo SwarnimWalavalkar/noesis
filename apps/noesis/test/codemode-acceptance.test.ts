@@ -1,5 +1,5 @@
 import type { TurnInteractionEvent } from "@noesis/protocol";
-import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -39,6 +39,19 @@ describe("production codemode journey", () => {
       cli: Object.freeze({ provider: CONTROLLED_PI_PROVIDER, model: CONTROLLED_PI_MODEL }),
     });
     const config = resolved;
+    // Skills of the user: one that just fits into a result, and one that does not and has no headings.
+    for (const [name, bytes] of [
+      ["fits", 31_000],
+      ["flat", 60_000],
+    ] as const) {
+      await mkdir(join(home, "agent", "skills", name), { recursive: true });
+      const start = `---\nname: ${name}\ndescription: A test skill\n---\n`;
+      const body = name === "fits" ? "## A\n\ntext\n\n## B\n\n" : "";
+      await writeFile(
+        join(home, "agent", "skills", name, "SKILL.md"),
+        start + body + "x".repeat(bytes - start.length - body.length),
+      );
+    }
     let visibleValue: unknown;
     const controlled = createControlledPiModels({
       respond: ({ context }) => {
@@ -55,7 +68,7 @@ describe("production codemode journey", () => {
               content: expect.stringContaining("# Execute Code Mode"),
               contentDigest: expect.any(String),
             },
-            stdout: "skill loaded\n",
+            stdout: "section loaded\nfits 31000 true\nflat 60000 true\nskill loaded\n",
           });
           return "The frozen execute skill is loaded.";
         }
@@ -63,7 +76,7 @@ describe("production codemode journey", () => {
           "execute",
           {
             source:
-              'const noesis = await tools.skills.load({ name: "execute" }); console.log("skill loaded"); noesis;',
+              'const long = await tools.skills.load({ name: "noesis" }); const part = await tools.skills.load({ name: "noesis", section: long.sections[0] }); console.log(long.note !== undefined && part.content.startsWith("## " + long.sections[0]) && part.sections === undefined ? "section loaded" : "wrong section"); for (const name of ["fits", "flat"]) { const own = await tools.skills.load({ name }); console.log(name, own.content.length, own.sections === undefined); } const noesis = await tools.skills.load({ name: "execute" }); console.log("skill loaded"); noesis;',
           },
           "call-load-execute-skill",
         );
@@ -97,7 +110,10 @@ describe("production codemode journey", () => {
       output: "The frozen execute skill is loaded.",
     });
     const calls = await runtime.debug.workspace.operational.toolCalls.listForSession(trail.trailId);
-    expect(calls.map((call) => call.toolName)).toEqual(["execute", "skills.load"]);
+    expect(calls.map((call) => call.toolName)).toEqual([
+      "execute",
+      ...Array.from({ length: 5 }, () => "skills.load"),
+    ]);
     expect(calls.at(-1)?.response).toMatchObject({
       output: {
         name: "execute",
