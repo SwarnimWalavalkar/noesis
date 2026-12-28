@@ -1,0 +1,6 @@
+{
+  "description": "A direct message with the user from a Slack bot of their own, which they read at work and on their phone. Good for short notes, for results they wait for while away from the terminal, and for approvals.",
+  "command": "node",
+  "args": ["surface.mjs"],
+  "secrets": { "SLACK_BOT_TOKEN": "slack-bot-token", "SLACK_APP_TOKEN": "slack-app-token" }
+}
