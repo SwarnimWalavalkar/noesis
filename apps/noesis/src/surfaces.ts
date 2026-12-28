@@ -1,6 +1,5 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { once } from "node:events";
 import { appendFile, chmod, mkdir, open, readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -46,6 +45,7 @@ const STEADY_MS = 60_000;
 const OWN_GROUP = process.platform !== "win32";
 /** How long a program may take to end when it is told to, before it is killed. */
 const STOP_WAIT_MS = 3_000;
+const STOP_POLL_MS = 50;
 /** How long `surfaces.send` waits for the surface to say what became of the message. */
 const SEND_WAIT_MS = 5_000;
 /** An action that takes more than this to show in full is decided in the terminal. */
@@ -125,6 +125,8 @@ interface Supervised {
   /** How often it ended without having worked for a while. */
   failures: number;
   retryAt?: number;
+  /** Set while what a program left behind when it ended by itself is being stopped. */
+  stopping?: Promise<void>;
 }
 
 const errorMessage = (cause: unknown): string => (cause instanceof Error ? cause.message : String(cause));
@@ -173,23 +175,36 @@ export function createSurfaces(options: SurfacesOptions) {
       // The group is gone already.
     }
   };
+  /** Whether the program and everything it started are gone. */
+  const isGone = (child: ChildProcess): boolean => {
+    if (!OWN_GROUP || child.pid === undefined) return child.exitCode !== null || child.signalCode !== null;
+    try {
+      process.kill(-child.pid, 0);
+      return false;
+    } catch {
+      return true;
+    }
+  };
+  /**
+   * Tells the program and what it started to end, and kills what is left after the wait. A worker may
+   * outlive the command that launched it, so this goes by the group and not by the command alone.
+   */
+  const stopAll = async (child: ChildProcess): Promise<void> => {
+    signalAll(child, "SIGTERM");
+    for (const deadline = Date.now() + STOP_WAIT_MS; !isGone(child); await delay(STOP_POLL_MS))
+      if (Date.now() >= deadline) {
+        signalAll(child, "SIGKILL");
+        return;
+      }
+  };
   const end = async (name: string, entry: Supervised): Promise<void> => {
     const { child } = entry;
     // Its end is then no reason to start it again.
     delete entry.child;
-    if (!child || child.exitCode !== null || child.signalCode !== null) return;
-    const exited = once(child, "exit");
-    signalAll(child, "SIGTERM");
-    const killing = new AbortController();
-    await Promise.race([
-      exited,
-      delay(STOP_WAIT_MS, undefined, { signal: killing.signal }).then(
-        () => signalAll(child, "SIGKILL"),
-        () => undefined,
-      ),
-    ]);
-    await exited.catch(() => undefined);
-    killing.abort();
+    // One that ended by itself may still have a worker that is being stopped.
+    await entry.stopping;
+    if (!child || isGone(child)) return;
+    await stopAll(child);
     await note(name, "Stopped");
   };
   /** The values of the secrets that a surface names, or why it cannot start. */
@@ -220,6 +235,9 @@ export function createSurfaces(options: SurfacesOptions) {
     secretValues: Readonly<Record<string, string>>,
     socket: string,
   ): Promise<void> => {
+    // What the program before left behind is gone first, so two never work side by side.
+    await entry.stopping;
+    delete entry.stopping;
     const logPath = surfaceLogPath(home, surface.name);
     await mkdir(join(home, "logs"), { recursive: true, mode: 0o700 });
     const log = await open(logPath, "a", 0o600);
@@ -248,7 +266,7 @@ export function createSurfaces(options: SurfacesOptions) {
         if (entry.child !== child) return;
         delete entry.child;
         // What it started must not go on beside the program that is started next.
-        signalAll(child, "SIGTERM");
+        entry.stopping = stopAll(child);
         void note(surface.name, `Its program ${how}`);
         if (code === SURFACE_UNUSABLE_EXIT_CODE) {
           entry.state = "stopped";

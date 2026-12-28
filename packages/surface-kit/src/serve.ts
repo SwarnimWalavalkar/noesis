@@ -89,6 +89,11 @@ export async function serveSurface(service: SurfaceService): Promise<void> {
 
   /** The account that is the user. Nothing is received or posted while it is null. */
   let owner: string | null = null;
+  /**
+   * How often the owner changed. A message is for the owner of one moment, so one that waited through
+   * a change to another account and back is not posted either. The server failed it already.
+   */
+  let changes = 0;
   const ownerKnown = Promise.withResolvers<void>();
   /** The messages this process took and has not reported yet, so that none is posted twice. */
   const taken = new Set<string>();
@@ -173,7 +178,7 @@ export async function serveSurface(service: SurfaceService): Promise<void> {
     return [button("approve", "Approve"), button("deny", "Deny")];
   };
 
-  const post = async (message: SurfaceOutbound, to: string): Promise<SurfaceSettlement> => {
+  const post = async (message: SurfaceOutbound, to: string, at: number): Promise<SurfaceSettlement> => {
     const { requestId } = message;
     // What asks for approval holds the exact action, so no markup in it may change what the owner reads.
     const literal = requestId !== undefined;
@@ -184,7 +189,7 @@ export async function serveSurface(service: SurfaceService): Promise<void> {
         what,
         (cause) => cause === ownerChanged || hasFailure(cause, "permanent"),
         async () => {
-          if (owner !== to) throw ownerChanged;
+          if (changes !== at) throw ownerChanged;
           return await run();
         },
       );
@@ -228,9 +233,9 @@ export async function serveSurface(service: SurfaceService): Promise<void> {
   };
 
   /** Posts a message for the account that was the owner when it came, and reports it. */
-  const deliver = async (message: SurfaceOutbound, to: string): Promise<void> => {
+  const deliver = async (message: SurfaceOutbound, to: string, at: number): Promise<void> => {
     try {
-      const settlement = await post(message, to);
+      const settlement = await post(message, to, at);
       await onServer("Reporting a message", async () => {
         await port.settleSurfaceMessage(message.messageId, settlement);
       });
@@ -248,12 +253,15 @@ export async function serveSurface(service: SurfaceService): Promise<void> {
 
   const enqueue = (message: SurfaceOutbound): void => {
     const to = owner;
+    const at = changes;
     if (to === null) held.push(message);
-    else posting = posting.then(async () => await deliver(message, to));
+    else posting = posting.then(async () => await deliver(message, to, at));
   };
 
   const onFrame = (frame: SurfaceFrame): void => {
     if (frame.type === "owner") {
+      // The same owner said again, as after a lost connection, is no change.
+      if (frame.owner !== owner) changes += 1;
       owner = frame.owner;
       ownerKnown.resolve();
       if (owner === null) return;
