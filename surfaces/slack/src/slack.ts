@@ -247,7 +247,11 @@ export async function createSlack(options: SlackOptions): Promise<SurfacePlatfor
     const ts = asText(field(event, "ts"));
     if (channel === undefined || sender === undefined || ts === undefined) return;
     const thread = asText(field(event, "thread_ts"));
-    const text = asText(field(event, "text")) ?? "";
+    // Slack sends these three signs escaped, and the ampersand last so that "&amp;lt;" stays "&lt;".
+    const text = (asText(field(event, "text")) ?? "")
+      .replaceAll("&lt;", "<")
+      .replaceAll("&gt;", ">")
+      .replaceAll("&amp;", "&");
     const attached = asList(field(event, "files")).length > 0;
     await handlers.message({
       // Each message outside a thread starts a thread of its own, and the answer goes into it.

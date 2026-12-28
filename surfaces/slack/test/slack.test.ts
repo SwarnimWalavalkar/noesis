@@ -219,7 +219,12 @@ describe("the Slack surface", () => {
       wire.says("Ev4", { user: STRANGER, text: "let me in", ts: "100.0004" }),
       wire.says("Ev5", { user: OWNER, text: "what is new?", ts: "100.0005" }),
       wire.says("Ev5", { user: OWNER, text: "what is new?", ts: "100.0005" }),
-      wire.says("Ev6", { user: OWNER, text: "and then?", ts: "100.0006", thread_ts: "90.0001" }),
+      wire.says("Ev6", {
+        user: OWNER,
+        text: "a &amp;&amp; b &lt;c&gt;?",
+        ts: "100.0006",
+        thread_ts: "90.0001",
+      }),
     ];
     await vi.waitFor(() => expect(noesis.received).toHaveLength(2));
     expect(noesis.received).toEqual([
@@ -228,7 +233,7 @@ describe("the Slack surface", () => {
         conversation: `${DIRECT}:90.0001`,
         messageId: "100.0006",
         sender: OWNER,
-        text: "and then?",
+        text: "a && b <c>?",
         replyTo: "90.0001",
       },
     ]);
