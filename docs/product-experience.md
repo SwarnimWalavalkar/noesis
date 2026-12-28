@@ -248,7 +248,7 @@ Session search covers only the current Noesis installation. A development instal
 
 When a program has a clear use in the project, the user or the agent may save it directly. One reusable computation becomes a typed script. A multi-phase program with durable progress becomes a workflow. A workflow can pause for corrections and resume later.
 
-Skills provide portable instructions. Their compact metadata is visible at turn start; the model loads the selected frozen body through `execute` and `tools.skills.load({ name })`. A skill that is longer than one result shows, from whatever source, comes back as its start with the titles of its sections, and `{ name, section }` loads one of them. Skills do not install executable access.
+Skills provide portable instructions. Their compact metadata is visible at turn start; the model loads the selected frozen body through `execute` and `tools.skills.load({ name })`. A skill that is longer than one result shows, from whatever source, comes back as its start with the titles of its sections, and `{ name, section }` loads one of them. That needs headings to go by. Without them, a long skill comes back like any other long result: cut, with all of it in a file. Skills do not install executable access.
 
 Reflection can tell which Capabilities a turn had in full and which it only saw by name, because Noesis records each time a Capability's guidance is loaded into a turn.
 
