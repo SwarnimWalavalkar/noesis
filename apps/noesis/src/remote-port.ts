@@ -48,6 +48,9 @@ export function remotePort(port: NoesisClientPort): NoesisClientPort {
               )
               .catch(() => undefined);
           }
+        // One that is over is not seen again, so its ID need not be kept.
+        for (const requestId of declined)
+          if (!pending.some((request) => request.requestId === requestId)) declined.delete(requestId);
         listener(answerable(pending));
       }, clientId);
     },
