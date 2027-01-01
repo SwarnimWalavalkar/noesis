@@ -33,8 +33,24 @@ export function remotePort(port: NoesisClientPort): NoesisClientPort {
       return await port.moveTrail(trailId, directory);
     },
     listRequests: async () => answerable(await port.listRequests()),
-    followRequests: (listener, clientId) =>
-      port.followRequests((pending) => listener(answerable(pending)), clientId),
+    followRequests: (listener, clientId) => {
+      const declined = new Set<string>();
+      return port.followRequests((pending) => {
+        // This client cannot show them, and says so, so that a request nobody else can show gives up.
+        for (const request of clientId === undefined ? [] : pending)
+          if (isLocal(request) && !declined.has(request.requestId)) {
+            declined.add(request.requestId);
+            void port
+              .answerRequest(
+                request.requestId,
+                { kind: "unpresentable", message: "This is answered on the computer that runs Noesis." },
+                clientId,
+              )
+              .catch(() => undefined);
+          }
+        listener(answerable(pending));
+      }, clientId);
+    },
     answerRequest: async (requestId, answer, clientId) =>
       answer.kind === "open-url"
         ? { status: "invalid", message: "Open this page on the computer that runs Noesis." }
