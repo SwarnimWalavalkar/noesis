@@ -225,7 +225,9 @@ export async function createSlack(options: SlackOptions): Promise<SurfacePlatfor
     const { channel } = placeOf(conversation);
     const key = `${channel} ${platformId}`;
     // The text goes back in the same blocks, so it is shown as it was.
-    const shown = withButtons.get(key) ?? [];
+    const shown = withButtons.get(key);
+    // Its buttons are gone already. Another update without the blocks would leave only the note.
+    if (shown === undefined) return;
     const noteBlock: Json = { type: "context", elements: [{ type: "plain_text", text: note }] };
     await call("chat.update", "bot", {
       channel,
