@@ -60,7 +60,7 @@ try {
     ...["github", "slack", "notion", "readwise"].map(
       (name) => `dist/apps/noesis/integrations/${name}/integration.json`,
     ),
-    ...["telegram"].flatMap((name) =>
+    ...["telegram", "slack-bot", "discord"].flatMap((name) =>
       ["integration.json", "surface.json", "surface.mjs"].map((file) => `dist/surfaces/dist/${name}/${file}`),
     ),
     "dist/packages/codemode/src/runner.mjs",

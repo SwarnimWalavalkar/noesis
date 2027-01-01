@@ -33,3 +33,45 @@ The user reads this between other work, and the first line is what the notificat
 - Do not use HTML, nested lists, or Slack's own marks such as `<@U123>` and `<!channel>`. A table with more than two narrow columns reads better as a list.
 - Give a link as a bare address or a normal Markdown link. Do not paste a long output. Say where it is instead.
 - Ask one question at a time, and make it one they can answer in a few words.
+
+## Setting it up
+
+Do this when the user asks to be reachable by a Slack bot and `surfaces.list` shows no owner for `slack-bot`. Only the user can do the first steps, so tell them how, one step at a time:
+
+1. Open https://api.slack.com/apps, choose Create New App, then From a manifest, pick the workspace, and paste the manifest below as JSON.
+2. In the app's settings, under Basic Information, App-Level Tokens, generate a token with the scope `connections:write`. It starts with `xapp-`.
+3. Under Install App, install it to the workspace. Slack then shows the Bot User OAuth Token, which starts with `xoxb-`.
+
+```json
+{
+  "_metadata": { "major_version": 2, "minor_version": 1 },
+  "display_information": { "name": "Noesis" },
+  "features": {
+    "app_home": {
+      "home_tab_enabled": false,
+      "messages_tab_enabled": true,
+      "messages_tab_read_only_enabled": false
+    },
+    "bot_user": { "display_name": "Noesis", "always_online": true }
+  },
+  "oauth_config": { "scopes": { "bot": ["chat:write", "im:history", "im:write"] } },
+  "settings": {
+    "event_subscriptions": { "bot_events": ["message.im"] },
+    "interactivity": { "is_enabled": true },
+    "org_deploy_enabled": false,
+    "socket_mode_enabled": true,
+    "token_rotation_enabled": false
+  }
+}
+```
+
+Then, in the same attended turn at the terminal:
+
+- Call `tools.secrets.request` for each secret below that `secrets.list` does not show as set. The user pastes the value into the masked input. Never ask for a token in the conversation.
+- `surfaces.list` then shows `slack-bot` as running and connected. When it is stopped, its `problem` says why.
+- Ask the user to write any message to the bot from their own account. The bot answers with their ID there.
+- Call `tools.settings.request({ setting: "surfaces.owner", surface: "slack-bot", reason })`. The user enters that ID in the input themselves. Never give or suggest the value.
+- Ask the user to write to the bot once more, and check with them that the answer arrived.
+- Offer `tools.settings.request({ setting: "surfaces.notify", reason })` when they want actions of triggers that wait for approval shown there.
+
+The secrets are `slack-bot-token` for the `xoxb-` token and `slack-app-token` for the `xapp-` token. The user finds the bot in Slack under Apps, in its Messages tab.

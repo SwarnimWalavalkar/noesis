@@ -33,3 +33,23 @@ The user reads this in a chat window or on a phone, often between other things.
 - Give a link as a bare address or a normal Markdown link. Do not paste a long output. Say where it is instead.
 - Mentions such as `@name` notify nobody, so name people in plain words.
 - Ask one question at a time, and make it one they can answer in a few words.
+
+## Setting it up
+
+Do this when the user asks to be reachable on Discord and `surfaces.list` shows no owner for `discord`. Only the user can do the first steps, so tell them how, one step at a time:
+
+1. Open https://discord.com/developers/applications, create an application, and note its application ID.
+2. On its Bot page, choose Reset Token and copy the token. It is shown once. All privileged intents stay off.
+3. On General Information, the Interactions Endpoint URL stays empty, or the buttons do not reach the bot.
+4. Add the bot to a server of their own, because Discord lets a bot write only to a user it shares a server with. A private server with nobody else is enough. They open `https://discord.com/oauth2/authorize?client_id=APPLICATION_ID&scope=bot&permissions=0` with their application ID and choose the server.
+
+Then, in the same attended turn at the terminal:
+
+- Call `tools.secrets.request` for each secret below that `secrets.list` does not show as set. The user pastes the value into the masked input. Never ask for a token in the conversation.
+- `surfaces.list` then shows `discord` as running and connected. When it is stopped, its `problem` says why.
+- Ask the user to write any message to the bot from their own account. The bot answers with their ID there.
+- Call `tools.settings.request({ setting: "surfaces.owner", surface: "discord", reason })`. The user enters that ID in the input themselves. Never give or suggest the value.
+- Ask the user to write to the bot once more, and check with them that the answer arrived.
+- Offer `tools.settings.request({ setting: "surfaces.notify", reason })` when they want actions of triggers that wait for approval shown there.
+
+The one secret is `discord-bot-token`. The user writes to the bot by a direct message, which they start from the member list of that server.

@@ -8,6 +8,8 @@ This is not the `slack` integration that comes with Noesis. That one signs in as
 
 ## Setup
 
+The short way is to ask Noesis in the terminal to set you up here. It installs the integration, tells you the steps that only you can do, and opens an input for each token and for your ID. The steps below are the same by hand.
+
 1. **Create the app.** Open <https://api.slack.com/apps>, choose **Create New App**, then **From a manifest**, pick your workspace, and paste this as JSON:
 
    ```json
@@ -44,13 +46,13 @@ This is not the `slack` integration that comes with Noesis. That one signs in as
 
    Paste the `xoxb-` token for the first and the `xapp-` token for the second. They are kept in the protected credential store and given only to this surface's program.
 
-5. **Build and install the integration.** In the Noesis repository:
+5. **Install the integration.** It comes with Noesis:
 
    ```sh
-   pnpm build:surfaces
+   noesis integrations install slack-bot
    ```
 
-   This writes the complete integration folder to `surfaces/slack/dist/`. Install that folder as a global integration, for example by asking Noesis to install the integration at that path. Installing it is the consent to run its program.
+   Installing it is the consent to run its program. In a checkout of the repository, run `pnpm build:surfaces` once before, which writes the integration folders to `surfaces/dist/`.
 
 6. **Learn your id.** In Slack, find the app under **Apps**, open its **Messages** tab, and send any message. As long as no owner is set, the bot answers with your id and the exact command for the next step, and nothing else happens.
 7. **Say that this account is you.** On the computer that runs Noesis:
@@ -59,7 +61,7 @@ This is not the `slack` integration that comes with Noesis. That one signs in as
    noesis surfaces owner slack-bot <id>
    ```
 
-   Only you can do this, and only there. The agent has no tool for it.
+   Only you decide this. The agent cannot choose the owner. It can only open an input in the terminal where you enter the ID yourself.
 
 8. Write to the bot again. Your message starts a session, and the answer comes back in a thread under it.
 

@@ -8,6 +8,8 @@ A direct message on Discord has no threads, so everything is in one chat. What y
 
 ## Setup
 
+The short way is to ask Noesis in the terminal to set you up here. It installs the integration, tells you the steps that only you can do, and opens an input for each token and for your ID. The steps below are the same by hand.
+
 1. **Create the application.** Open <https://discord.com/developers/applications>, create an application, and note its application id.
 2. **Get the bot token.** On the application's Bot page, choose Reset Token and copy the token. It is shown once. Leave all privileged intents off. The bot reads only direct messages and needs none of them.
 3. **Leave the Interactions Endpoint URL empty.** It is on the General Information page. With an address there, Discord sends button clicks to that address and not to the bot.
@@ -25,13 +27,13 @@ A direct message on Discord has no threads, so everything is in one chat. What y
 
    Paste the token when asked. It is kept in the protected credential store and given only to this surface's program.
 
-6. **Build and install the integration.** In the Noesis repository:
+6. **Install the integration.** It comes with Noesis:
 
    ```sh
-   pnpm build:surfaces
+   noesis integrations install discord
    ```
 
-   This writes the complete integration folder to `surfaces/discord/dist/`. Install that folder as a global integration, for example by asking Noesis to install the integration at that path. Installing it is the consent to run its program.
+   Installing it is the consent to run its program. In a checkout of the repository, run `pnpm build:surfaces` once before, which writes the integration folders to `surfaces/dist/`.
 
 7. **Learn your id.** Find the bot in the member list of your server and send it a direct message. As long as no owner is set, the bot answers with your id and the exact command for the next step, and nothing else happens.
 8. **Say that this account is you.** On the computer that runs Noesis:
@@ -40,7 +42,7 @@ A direct message on Discord has no threads, so everything is in one chat. What y
    noesis surfaces owner discord <id>
    ```
 
-   Only you can do this, and only there. The agent has no tool for it.
+   Only you decide this. The agent cannot choose the owner. It can only open an input in the terminal where you enter the ID yourself.
 
 9. Write to the bot again. Your message starts a session, and the answer comes back to the direct message.
 
