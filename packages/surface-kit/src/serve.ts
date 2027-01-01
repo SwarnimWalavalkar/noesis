@@ -306,6 +306,7 @@ export async function serveSurface(service: SurfaceService): Promise<void> {
         `This Noesis does not know yet which account here is its user. Your id is ${message.sender}.`,
         "If this is your Noesis, run this on the computer where it runs:",
         `\`\`\`\nnoesis surfaces owner ${name} ${message.sender}\n\`\`\``,
+        "Or ask Noesis in its terminal to set this surface up, and enter the id there.",
       ].join("\n\n"),
     );
   };

@@ -60,6 +60,9 @@ try {
     ...["github", "slack", "notion", "readwise"].map(
       (name) => `dist/apps/noesis/integrations/${name}/integration.json`,
     ),
+    ...["telegram"].flatMap((name) =>
+      ["integration.json", "surface.json", "surface.mjs"].map((file) => `dist/surfaces/dist/${name}/${file}`),
+    ),
     "dist/packages/codemode/src/runner.mjs",
     "dist/packages/workspace/migrations/001_operational.sql",
     "dist/packages/workspace/migrations/048_process_scoped_subagents.sql",

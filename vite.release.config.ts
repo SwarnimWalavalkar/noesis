@@ -22,6 +22,10 @@ function copyRuntimeAssets(): Plugin {
           resolve(outputRoot, "packages/workspace/migrations"),
           { recursive: true },
         ),
+        // The surfaces, built before this by `build:surfaces`, come along as integrations.
+        cp(resolve(repositoryRoot, "surfaces/dist"), resolve(outputRoot, "surfaces/dist"), {
+          recursive: true,
+        }),
         ...["skills", "integrations"].map((directory) =>
           cp(
             resolve(repositoryRoot, "apps/noesis", directory),

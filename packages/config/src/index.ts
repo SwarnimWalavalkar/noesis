@@ -701,3 +701,26 @@ export async function updateNoesisConfig(home: string, patch: unknown): Promise<
     return decoded.value;
   });
 }
+
+/**
+ * Sets or clears `surfaces.notify`, the one setting that no update takes. Only a choice that the user
+ * made with their own hands reaches this.
+ */
+export async function setSurfacesNotify(home: string, surface: string | null): Promise<NoesisConfig> {
+  const path = noesisConfigPath(home);
+  return await withConfigWriter(home, async () => {
+    const loaded = await readNoesisConfig(home);
+    if (!loaded.ok) throw loaded.error;
+    const current: NoesisConfig = loaded.value.config ?? {
+      schemaVersion: NOESIS_CONFIG_SCHEMA_VERSION,
+      agent: {},
+    };
+    const decoded = decodeConfig(path, {
+      ...current,
+      surfaces: surface === null ? undefined : { notify: surface },
+    });
+    if (!decoded.ok) throw decoded.error;
+    await persistConfig(home, decoded.value);
+    return decoded.value;
+  });
+}

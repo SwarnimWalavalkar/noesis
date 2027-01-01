@@ -46,7 +46,7 @@ Installing the integration is the consent to run the program, as it already is f
 
 The core learns nothing about any platform. Everything it keeps about surfaces is in SQLite, and all of it is delivered through one queue.
 
-**1. The owner.** Only one account on each surface is the user. `surface_owners(surface, owner, set_at)` holds its stable id on that platform, and only the user sets it, with `noesis surfaces owner <name> <id>` on the computer that runs Noesis. It is not a setting of the integration, because the agent may change settings and a setting enforces nothing. No tool changes it, and the reviewer is told that the command is one of Noesis's own controls.
+**1. The owner.** Only one account on each surface is the user. `surface_owners(surface, owner, set_at)` holds its stable id on that platform, and only the user sets it, with `noesis surfaces owner <name> <id>` on the computer that runs Noesis. It is not a setting of the integration, because the agent may change settings and a setting enforces nothing. No tool changes it, and the reviewer is told that the command is one of Noesis's own controls. The agent can only ask: `settings.request` names the setting and carries no value, and opens an input at the user's terminal where they enter their id themselves. It is refused in a turn that a surface or a trigger started. `surfaces.notify` is picked in the same input. These two are the whole list, and the review settings are not on it.
 
 - While no owner is set, the bot answers a direct message with the sender's id and that command, and nothing is stored or sent.
 - The server refuses a message whose sender is not the owner, whatever the surface program says, and a button click is checked the same way.
@@ -113,6 +113,10 @@ Each is a package of its own under `surfaces/`, and builds into one integration 
 | Telegram | long polling | the chat, or a topic when the bot has topics on                             | one token from BotFather                |
 | Slack    | Socket Mode  | a thread in the direct message                                              | an app from a manifest, two tokens      |
 | Discord  | Gateway      | the direct message; a reply to a message continues the session that sent it | a bot token and a shared private server |
+
+### They come with Noesis
+
+The adapters are built from `surfaces/` into `surfaces/dist/<name>/`, one complete integration folder each, and the release build takes that folder along. Noesis offers what is there like its other integrations, so `integrations.install` takes the name. A checkout offers them once `pnpm build:surfaces` ran. Each one's skill has a section on setting it up, which the agent reads right after the install: the steps on the platform that only the user can do, `secrets.request` for the tokens, and `settings.request` for the owner.
 
 ### The Agent Client Protocol adapter
 

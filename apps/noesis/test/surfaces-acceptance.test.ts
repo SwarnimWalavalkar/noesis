@@ -1,7 +1,7 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { connectToServer } from "@noesis/client";
-import type { ServerProcess, SurfaceFrame, SurfaceOutbound } from "@noesis/protocol";
+import type { FormElicitationRequest, ServerProcess, SurfaceFrame, SurfaceOutbound } from "@noesis/protocol";
 import { afterEach, expect, test, vi } from "vitest";
 import { listenForClients, serverSocketPath } from "../src/server.ts";
 import { controlledHome } from "./support/controlled-home.ts";
@@ -253,6 +253,33 @@ test("a surface brings the owner's messages in and takes answers, messages, and 
   expect([first.sessionId, terminal.trailId]).not.toContain(stranger.sessionId);
   expect(await next(7)).toMatchObject({ sessionId: stranger.sessionId, text: "I looked at it." });
   expect(messages()).toHaveLength(7);
+
+  // The user decides the owner in an input at their terminal. The agent names the setting and no value.
+  const forms: FormElicitationRequest[] = [];
+  const unwatch = port.followRequests((pending) => {
+    for (const request of pending)
+      if (request.kind === "form" && !forms.includes(request.form)) {
+        forms.push(request.form);
+        void port.answerRequest(
+          request.requestId,
+          { kind: "form", result: { action: "accept", values: { value: " u3 " } } },
+          "test-client",
+        );
+      }
+  }, "test-client");
+  cleanups.push(async () => unwatch());
+  const before = (await starts()).length;
+  await expect(
+    ask(
+      terminal.trailId,
+      "Set the chat up.",
+      `return await tools.settings.request({ setting: "surfaces.owner", surface: "chat", reason: "You asked." });`,
+    ),
+  ).resolves.toContain('"set":true');
+  expect(forms).toMatchObject([{ source: "noesis", title: "Owner of chat", agentReason: "You asked." }]);
+  expect(forms[0]?.message).toContain("The owner now is u2.");
+  expect((await port.listSurfaces())[0]?.owner).toBe("u3");
+  await vi.waitFor(async () => expect((await starts()).length).toBeGreaterThan(before), { timeout: 10_000 });
 
   // The program ends with the server, and so does what it started. Nothing of an earlier start is left.
   const { pid = 0, worker = 0 } = (await starts()).at(-1) ?? {};

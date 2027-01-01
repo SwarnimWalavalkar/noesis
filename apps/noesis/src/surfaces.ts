@@ -21,6 +21,7 @@ import {
 } from "@noesis/workspace";
 import { childEnvironment } from "@noesis/tools";
 import { createIntegrations, type IntegrationSurface, type SurfaceDefinition } from "./integrations.ts";
+import { setSurfacesNotify } from "@noesis/config";
 import { createLiveConfig } from "./live-config.ts";
 import { createSecrets } from "./secrets.ts";
 
@@ -602,6 +603,16 @@ export function createSurfaces(options: SurfacesOptions) {
     /** The surface of the inbox item that started a turn, when a surface sent it. */
     surfaceOf: async (intentId: string): Promise<string | undefined> =>
       (await records.item(intentId))?.surface,
+    /** The surface that is asked about actions of unattended work, which only the user chooses. */
+    notify: async (): Promise<string | undefined> => (await readConfig())?.surfaces?.notify,
+    setNotify: async (surface: string | null): Promise<void> => {
+      await setSurfacesNotify(home, surface);
+    },
+    /** The surface whose message started a turn, if one did. */
+    surfaceOfTurn: async (sessionId: string, turnId: string): Promise<string | undefined> => {
+      const { intentId } = await options.startOf(sessionId, turnId);
+      return intentId === undefined ? undefined : (await records.item(intentId))?.surface;
+    },
     /** Sends what the agent wants the owner to read, and says what became of it within a few seconds. */
     send: async (message: {
       readonly surface: string;

@@ -168,8 +168,15 @@ const IN_WORDS: Readonly<Record<IntegrationSettingType, string>> = Object.freeze
   "string[]": "a list of text",
 });
 
-/** Those that come with Noesis. They do nothing until one is installed. */
-const bundledRoot = fileURLToPath(new URL("../integrations", import.meta.url));
+/**
+ * Those that come with Noesis. They do nothing until one is installed. The second folder holds the
+ * surfaces, which are built from `surfaces/` and are there only once that was done.
+ */
+const bundledRoots = ["../integrations", "../../../surfaces/dist"].map((path) =>
+  fileURLToPath(new URL(path, import.meta.url)),
+);
+const bundled = async (): Promise<readonly string[]> =>
+  (await Promise.all(bundledRoots.map(integrationsIn))).flat();
 
 export function createIntegrations(input: {
   readonly home: string;
@@ -413,7 +420,7 @@ export function createIntegrations(input: {
   };
   const available = async (): Promise<readonly IntegrationOffer[]> => {
     const offers = await Promise.all(
-      (await integrationsIn(bundledRoot))
+      (await bundled())
         .filter((directory) => !existsSync(join(globalRoot, basename(directory))))
         .map(readManifest),
     );
@@ -499,7 +506,7 @@ export function createIntegrations(input: {
         }
         return name;
       };
-      const own = (await integrationsIn(bundledRoot)).find((directory) => basename(directory) === source);
+      const own = (await bundled()).find((directory) => basename(directory) === source);
       const name = own ? await copy(own) : await withPackageSource(source, input.cwd ?? home, copy);
       if (!update) await updateConfig(name, { enabled: true });
       const installed = (await contents()).find(

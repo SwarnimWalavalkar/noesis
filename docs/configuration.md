@@ -645,7 +645,7 @@ A surface takes messages from one account only, its owner, and sends only to tha
 noesis surfaces owner NAME ID
 ```
 
-`noesis surfaces owner NAME --clear` takes it back. A message from any other account is refused and nothing of it is stored. Only this command sets the owner. Noesis cannot change it itself, and asks you first before it runs the command for you. When you change the owner, messages that still waited for the old one are not sent. The answer to something the old owner asked is not sent either, and Noesis never writes again to a conversation that it only knows from the old owner.
+`noesis surfaces owner NAME --clear` takes it back. A message from any other account is refused and nothing of it is stored. You can also ask Noesis in the terminal to set a surface up. It then opens an input where you enter your ID yourself. Noesis cannot choose the owner itself: it names no value in that input, and asks you first before it runs the command for you. When you change the owner, messages that still waited for the old one are not sent. The answer to something the old owner asked is not sent either, and Noesis never writes again to a conversation that it only knows from the old owner.
 
 ### What happens to a message
 
@@ -665,7 +665,7 @@ For work that nobody started by hand, nothing is sent anywhere until you name a 
 }
 ```
 
-Only you set this, in the file. It counts from the next action on, without a restart. Without it the notice stays in the terminal, as before.
+Only you set this: in the file, or by asking Noesis in the terminal, which then lets you pick the surface in an input. It counts from the next action on, without a restart. Without it the notice stays in the terminal, as before.
 
 A surface never asks you for a secret, a sign-in, or a form. Those need a terminal.
 

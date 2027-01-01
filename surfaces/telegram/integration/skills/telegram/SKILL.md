@@ -31,3 +31,20 @@ The user reads this on a phone, often between other things.
 - Do not use wide tables, long code blocks, HTML, or nested lists. A table with more than two narrow columns reads better as a list.
 - Give a link as a bare address or a normal Markdown link. Do not paste a long output. Say where it is instead.
 - Ask one question at a time, and make it one they can answer in a few words.
+
+## Setting it up
+
+Do this when the user asks to be reachable on Telegram and `surfaces.list` shows no owner for `telegram`. Only the user can do the first step, so tell them how:
+
+1. In Telegram, write to @BotFather, send `/newbot`, and follow it. It gives a token.
+
+Then, in the same attended turn at the terminal:
+
+- Call `tools.secrets.request` for each secret below that `secrets.list` does not show as set. The user pastes the value into the masked input. Never ask for a token in the conversation.
+- `surfaces.list` then shows `telegram` as running and connected. When it is stopped, its `problem` says why.
+- Ask the user to write any message to the bot from their own account. The bot answers with their ID there.
+- Call `tools.settings.request({ setting: "surfaces.owner", surface: "telegram", reason })`. The user enters that ID in the input themselves. Never give or suggest the value.
+- Ask the user to write to the bot once more, and check with them that the answer arrived.
+- Offer `tools.settings.request({ setting: "surfaces.notify", reason })` when they want actions of triggers that wait for approval shown there.
+
+The one secret is `telegram-bot-token`. Topics are optional: when the user turns them on for the bot in @BotFather, each session gets a topic of its own.

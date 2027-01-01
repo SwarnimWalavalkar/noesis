@@ -31,7 +31,7 @@
   },
   "scripts": {
     "build": "tsc --noEmit",
-    "build:release": "vite build --config vite.release.config.ts",
+    "build:release": "node scripts/build-surfaces.mjs && vite build --config vite.release.config.ts",
     "build:surfaces": "node scripts/build-surfaces.mjs",
     "check": "pnpm format:check && pnpm lint && pnpm typecheck",
     "dev": "./scripts/noesis-dev",

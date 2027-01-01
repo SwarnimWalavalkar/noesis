@@ -1,18 +1,23 @@
-// Builds each surface under `surfaces/` into `surfaces/<name>/dist/`, a complete integration folder:
-// the files of `integration/` and one `surface.mjs` that needs no `node_modules`.
+// Builds each surface under `surfaces/` into `surfaces/dist/<name>/`, a complete integration folder
+// under the name that its `integration.json` gives: the files of `integration/` and one `surface.mjs`
+// that needs no `node_modules`. Noesis offers what is there as integrations that come with it.
 import { existsSync } from "node:fs";
-import { cp, readdir } from "node:fs/promises";
+import { cp, readdir, readFile, rm } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "vite";
 
 const surfacesRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../surfaces");
 
+const builtRoot = resolve(surfacesRoot, "dist");
+await rm(builtRoot, { recursive: true, force: true });
+
 for (const entry of await readdir(surfacesRoot, { withFileTypes: true })) {
   const root = resolve(surfacesRoot, entry.name);
   const input = resolve(root, "src/surface.ts");
   if (!entry.isDirectory() || !existsSync(input)) continue;
-  const outDir = resolve(root, "dist");
+  const { name } = JSON.parse(await readFile(resolve(root, "integration/integration.json"), "utf8"));
+  const outDir = resolve(builtRoot, name);
   await build({
     configFile: false,
     root,
