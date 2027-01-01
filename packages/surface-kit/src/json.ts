@@ -20,7 +20,7 @@ export function isJsonObject(value: Json | undefined): value is JsonObject {
 export const field = (value: Json | undefined, key: string): Json | undefined =>
   isJsonObject(value) && Object.hasOwn(value, key) ? value[key] : undefined;
 
-export const isNumber = (value: unknown): value is number => typeof value === "number";
+export const isNumber = (value: unknown): value is number => Number.isFinite(value);
 
 export const asText = (value: Json | undefined): string | undefined =>
   typeof value === "string" ? value : undefined;

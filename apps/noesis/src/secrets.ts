@@ -110,8 +110,8 @@ export interface SecretToolPort {
   readonly home: string;
   /** What the command to copy adds to reach this home. */
   readonly homeOption: string;
-  /** Why nobody can answer a form in this turn, or undefined when a person at a client can. */
-  readonly unattendedReason: string | undefined;
+  /** Why nobody can answer a form in this turn, or undefined when a person at a terminal can. */
+  readonly cannotAskReason: () => Promise<string | undefined>;
   readonly origin: RequestOrigin;
   readonly canPresent: () => boolean;
   readonly ask: FormAsker;
@@ -139,7 +139,7 @@ export function createSecretTools(port: SecretToolPort): readonly ToolDefinition
       name: "secrets.request",
       label: "Ask the user for a secret",
       description:
-        "Let the user type a secret into a masked input at their own terminal; the value goes straight into Noesis's encrypted store under `name`, and this tool never gives it to the agent. `reason` is one short line in your words about why it is needed, and the user sees it marked as yours. A webhook trigger file's `secret` setting names one of these secrets. Call it when a secret that something uses is not set; `secrets.list` says which are. The result says only whether the secret was saved or the user cancelled, what uses the name, and `overriddenBy` when the server's environment replaces it. It fails at once in a turn that nobody at a client started, in a subagent, or when no client can show the input; then tell the user to run `noesis secrets set NAME` on the computer that runs Noesis. Never ask for a secret in the conversation.",
+        "Let the user type a secret into a masked input at their own terminal; the value goes straight into Noesis's encrypted store under `name`, and this tool never gives it to the agent. `reason` is one short line in your words about why it is needed, and the user sees it marked as yours. A webhook trigger file's `secret` setting names one of these secrets. Call it when a secret that something uses is not set; `secrets.list` says which are. The result says only whether the secret was saved or the user cancelled, what uses the name, and `overriddenBy` when the server's environment replaces it. It fails at once in a turn that nobody at a client started, in a turn that a message from a surface started, in a subagent, or when no client can show the input; then tell the user to run `noesis secrets set NAME` on the computer that runs Noesis. Never ask for a secret in the conversation.",
       inputSchema: z.strictObject({
         name: SecretNameSchema,
         reason: z
@@ -154,7 +154,8 @@ export function createSecretTools(port: SecretToolPort): readonly ToolDefinition
       execute: async ({ name, reason }, context) => {
         const cannotAsk = (why: string): Error =>
           new Error(`${why} Ask the user to run ${command(name)} on the computer that runs Noesis.`);
-        if (port.unattendedReason !== undefined) throw cannotAsk(port.unattendedReason);
+        const unattended = await port.cannotAskReason();
+        if (unattended !== undefined) throw cannotAsk(unattended);
         if (!port.canPresent()) throw cannotAsk("No client that can show a masked input is attached.");
         const usedBy = usersOf(await port.uses(), name);
         const variable = secretVariable(name);

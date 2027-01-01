@@ -3929,14 +3929,18 @@ export async function createApplicationRuntimeComposition(
       ...createSecretTools({
         home: options.config.home,
         homeOption: homeOptionFor(options.config.home),
-        // A turn is attended only when a person or a client submitted the item that started it.
-        unattendedReason: plan.subAgentActor
-          ? "A subagent cannot ask the user for a secret."
-          : detached
-            ? "This Program runs on its own, so nobody is there to answer."
-            : startedBy !== "user"
-              ? "Nobody at a client started this turn, so nobody is there to answer."
-              : undefined,
+        // A turn is attended only when a person or a client submitted the item that started it, and a
+        // secret is never asked for on a surface.
+        cannotAskReason: async () =>
+          plan.subAgentActor
+            ? "A subagent cannot ask the user for a secret."
+            : detached
+              ? "This Program runs on its own, so nobody is there to answer."
+              : startedBy !== "user"
+                ? "Nobody at a client started this turn, so nobody is there to answer."
+                : (await surfaces?.surfaceOfTurn(origin.sessionId, origin.turnId)) === undefined
+                  ? undefined
+                  : "A message from a surface started this turn, and a secret is entered only at a terminal.",
         origin,
         canPresent: requests.canPresent,
         ask: requests.ask.elicitForm,

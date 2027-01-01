@@ -1,6 +1,6 @@
 # Surfaces: reaching the user outside the terminal
 
-Status: proposed 2026-12-28, revised the same day after a review. Being built.
+Status: proposed 2026-12-28, revised the same day after a review. Active.
 
 ## The problem
 

@@ -347,7 +347,6 @@ export interface ServerCommandTools {
   }>;
 }
 
-/** Runs `noesis server start`, `stop`, `restart`, `status`, `logs`, `install`, `uninstall`, and `invite`. */
 /** One surface as `noesis surfaces` prints it. `homeOption` is what a command to copy adds for this home. */
 export function describeSurface(surface: SurfaceSummary, homeOption: string): readonly string[] {
   const state =
@@ -362,12 +361,13 @@ export function describeSurface(surface: SurfaceSummary, homeOption: string): re
     `${surface.name}  ${state}`,
     `  ${surface.description}`,
     surface.owner === null
-      ? `  No owner. Write to it to learn your ID, then run \`noesis surfaces owner ${surface.name} ID${homeOption}\`.`
+      ? `  No owner. Write to it to learn your ID, then run \`noesis surfaces owner ${surface.name} ID${homeOption}\` on the computer that runs Noesis.`
       : `  Owner: ${surface.owner}`,
     ...(surface.problem === null ? [] : [`  ${surface.problem}`]),
   ];
 }
 
+/** Runs `noesis server start`, `stop`, `restart`, `status`, `logs`, `install`, `uninstall`, and `invite`. */
 export async function runServerCommand(input: CliInput, tools: ServerCommandTools): Promise<void> {
   const { home, subcommand, json } = input;
   if (subcommand === "status") {

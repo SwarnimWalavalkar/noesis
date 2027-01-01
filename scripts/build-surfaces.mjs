@@ -17,6 +17,9 @@ for (const entry of await readdir(surfacesRoot, { withFileTypes: true })) {
   const input = resolve(root, "src/surface.ts");
   if (!entry.isDirectory() || !existsSync(input)) continue;
   const { name } = JSON.parse(await readFile(resolve(root, "integration/integration.json"), "utf8"));
+  // The name becomes a folder that is emptied, so it must be one that an integration may have.
+  if (typeof name !== "string" || !/^[a-z][a-z0-9_-]{0,63}$/u.test(name))
+    throw new Error(`surfaces/${entry.name}/integration/integration.json has no valid name`);
   const outDir = resolve(builtRoot, name);
   await build({
     configFile: false,

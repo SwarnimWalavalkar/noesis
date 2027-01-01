@@ -635,7 +635,7 @@ A surface lets Noesis reach you outside the terminal, for example in a chat, and
 noesis surfaces
 ```
 
-This lists each surface with whether its program runs, whether it is connected, who its owner is, and what is wrong if something is. A surface that needs a secret, such as the token of a bot, says which one is missing. Set it with `noesis secrets set NAME`, and the surface starts by itself. What its program prints is in `~/.noesis/logs/surface-NAME.log`.
+This lists each surface with whether its program runs, whether it is connected, who its owner is, and what is wrong if something is. A surface that needs a secret, such as the token of a bot, says which one is missing. Set it with `noesis secrets set NAME`, and the surface starts by itself. What its program prints is in `<home>/logs/surface-NAME.log`.
 
 ### Say which account is you
 
@@ -651,7 +651,7 @@ noesis surfaces owner NAME ID
 
 What you write on a surface starts a turn, as if you had typed it in the terminal. The final answer of that turn is shown on the surface, and nothing in between. A message that Noesis took but had not started when it stopped starts by itself when Noesis runs again. Only when messages from a terminal wait in the same session does it wait with them, and the surface tells you so. A conversation there, such as a thread, belongs to one session. Where a surface has no threads, a reply to a certain message goes to the session that sent that message, and anything else goes to the session that spoke there last. You can open each of these sessions in the terminal with `noesis --resume`.
 
-Noesis can also write to you first, for example when a [trigger](#run-work-on-a-schedule) found something that cannot wait. It chooses the surface from what you told it and from what each surface says it suits. Tell it in plain words what you want where, as in "only use the chat for things that cannot wait". A message that cannot go out because the surface is not connected waits and goes out when it is. A message may arrive twice after a failure, and none is lost.
+Noesis can also write to you first, for example when a [trigger](#run-work-on-a-schedule) found something that cannot wait. It chooses the surface from what you told it and from what each surface says it suits. Tell it in plain words what you want where, as in "only use the chat for things that cannot wait". A message that cannot go out because the surface is not connected waits and goes out when it is. A message may arrive twice after a failure. One that the platform refuses for good is not tried again.
 
 ### Approve actions from a surface
 

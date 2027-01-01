@@ -91,7 +91,9 @@ Both take the options of \`noesis help agent\` and --server of \`noesis help dev
                                is sent anything. The surface tells you your ID when you write to it
   noesis surfaces owner NAME --clear
                                Take that back. Nothing is taken or sent there until you set it again
-  noesis secrets set NAME      Keep a secret that a surface needs. noesis surfaces says which is missing`,
+  noesis secrets set NAME      Keep a secret that a surface needs. noesis surfaces says which is missing
+  --server URL                 List the surfaces of a server on another device. The owner is set only
+                               on the computer that runs Noesis`,
   webhooks: `Webhooks:
   noesis config set --webhooks 127.0.0.1:PORT   Take webhooks there, from the next server start on.
                                \`off\` forgets it. \`tailscale funnel PORT\` makes it reachable from the

@@ -65,7 +65,12 @@ const ManifestSchema = z.strictObject({
 });
 const SurfaceSchema = z.strictObject({
   /** One line for the agent about what this place suits. */
-  description: z.string().trim().min(1).max(1_000),
+  description: z
+    .string()
+    .trim()
+    .min(1)
+    .max(1_000)
+    .refine((text) => !/\p{Cc}/u.test(text), "must be one line without control characters"),
   command: z.string().trim().min(1),
   args: z.array(z.string()).default([]),
   /** Environment variables of the program, each with the name of the secret of the home that it gets. */

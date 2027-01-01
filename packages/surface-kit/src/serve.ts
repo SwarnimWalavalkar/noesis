@@ -118,6 +118,8 @@ export async function serveSurface(service: SurfaceService): Promise<void> {
   ): Promise<Result> => {
     let pause = pauses.retryMs;
     for (;;) {
+      // Nothing is begun after the stop. What still waits stays in the queue of the server.
+      signal.throwIfAborted();
       try {
         return await run();
       } catch (cause) {
@@ -286,8 +288,10 @@ export async function serveSurface(service: SurfaceService): Promise<void> {
     const key = `${sessionId}\n${conversation}`;
     if (working.has(key)) return;
     working.add(key);
+    const at = changes;
     try {
-      for (;;) {
+      // Another owner is shown nothing in the conversation of the one before.
+      while (changes === at) {
         await platform.showWorking(conversation);
         await delay(pauses.workingMs, undefined, { signal });
         const snapshot = await port.inspectInteraction(sessionId);

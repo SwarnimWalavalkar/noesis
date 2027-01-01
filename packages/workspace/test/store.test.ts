@@ -4123,6 +4123,7 @@ describe("WorkspaceStore", () => {
       intentId: "intent-reroute-second",
       sessionId: "session-reroute-source",
       text: "second",
+      surface: { name: "chat", conversation: "c1", sender: "u1" },
       createdAt: "2026-01-01T00:02:00.000Z",
     });
     // SAFETY: This test fixture intentionally supplies a controlled representation at this boundary.
@@ -4144,6 +4145,14 @@ describe("WorkspaceStore", () => {
       { intentId: "intent-rerouted-second", text: "second", status: "pending" },
     ]);
     expect(await store.operational.userIntents.listPending("session-reroute-source")).toEqual([]);
+    // What came from a surface still says where its turn answers.
+    expect(await store.operational.surfaces.item("intent-rerouted-first")).toBeUndefined();
+    expect(await store.operational.surfaces.item("intent-rerouted-second")).toMatchObject({
+      sessionId: "session-reroute-destination",
+      surface: "chat",
+      conversation: "c1",
+      sender: "u1",
+    });
     const database = new DatabaseSync(join(root, "database", "noesis.sqlite"), { readOnly: true });
     expect(
       database

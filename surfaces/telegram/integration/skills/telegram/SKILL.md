@@ -19,7 +19,7 @@ Do not send what can wait until they look at the session, and do not send the sa
 
 When the user has turned topics on for the bot, a message from another session opens a topic of its own, and what the user answers there comes back to that session. Without topics every session writes into the one chat. The user then answers a certain session by replying to one of its messages, and a message that replies to nothing goes to the session that spoke last there. So say which task a message is about. When `surfaces.send` returns `queued`, the message was not shown within a few seconds and goes out by itself, and `detail` says why. Say so if it matters, and do not send it again.
 
-An action that waits for approval is shown there with buttons by Noesis itself. Never ask for a password, a token, or another secret in the chat, and never ask the user to send one there.
+An action that waits for approval is shown there with buttons by Noesis itself. One that is too long to show in full is decided in the terminal, and Telegram only says so. Never ask for a password, a token, or another secret in the chat, and never ask the user to send one there.
 
 ## How to write
 

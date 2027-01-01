@@ -46,6 +46,9 @@ function decodeItem(row: DatabaseRow): SurfaceItemRecord {
 /** The id of the message that carries the answer of a turn, so that a turn answers once. */
 export const surfaceReplyId = (turnId: string): string => `reply:${turnId}`;
 
+/** The id of the message about an action that waits, so that one request asks once. */
+export const surfaceApprovalId = (requestId: string): string => `approval:${requestId}`;
+
 /** A session that was deleted is kept for its records, and counts as none here. */
 const OPEN_SESSION = "json_type(sessions.metadata_json, '$.deletedAt') IS NULL";
 
@@ -163,11 +166,15 @@ export function createSurfaceStore(database: WorkspaceDatabase): OperationalRepo
         return get(messageId);
       }),
     closeRequests: async ({ requestId, error, at }) => {
+      // One that was too long to decide there has the id of its request and no `request_id`.
       db.prepare(`UPDATE surface_messages SET status = 'failed', error = ?1, settled_at = ?2
-        WHERE status = 'pending' AND request_id IS NOT NULL AND (?3 IS NULL OR request_id = ?3)`).run(
+        WHERE status = 'pending' AND CASE WHEN ?3 IS NULL
+          THEN request_id IS NOT NULL OR instr(message_id, ?4) = 1
+          ELSE request_id = ?3 OR message_id = ?4 END`).run(
         error,
         at,
         requestId ?? null,
+        surfaceApprovalId(requestId ?? ""),
       );
     },
     sessionFor: async ({ surface, conversation, replyTo }) => {

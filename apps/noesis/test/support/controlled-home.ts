@@ -26,6 +26,7 @@ export async function controlledHome(cleanups: (() => Promise<void>)[], review?:
   if (!model) throw new Error("Expected a catalog model");
   const route = { provider: model.provider, model: model.id };
   const code = new Map<string, string>();
+  /** What each run of code gave the model. */
   const results: string[] = [];
   /** What the model was asked. A turn that runs code asks it twice. */
   const seen: string[] = [];
@@ -72,6 +73,6 @@ export async function controlledHome(cleanups: (() => Promise<void>)[], review?:
     };
     return { host, ask };
   };
-  return { directory, root, seen, systemPrompts, code, start };
+  return { directory, root, seen, systemPrompts, code, results, start };
 }
 export type ControlledHost = Awaited<ReturnType<Awaited<ReturnType<typeof controlledHome>>["start"]>>["host"];

@@ -100,8 +100,8 @@ export const surfaceError = (message: string, failure: SurfaceFailure, retryAfte
 export const hasFailure = (cause: unknown, failure: SurfaceFailure): boolean =>
   cause instanceof Error && "failure" in cause && cause.failure === failure;
 
-/** The wait that a temporary failure asked for, when it asked for one. */
+/** The wait that a temporary failure asked for, when it asked for one that can be waited. */
 export const retryAfterOf = (cause: unknown): number | undefined =>
-  cause instanceof Error && "retryAfterMs" in cause && isNumber(cause.retryAfterMs)
+  cause instanceof Error && "retryAfterMs" in cause && isNumber(cause.retryAfterMs) && cause.retryAfterMs > 0
     ? cause.retryAfterMs
     : undefined;

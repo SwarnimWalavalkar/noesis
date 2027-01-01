@@ -1248,7 +1248,7 @@ export interface OperationalRepositories {
         | { readonly status: "failed"; readonly error: string };
       readonly at: string;
     }) => Promise<SurfaceMessageRecord | undefined>;
-    /** Fails the messages that wait and ask about this request, or about any request without one. */
+    /** Fails the messages that wait and are about this request, or about any request without one. */
     readonly closeRequests: (request: {
       readonly requestId?: string;
       readonly error: string;

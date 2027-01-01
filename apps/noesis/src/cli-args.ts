@@ -350,7 +350,7 @@ export function parseArgs(argv: readonly string[]): CliInput {
     subcommand = action;
     if (action !== "owner") throw new Error("Unknown surfaces command. Use surfaces, or surfaces owner.");
     if (surface === undefined) throw new Error("surfaces owner requires the name of a surface");
-    if (extra) throw new Error(`Unexpected surfaces argument ${extra}`);
+    if (extra !== undefined) throw new Error(`Unexpected surfaces argument ${extra}`);
     if ((owner === undefined) !== flags.has("--clear"))
       throw new Error("surfaces owner takes the name of a surface and then either your ID there or --clear.");
     surfaceOwner = { surface, owner: owner ?? null };

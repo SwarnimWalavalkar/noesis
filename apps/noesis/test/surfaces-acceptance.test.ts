@@ -40,12 +40,14 @@ const isAlive = (pid: number): boolean => {
 
 test("a surface brings the owner's messages in and takes answers, messages, and approvals out", async () => {
   const flag = "needs-approval";
-  const { directory, root, seen, systemPrompts, code, start } = await controlledHome(cleanups, (action) =>
-    JSON.stringify(
-      action.includes(flag)
-        ? { verdict: "flag", reason: "It deploys." }
-        : { verdict: "allow", reason: "Ordinary work." },
-    ),
+  const { directory, root, seen, systemPrompts, code, results, start } = await controlledHome(
+    cleanups,
+    (action) =>
+      JSON.stringify(
+        action.includes(flag)
+          ? { verdict: "flag", reason: "It deploys." }
+          : { verdict: "allow", reason: "Ordinary work." },
+      ),
   );
   const folder = join(directory, "integrations", "chat");
   const out = join(root, "out");
@@ -179,11 +181,13 @@ test("a surface brings the owner's messages in and takes answers, messages, and 
   });
 
   // What the owner writes next goes to the session that spoke last there, and an answer to any part
-  // of a certain message to the session that sent it.
+  // of a certain message to the session that sent it. A turn that started there asks for no secret.
+  code.set("Why is it red?", `return await tools.secrets.request({ name: "gh", reason: "To look." });`);
   await expect(
     port.receiveFromSurface("chat", { ...hello, messageId: "m2", text: "Why is it red?" }),
   ).resolves.toEqual({ status: "accepted", sessionId: terminal.trailId });
   expect(await next(2)).toMatchObject({ sessionId: terminal.trailId, conversation: "c1" });
+  expect(results.at(-1)).toContain("A message from a surface started this turn");
   code.set("Deploy it.", `/* ${flag} */ return 1 + 1;`);
   await expect(
     port.receiveFromSurface("chat", { ...hello, messageId: "m3", text: "Deploy it.", replyTo: "p1b" }),

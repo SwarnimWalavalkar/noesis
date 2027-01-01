@@ -17,6 +17,7 @@ import {
   type NoesisWorkspaceStore,
   type SurfaceItemRecord,
   type SurfaceMessageRecord,
+  surfaceApprovalId,
   surfaceReplyId,
 } from "@noesis/workspace";
 import { childEnvironment } from "@noesis/tools";
@@ -295,6 +296,18 @@ export function createSurfaces(options: SurfacesOptions) {
       await log.close();
     }
   };
+  /** A start that failed before there was a program, such as over its log file, is tried again. */
+  const tryBegin = async (...[surface, definition, entry, values, socket]: Parameters<typeof begin>) => {
+    try {
+      await begin(surface, definition, entry, values, socket);
+    } catch (error) {
+      const pause = Math.min(RESTART_MS * 2 ** entry.failures, LONGEST_PAUSE_MS);
+      entry.failures += 1;
+      entry.state = "waiting";
+      entry.retryAt = Date.now() + pause;
+      entry.problem = `Its program could not be started: ${errorMessage(error)}`;
+    }
+  };
   /** Starts, starts again, and stops programs until those run that should. */
   const reconcile = async (): Promise<void> => {
     const socket = options.socket();
@@ -323,13 +336,13 @@ export function createSurfaces(options: SurfacesOptions) {
       const running = supervised.get(surface.name);
       if (running?.fingerprint === fingerprint) {
         if (!broken && running.state === "waiting" && Date.now() >= (running.retryAt ?? 0))
-          await begin(surface, definition, running, values, socket);
+          await tryBegin(surface, definition, running, values, socket);
         continue;
       }
       if (running) await end(surface.name, running);
       const entry: Supervised = { fingerprint, state: "stopped", problem: problem ?? null, failures: 0 };
       supervised.set(surface.name, entry);
-      if (!broken && problem === undefined) await begin(surface, definition, entry, values, socket);
+      if (!broken && problem === undefined) await tryBegin(surface, definition, entry, values, socket);
     }
   };
   let checking: Promise<void> = Promise.resolve();
@@ -584,7 +597,7 @@ export function createSurfaces(options: SurfacesOptions) {
     if (surface === undefined || (await records.owner(surface)) === undefined) return;
     if (!item && !(await integrations.surfaces()).some(({ name }) => name === surface)) return;
     await enqueue({
-      messageId: `approval:${requestId}`,
+      messageId: surfaceApprovalId(requestId),
       surface,
       sessionId,
       ...(turnId !== undefined && { turnId }),

@@ -2315,8 +2315,11 @@ function createOperationalRepositories(
         db.prepare(`INSERT INTO user_intents(
             intent_id, session_id, source, text, attachments_json, content_digest, delivery_mode, status,
             queue_sequence, queued_behind_turn_id, target_turn_id, created_at, updated_at,
-            promoted_at, delivered_at, unresolved_at, withdrawn_at, attempt_count
-          ) VALUES (?, ?, ?, ?, ?, ?, 'turn', 'pending', ?, NULL, NULL, ?, ?, NULL, NULL, NULL, NULL, 0)`).run(
+            promoted_at, delivered_at, unresolved_at, withdrawn_at, attempt_count,
+            surface, surface_conversation, surface_sender
+          ) SELECT ?, ?, ?, ?, ?, ?, 'turn', 'pending', ?, NULL, NULL, ?, ?, NULL, NULL, NULL, NULL, 0,
+              surface, surface_conversation, surface_sender
+            FROM user_intents WHERE intent_id = ?`).run(
           destinationIntentId,
           destinationSessionId,
           source.source,
@@ -2326,6 +2329,8 @@ function createOperationalRepositories(
           nextSequence,
           source.createdAt,
           reroutedAt,
+          // Where it came from moves with it, so its turn still answers on the surface.
+          source.intentId,
         );
         recordActivity(systemActor, "user_intent.rerouted_from", "user_intent", source.intentId, [
           { destinationSessionId, destinationIntentId },
