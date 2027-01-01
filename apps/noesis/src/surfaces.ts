@@ -301,6 +301,8 @@ export function createSurfaces(options: SurfacesOptions) {
     try {
       await begin(surface, definition, entry, values, socket);
     } catch (error) {
+      // The program runs, and only something after its start failed. Its own end starts it again.
+      if (entry.child) return;
       const pause = Math.min(RESTART_MS * 2 ** entry.failures, LONGEST_PAUSE_MS);
       entry.failures += 1;
       entry.state = "waiting";
