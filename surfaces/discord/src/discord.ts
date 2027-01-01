@@ -345,7 +345,15 @@ export function createDiscord(options: DiscordOptions): SurfacePlatform {
       // The kit took the buttons away. The answer to the click does that in one step when it is
       // still in time, and else the message is changed afterwards.
       if (!(await answer({ type: ANSWER_UPDATE, data: withoutButtons(platformId, click.note) })))
-        await clearButtons(conversation, platformId, click.note);
+        // The kit has let go of these buttons, so nothing else tries again when Discord is busy.
+        for (let tries = 1; ; tries += 1)
+          try {
+            await clearButtons(conversation, platformId, click.note);
+            break;
+          } catch (cause) {
+            if (tries === 3 || !hasFailure(cause, "temporary")) throw cause;
+            await delay(retryAfterOf(cause) ?? 1_000);
+          }
       asked.delete(platformId);
     };
   };
