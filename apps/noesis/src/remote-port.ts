@@ -10,8 +10,11 @@ import type { ClientRequest, NoesisClientPort } from "@noesis/protocol";
  */
 export function remotePort(port: NoesisClientPort): NoesisClientPort {
   /** A page to open ends in a browser on the server's computer, so no client elsewhere can take it. */
+  const isLocal = (request: ClientRequest): boolean =>
+    request.kind === "open-url" || (request.kind === "form" && request.form.onThisComputer === true);
+  /** So are the forms that decide something only the server's own computer may, such as a surface's owner. */
   const answerable = (requests: readonly ClientRequest[]): readonly ClientRequest[] =>
-    requests.filter(({ kind }) => kind !== "open-url");
+    requests.filter((request) => !isLocal(request));
   const assertKnownProject = async (directory: string): Promise<void> => {
     const root = await realpath(directory).catch(() => resolve(directory));
     if (!(await port.listProjects()).includes(root))
@@ -35,7 +38,9 @@ export function remotePort(port: NoesisClientPort): NoesisClientPort {
     answerRequest: async (requestId, answer, clientId) =>
       answer.kind === "open-url"
         ? { status: "invalid", message: "Open this page on the computer that runs Noesis." }
-        : await port.answerRequest(requestId, answer, clientId),
+        : (await port.listRequests()).some((request) => request.requestId === requestId && isLocal(request))
+          ? { status: "invalid", message: "Answer this on the computer that runs Noesis." }
+          : await port.answerRequest(requestId, answer, clientId),
     trustProject: async () => {
       throw new Error("A directory can be trusted only on the computer that runs Noesis.");
     },

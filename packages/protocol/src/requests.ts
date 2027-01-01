@@ -64,6 +64,11 @@ export interface FormElicitationRequest {
    * marked as the agent's words, so it cannot pass for what Noesis says.
    */
   readonly agentReason?: string;
+  /**
+   * Only a client on the computer that runs Noesis shows and answers it, because what it decides is
+   * not for a device that only holds the token.
+   */
+  readonly onThisComputer?: true;
   readonly fields: readonly FormField[];
 }
 

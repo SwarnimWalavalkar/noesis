@@ -29,7 +29,7 @@ export interface SettingRequestPort {
 interface Asked {
   /** The command that does the same in a terminal, for when the input cannot be shown. */
   readonly command: string;
-  readonly form: Omit<FormElicitationRequest, "source" | "agentReason">;
+  readonly form: Omit<FormElicitationRequest, "source" | "agentReason" | "onThisComputer">;
   readonly apply: (value: string) => Promise<void>;
 }
 
@@ -134,7 +134,8 @@ export function createSettingRequestTools(port: SettingRequestPort): readonly To
         let answer: Awaited<ReturnType<FormAsker>>;
         try {
           answer = await port.ask(
-            { ...form, source: "noesis", agentReason: input.reason },
+            // A device that only holds the token neither sees nor answers it.
+            { ...form, source: "noesis", agentReason: input.reason, onThisComputer: true },
             AbortSignal.any([context.signal, timeout]),
             port.origin,
           );

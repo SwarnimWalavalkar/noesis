@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { connectToServer } from "@noesis/client";
 import type { FormElicitationRequest, ServerProcess, SurfaceFrame, SurfaceOutbound } from "@noesis/protocol";
 import { afterEach, expect, test, vi } from "vitest";
+import { remotePort } from "../src/remote-port.ts";
 import { listenForClients, serverSocketPath } from "../src/server.ts";
 import { controlledHome } from "./support/controlled-home.ts";
 
@@ -256,15 +257,19 @@ test("a surface brings the owner's messages in and takes answers, messages, and 
 
   // The user decides the owner in an input at their terminal. The agent names the setting and no value.
   const forms: FormElicitationRequest[] = [];
+  const refused: unknown[] = [];
   const unwatch = port.followRequests((pending) => {
     for (const request of pending)
       if (request.kind === "form" && !forms.includes(request.form)) {
         forms.push(request.form);
-        void port.answerRequest(
-          request.requestId,
-          { kind: "form", result: { action: "accept", values: { value: " u3 " } } },
-          "test-client",
-        );
+        const answer = { kind: "form", result: { action: "accept", values: { value: " u3 " } } } as const;
+        // A device that only holds the token cannot answer it. The computer that runs Noesis can.
+        void remotePort(port)
+          .answerRequest(request.requestId, answer, "test-client")
+          .then(async (refusal) => {
+            refused.push(refusal);
+            await port.answerRequest(request.requestId, answer, "test-client");
+          });
       }
   }, "test-client");
   cleanups.push(async () => unwatch());
@@ -276,8 +281,11 @@ test("a surface brings the owner's messages in and takes answers, messages, and 
       `return await tools.settings.request({ setting: "surfaces.owner", surface: "chat", reason: "You asked." });`,
     ),
   ).resolves.toContain('"set":true');
-  expect(forms).toMatchObject([{ source: "noesis", title: "Owner of chat", agentReason: "You asked." }]);
+  expect(forms).toMatchObject([
+    { source: "noesis", title: "Owner of chat", agentReason: "You asked.", onThisComputer: true },
+  ]);
   expect(forms[0]?.message).toContain("The owner now is u2.");
+  expect(refused).toEqual([{ status: "invalid", message: "Answer this on the computer that runs Noesis." }]);
   expect((await port.listSurfaces())[0]?.owner).toBe("u3");
   await vi.waitFor(async () => expect((await starts()).length).toBeGreaterThan(before), { timeout: 10_000 });
 
