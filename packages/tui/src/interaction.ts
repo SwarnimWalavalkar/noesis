@@ -65,10 +65,15 @@ export interface TuiInteractionPresenter {
     proposeRule: (() => Promise<ReviewRuleProposal>) | undefined,
   ) => PresentedInteraction<ActionApprovalResult | undefined>;
   /**
-   * The actions that wait, oldest first. They are never shown by themselves, because a key the person
-   * is typing must not reach them: `review` opens the oldest one when the person asks for it.
+   * The actions that wait, oldest first. `review` opens the oldest one when the person asks for it.
    */
   readonly onWaitingActions?: (actions: readonly WaitingAction[], review: () => void) => void;
+  /**
+   * Whether an action opens once without being asked for, because the person is looking at the turn
+   * that waits for it. Every other action is only announced, so that work elsewhere never takes the
+   * keyboard. No key of ordinary typing decides an action.
+   */
+  readonly opensByItself?: (request: WaitingAction) => boolean;
   /** Opens a page on this machine. Without it, page requests are left for another client. */
   readonly openUrl?: (url: string) => Promise<void>;
 }
@@ -143,7 +148,8 @@ export type ClientRequestPort = Pick<NoesisClientPort, "followRequests" | "answe
 
 /**
  * Shows the runtime's waiting requests one at a time, oldest first, and sends back the answers.
- * An action that waits for approval is only announced, and opens when the person asks for it.
+ * An action that waits for approval is announced, and opens when the person asks for it. One of the
+ * session the person is looking at also opens by itself, once.
  * A request settled elsewhere closes here. Stopping closes the open one but leaves it waiting,
  * because another client may still answer it.
  *
@@ -160,6 +166,8 @@ export function presentClientRequests(
   /** Sign-ins that ended here without an answer. They are shown again if they turn out to wait still. */
   const setAside = new Set<string>();
   const problems = new Map<string, string>();
+  /** Actions that opened by themselves. Closed without a decision, they wait for the person to ask. */
+  const offered = new Set<string>();
   let waiting: readonly ClientRequest[] = [];
   let shown: { readonly requestId: string; readonly close: () => void } | undefined;
   let stopped = false;
@@ -189,7 +197,13 @@ export function presentClientRequests(
     const request = waiting
       .filter((candidate) => isPresentable(presenter, candidate))
       .find(({ requestId }) => !finished.has(requestId) && !setAside.has(requestId));
-    if (request) show(request);
+    if (request) return show(request);
+    const action = waitingActions().find(
+      (candidate) => !offered.has(candidate.requestId) && presenter.opensByItself?.(candidate) === true,
+    );
+    if (!action) return;
+    offered.add(action.requestId);
+    show(action);
   };
   const show = (request: PresentableRequest): void => {
     const { requestId } = request;
@@ -248,7 +262,11 @@ export function presentClientRequests(
 
   const unfollow = port.followRequests((pending) => {
     const present = new Set(pending.map(({ requestId }) => requestId));
-    for (const { requestId } of waiting) if (!present.has(requestId)) finish(requestId);
+    for (const { requestId } of waiting) {
+      if (present.has(requestId)) continue;
+      finish(requestId);
+      offered.delete(requestId);
+    }
     waiting = pending;
     const current = shown;
     if (current && !present.has(current.requestId)) {
@@ -672,6 +690,12 @@ export function createTuiInteractionPresenter(options: {
   })
     .addOptional(options.openUrl ? { openUrl: options.openUrl } : undefined)
     .addOptional(options.onWaitingActions ? { onWaitingActions: options.onWaitingActions } : undefined)
+    .add({
+      opensByItself: (request: WaitingAction) =>
+        request.trigger === undefined &&
+        request.sessionId !== undefined &&
+        request.sessionId === options.currentSessionId?.(),
+    } as const)
     .finish();
   return Object.freeze(presenter);
 }
