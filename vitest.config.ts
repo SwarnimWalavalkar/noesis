@@ -3,7 +3,12 @@ import { defineConfig } from "vitest/config";
 
 export default defineConfig({
   test: {
-    include: ["packages/**/test/**/*.test.ts", "apps/**/test/**/*.test.ts", "scripts/*.test.mjs"],
+    include: [
+      "packages/**/test/**/*.test.ts",
+      "apps/**/test/**/*.test.ts",
+      "surfaces/**/test/**/*.test.ts",
+      "scripts/*.test.mjs",
+    ],
     setupFiles: [
       "packages/credentials/test/support/test-key.ts",
       "packages/tui/test/support/synthetic-keyboard.ts",

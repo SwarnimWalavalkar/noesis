@@ -1,0 +1,6 @@
+{
+  "description": "A direct chat with the user on Telegram, which they read on their phone. Good for short notes, for results they wait for while away from their computer, and for approvals.",
+  "command": "node",
+  "args": ["surface.mjs"],
+  "secrets": { "TELEGRAM_BOT_TOKEN": "telegram-bot-token" }
+}

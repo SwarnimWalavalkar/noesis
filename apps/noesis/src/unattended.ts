@@ -200,8 +200,12 @@ export interface UnattendedWorkOptions {
 }
 
 /** What a command to copy adds so that it reaches this home from any terminal. */
-export const homeOptionFor = (home: string): string =>
-  home === join(homedir(), ".noesis") ? "" : ` --home ${/\s/u.test(home) ? JSON.stringify(home) : home}`;
+export const homeOptionFor = (home: string): string => {
+  const usual = join(homedir(), ".noesis");
+  // A terminal where NOESIS_HOME names another home would not reach this one without the option.
+  const reached = home === usual && (process.env["NOESIS_HOME"] ?? usual) === usual;
+  return reached ? "" : ` --home ${/\s/u.test(home) ? JSON.stringify(home) : home}`;
+};
 
 /**
  * The work no person started: it fires triggers on time, runs turns a few at a time, counts what they

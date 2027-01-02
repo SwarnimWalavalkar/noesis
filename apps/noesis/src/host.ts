@@ -31,6 +31,7 @@ export interface ApplicationHostOptions {
   readonly idleSessionMs?: number;
   readonly triggers?: NonNullable<ApplicationRuntimeCompositionOptions["triggers"]>;
   readonly server?: NonNullable<ApplicationRuntimeCompositionOptions["server"]>;
+  readonly surfaces?: NonNullable<ApplicationRuntimeCompositionOptions["surfaces"]>;
   /** Turns from before a restart go on when this resolves. Without it they do at once. */
   readonly ready?: Promise<void>;
 }
@@ -122,6 +123,7 @@ export async function createApplicationHost(
       .addOptional(options.triggers === undefined ? undefined : { triggers: options.triggers })
       .addOptional(options.ready === undefined ? undefined : { ready: options.ready })
       .addOptional(options.server === undefined ? undefined : { server: options.server })
+      .addOptional(options.surfaces === undefined ? undefined : { surfaces: options.surfaces })
       .finish(),
   );
 }

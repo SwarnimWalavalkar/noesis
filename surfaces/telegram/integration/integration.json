@@ -1,0 +1,11 @@
+{
+  "name": "telegram",
+  "description": "Reach the user in a direct chat on Telegram, and let them write to you and approve actions from there.",
+  "settings": {
+    "apiBase": {
+      "type": "string",
+      "description": "Where the Telegram Bot API is. Change it only when the user runs a Bot API server of their own.",
+      "default": "https://api.telegram.org"
+    }
+  }
+}

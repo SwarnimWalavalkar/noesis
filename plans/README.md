@@ -17,6 +17,7 @@ For current behavior, start with [the product documentation](../docs/README.md),
 - [Prompt caching and token efficiency audit](noesis-prompt-cache-token-efficiency-audit.md) — active design evidence for PR #43 and deferred measurement work.
 - [Pi and OpenCode caching comparison](noesis-pi-opencode-cache-comparison.md) — active research record supporting the token-efficiency implementation.
 - [Durable Programs and integrations](noesis-durable-programs-and-integrations.md) — active; Programs that wait for a time or a signal and go on without a turn, and folders that group the skills, MCP servers, and Programs of a service.
+- [Surfaces](noesis-surfaces.md) — active; programs that reach the user outside the terminal, such as in a chat, with one owner for each, one queue of messages out, and adapters for Telegram, Slack, and Discord outside the core.
 - [Secret store research](noesis-secret-store-research.md) — active research record; how the home's credential files are protected today, the options compared from primary sources, and a recommended design that awaits the owner's decisions.
 
 ## Shipped implementation records

@@ -20,6 +20,7 @@ More about one subject, with noesis help SUBJECT:
   server        Run, inspect, restart, and install the server
   triggers      Runs, checks, pauses, and the names of triggers
   webhooks      Start a trigger when something happens elsewhere
+  surfaces      Reach Noesis outside the terminal, such as in a chat
   secrets       Keep named secrets, and see what protects every credential of the home
   reflection    What Noesis learns from past turns
   devices       Use this Noesis from another computer
@@ -80,6 +81,19 @@ Both take the options of \`noesis help agent\` and --server of \`noesis help dev
   noesis pause                 Stop everything triggers started, and start nothing more
   noesis resume                Let triggers run again
   --server URL                 The triggers of a server on another device`,
+  surfaces: `Surfaces:
+  A surface is a program of an installed integration that the server runs. Through it Noesis reaches
+  you somewhere else, such as in a chat, and takes what you write there.
+
+  noesis surfaces              List them: whether each runs, is connected, and has an owner
+  noesis surfaces owner NAME ID
+                               Say which account there is you. Only its messages are taken, and only it
+                               is sent anything. The surface tells you your ID when you write to it
+  noesis surfaces owner NAME --clear
+                               Take that back. Nothing is taken or sent there until you set it again
+  noesis secrets set NAME      Keep a secret that a surface needs. noesis surfaces says which is missing
+  --server URL                 List the surfaces of a server on another device. The owner is set only
+                               on the computer that runs Noesis`,
   webhooks: `Webhooks:
   noesis config set --webhooks 127.0.0.1:PORT   Take webhooks there, from the next server start on.
                                \`off\` forgets it. \`tailscale funnel PORT\` makes it reachable from the

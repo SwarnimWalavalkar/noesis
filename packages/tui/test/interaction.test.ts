@@ -469,6 +469,23 @@ describe("TUI elicitation requests", () => {
     press(approve);
     await expect(second).resolves.toEqual({ action: "approve", keepRule: true });
     await vi.waitFor(async () => expect(await requests.listRequests()).toHaveLength(0));
+
+    // The turn the person is looking at waits for them, so its action opens without being asked for.
+    seen = terminal.output.length;
+    const own = ask("cat notes.txt", "trail_test_0001");
+    await shows("An action waits for your approval");
+    await shows("Session: this session");
+    // Typing decides nothing, and closing it leaves it waiting beside the composer.
+    for (const key of ["y", ENTER]) terminal.send(key);
+    press("\u001b");
+    await shows("1 action from this session waits for your approval · ctrl+r review");
+    expect(await requests.listRequests()).toHaveLength(1);
+    press(review);
+    await shows("cat notes.txt");
+    press(deny);
+    await shows("Deny. Why?");
+    terminal.send(ENTER);
+    await expect(own).resolves.toEqual({ action: "deny" });
     terminal.send("\u0015");
     terminal.type("/quit\n");
     await running;

@@ -43,6 +43,13 @@ import type {
 } from "./sessions.ts";
 import type { SignInFrame, SignInTarget } from "./sign-in.ts";
 import type {
+  SurfaceFrame,
+  SurfaceInbound,
+  SurfaceReceipt,
+  SurfaceSettlement,
+  SurfaceSummary,
+} from "./surfaces.ts";
+import type {
   RunTriggerResult,
   TriggerChange,
   TriggerCheckStep,
@@ -58,6 +65,7 @@ export type ClientPortStream =
   | "followRequests"
   | "followSubAgents"
   | "followUnattended"
+  | "followSurface"
   | "holdQueue"
   | "signIn";
 export type ClientPortRequest = Exclude<keyof NoesisClientPort, ClientPortStream | "handshake">;
@@ -69,6 +77,7 @@ export type ClientPortFrame =
   | SignInFrame
   | QueueHoldFrame
   | UnattendedState
+  | SurfaceFrame
   | readonly ClientRequest[];
 
 /**
@@ -290,4 +299,21 @@ export interface NoesisClientPort {
     sessionId: string,
     change: IntegrationChange,
   ) => Promise<{ readonly message: string }>;
+
+  /** The surfaces of the installed global integrations. */
+  readonly listSurfaces: () => Promise<readonly SurfaceSummary[]>;
+  /**
+   * Says which account on a surface is the user, or with null that none is. Only a client on the
+   * runtime's machine may. Messages that still wait for another owner fail, and the surface starts again.
+   */
+  readonly setSurfaceOwner: (surface: string, owner: string | null) => Promise<void>;
+  /**
+   * Takes what the owner wrote to a surface as their message in the session it belongs to: the one
+   * that sent the message it answers, else the one of its conversation, else a new one.
+   */
+  readonly receiveFromSurface: (surface: string, message: SurfaceInbound) => Promise<SurfaceReceipt>;
+  /** Sends the owner and the messages that wait for this surface, and then each new one. */
+  readonly followSurface: (surface: string, listener: (frame: SurfaceFrame) => void) => () => void;
+  /** Says what became of one message. Saying it again changes nothing. */
+  readonly settleSurfaceMessage: (messageId: string, settlement: SurfaceSettlement) => Promise<void>;
 }

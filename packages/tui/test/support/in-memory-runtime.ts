@@ -726,6 +726,11 @@ export function createInMemoryTestRuntime(
       throw new Error("There is no Capability to manage.");
     },
     waitForLearningActivity: async () => undefined,
+    listSurfaces: async () => [],
+    setSurfaceOwner: async () => undefined,
+    receiveFromSurface: async () => ({ status: "refused", reason: "no-owner" }),
+    followSurface: () => () => undefined,
+    settleSurfaceMessage: async () => undefined,
     listIntegrations: async () => ({
       installed: [],
       available: [],

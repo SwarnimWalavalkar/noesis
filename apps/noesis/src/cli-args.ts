@@ -26,6 +26,8 @@ export interface CliInput {
   readonly secretName?: string;
   /** The trigger of `triggers runs NAME` and `triggers check NAME`. */
   readonly triggerName?: string;
+  /** `surfaces owner NAME ID` says which account there is the user, and `--clear` in its place that none is. */
+  readonly surfaceOwner?: { readonly surface: string; readonly owner: string | null };
   /** `-n`: how many lines of the log, or runs of a trigger. */
   readonly count?: number;
   /** `server logs -f` goes on with the log. */
@@ -75,6 +77,7 @@ const COMMANDS = new Set([
   "serve",
   "server",
   "triggers",
+  "surfaces",
   "secrets",
   "reflect",
   "pause",
@@ -140,6 +143,7 @@ const FLAG_OPTIONS = [
   "--follow",
   "--json",
   "--now",
+  "--clear",
 ] as const;
 function parseSessionStartup(
   args: readonly string[],
@@ -207,7 +211,7 @@ export function parseArgs(argv: readonly string[]): CliInput {
   const command = args[0] === undefined || args[0].startsWith("--") ? "tui" : args[0];
   if (!COMMANDS.has(command))
     throw new Error(
-      `Unknown command ${command}. Use tui, run, serve, server, triggers, secrets, reflect, pause, resume, onboard, inspect, rebuild, config, auth, skills, integrations, learning, update, or help.`,
+      `Unknown command ${command}. Use tui, run, serve, server, triggers, surfaces, secrets, reflect, pause, resume, onboard, inspect, rebuild, config, auth, skills, integrations, learning, update, or help.`,
     );
   const commandIndex = command === "tui" && args[0]?.startsWith("--") ? -1 : 0;
   const consumed = new Set<number>();
@@ -244,6 +248,7 @@ export function parseArgs(argv: readonly string[]): CliInput {
   let prompt: string | undefined;
   let secretName: string | undefined;
   let triggerName: string | undefined;
+  let surfaceOwner: CliInput["surfaceOwner"];
   let server = optionValues.get("--server");
   if (command === "config") {
     subcommand = operands[0] ?? "show";
@@ -340,6 +345,15 @@ export function parseArgs(argv: readonly string[]): CliInput {
       if (triggerName === undefined) throw new Error(`triggers ${action} requires the name of a trigger`);
       if (operands[2]) throw new Error(`Unexpected triggers argument ${operands[2]}`);
     } else throw new Error("Unknown triggers command. Use triggers, triggers runs, or triggers check.");
+  } else if (command === "surfaces" && operands[0] !== undefined) {
+    const [action, surface, owner, extra] = operands;
+    subcommand = action;
+    if (action !== "owner") throw new Error("Unknown surfaces command. Use surfaces, or surfaces owner.");
+    if (surface === undefined) throw new Error("surfaces owner requires the name of a surface");
+    if (extra !== undefined) throw new Error(`Unexpected surfaces argument ${extra}`);
+    if ((owner === undefined) !== flags.has("--clear"))
+      throw new Error("surfaces owner takes the name of a surface and then either your ID there or --clear.");
+    surfaceOwner = { surface, owner: owner ?? null };
   } else if (command === "run") {
     prompt = operands[0];
     if (operands[1]) throw new Error("run takes one prompt. Put quotes around it.");
@@ -359,6 +373,7 @@ export function parseArgs(argv: readonly string[]): CliInput {
   if (command === "triggers" && subcommand === "runs")
     for (const name of ["--count", "--json"]) allowedOptions.add(name);
   if (command === "server" && subcommand === "token") allowedOptions.add("--new");
+  if (command === "surfaces" && subcommand === "owner") allowedOptions.add("--clear");
   if (command === "update" || (command === "server" && (subcommand === "stop" || subcommand === "restart")))
     allowedOptions.add("--now");
   if (command === "server" && subcommand === "status")
@@ -368,7 +383,8 @@ export function parseArgs(argv: readonly string[]): CliInput {
   if (command === "tui" || command === "run")
     for (const name of ["--continue", "--trust-workspace", "--server", "--standalone"])
       allowedOptions.add(name);
-  if (["triggers", "reflect", "pause", "resume"].includes(command)) allowedOptions.add("--server");
+  if (["triggers", "surfaces", "reflect", "pause", "resume"].includes(command))
+    allowedOptions.add("--server");
   if (command === "reflect") for (const name of ["--dry-run", "--since", "--last"]) allowedOptions.add(name);
   if (command === "tui") allowedOptions.add("--resume");
   if (command === "run") allowedOptions.add("--session");
@@ -446,6 +462,7 @@ export function parseArgs(argv: readonly string[]): CliInput {
     .addOptional(since === undefined ? undefined : { since })
     .addOptional(count === undefined ? undefined : { count })
     .addOptional(triggerName === undefined ? undefined : { triggerName })
+    .addOptional(surfaceOwner === undefined ? undefined : { surfaceOwner })
     .addOptional(
       command === "skills" || command === "integrations"
         ? {

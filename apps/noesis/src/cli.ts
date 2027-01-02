@@ -54,12 +54,19 @@ import { readTrailState } from "./runtime-composition.ts";
 import { helpFor } from "./help.ts";
 import { findServer, serve, serversAreSupported, serverStatus } from "./serve.ts";
 import { resolveListenAddress, serverUrl } from "./server-address.ts";
-import { runServerCommand, serverToUpdate, startHomeServer, versionDifference } from "./server-commands.ts";
+import {
+  describeSurface,
+  runServerCommand,
+  serverToUpdate,
+  startHomeServer,
+  versionDifference,
+} from "./server-commands.ts";
 import { serverSocketPath } from "./server.ts";
 import { createServerTokens } from "./server-tokens.ts";
 import { prepareNoesisBuiltInSkills } from "./noesis-skill.ts";
 import { readReflectionStatus } from "./reflection.ts";
 import { createSkillSettings } from "./skill-settings.ts";
+import { homeOptionFor } from "./unattended.ts";
 import { createIntegrations, type Integrations } from "./integrations.ts";
 import { createSecrets, isOverridden, SECRETS_FILE, SecretNameSchema, secretVariable } from "./secrets.ts";
 import { checkForUpdate, NOESIS_VERSION, updateNoesis } from "./update.ts";
@@ -281,9 +288,12 @@ async function runIntegrations(input: CliInput): Promise<void> {
     return;
   }
   if (action === "install" || action === "update") {
-    const { name, skills, programs, servers, settings, problem } = await integrations.install(target, {
-      update: action === "update",
-    });
+    const { name, skills, programs, servers, surface, settings, problem } = await integrations.install(
+      target,
+      {
+        update: action === "update",
+      },
+    );
     console.log(
       [
         `${action === "update" ? "Updated" : "Installed"} ${name}.`,
@@ -293,6 +303,11 @@ async function runIntegrations(input: CliInput): Promise<void> {
           (server) =>
             `  MCP server ${server.name}: ${server.runs}${server.replaced ? " (not used, because you configured one of the same name)" : ""}`,
         ),
+        ...(surface === null
+          ? []
+          : [
+              `  Surface: the server runs ${surface.runs}. \`noesis surfaces${homeOptionFor(input.home)}\` shows it, and \`noesis surfaces owner ${name} ID${homeOptionFor(input.home)}\` says which account there is you.`,
+            ]),
         ...(settings.length === 0
           ? []
           : [`  Settings: ${settings.map((setting) => setting.key).join(", ")}`]),
@@ -583,6 +598,36 @@ async function runTriggers(input: CliInput, notes: ClientNotes): Promise<void> {
       const shown = (await port.listTriggerRuns(trigger)).find((run) => run.unread && !run.sessionId);
       await port.markTriggerRead(trigger, shown?.runId);
     }
+  } finally {
+    await close();
+  }
+}
+/** Runs `noesis surfaces` and `noesis surfaces owner`, through the server that runs the surfaces. */
+async function runSurfaces(input: CliInput, notes: ClientNotes): Promise<void> {
+  const { port, close } = await openPort(input, notes);
+  try {
+    if (input.surfaceOwner) {
+      const { surface, owner } = input.surfaceOwner;
+      await port.setSurfaceOwner(surface, owner);
+      console.log(
+        owner === null
+          ? `${surface} has no owner now. Nothing is taken from it or sent there.`
+          : `${owner} is the owner of ${surface}. Only what this account writes there is taken as yours.`,
+      );
+      return;
+    }
+    const surfaces = await port.listSurfaces();
+    console.log(
+      surfaces.length === 0
+        ? "There are no surfaces. An integration that brings one adds it when it is installed."
+        : surfaces
+            .map((surface) =>
+              describeSurface(surface, input.server === undefined ? homeOptionFor(input.home) : "").join(
+                "\n",
+              ),
+            )
+            .join("\n\n"),
+    );
   } finally {
     await close();
   }
@@ -918,6 +963,10 @@ async function main(): Promise<void> {
   }
   if (["triggers", "pause", "resume"].includes(input.command)) {
     await runTriggers(input, { startupNote, updateNotice });
+    return;
+  }
+  if (input.command === "surfaces") {
+    await runSurfaces(input, { startupNote, updateNotice });
     return;
   }
   if (input.command === "reflect") {
