@@ -1,0 +1,6 @@
+{
+  "description": "A direct message with the user on Discord, which they read on their phone or next to their other chats. Good for short notes, for results they wait for while away from the terminal, and for approvals.",
+  "command": "node",
+  "args": ["surface.mjs"],
+  "secrets": { "DISCORD_BOT_TOKEN": "discord-bot-token" }
+}

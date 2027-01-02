@@ -1,0 +1,4 @@
+{
+  "name": "slack-bot",
+  "description": "Reach the user in the direct message of a Slack bot of their own, and let them write to you and approve actions from there. It never acts as the user and reads no channels. The `slack` integration is the one that does that."
+}
